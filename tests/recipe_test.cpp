@@ -8,6 +8,8 @@
 #include "format/recipe.h"
 
 #include <cstdlib>
+#include <filesystem>
+#include <unistd.h>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -1107,3 +1109,41 @@ TEST(set_ranks_from_traffic_skips_negative_expert_indices) {
 }
 
 RAD_TEST_MAIN()
+
+/* A shipped recipe names its codebook relative to the source tree (tcq_lut=data/codebooks/...), which
+ * opened only when rad-convert ran from the tree's root. The working directory still comes first;
+ * after it, the recipe's directory and each one above it. */
+TEST(a_recipe_finds_a_relative_codebook_beside_it_from_any_directory) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("rad_recipe_lut_" + std::to_string(::getpid()));
+    fs::create_directories(root / "data/recipes");
+    fs::create_directories(root / "data/codebooks");
+    { std::ofstream(root / "data/codebooks/rad-test-lut.txt") << "1 -1\n"; }
+    const std::string rf = (root / "data/recipes/t.recipe").string();
+    { std::ofstream(rf) << "x\n"; }
+    const std::string text = "a.weight gptq tcq_lut=data/codebooks/rad-test-lut.txt\n"
+                             "b.weight gptq tcq_lut=/abs/kept.txt\n"
+                             "c.weight gptq tcq_lut=data/codebooks/rad-test-absent.txt\n";
+    auto lut = [](const Recipe& r, const char* w) {
+        for (const auto& o : r.match(w)->options) if (o.first == "tcq_lut") return o.second;
+        return std::string();
+    };
+    std::string why;
+    Recipe r;
+    REQUIRE_EQ(r.add_text(text, rf, &why), RAD_OK);
+    CHECK_EQ(lut(r, "a.weight"), (root / "data/codebooks/rad-test-lut.txt").string());
+    CHECK_EQ(lut(r, "b.weight"), std::string("/abs/kept.txt"));                    /* absolute: as written */
+    CHECK_EQ(lut(r, "c.weight"), std::string("data/codebooks/rad-test-absent.txt")); /* found nowhere */
+    Recipe q;                                                                       /* not from a file */
+    REQUIRE_EQ(q.add_text(text, "--quant", &why), RAD_OK);
+    CHECK_EQ(lut(q, "a.weight"), std::string("data/codebooks/rad-test-lut.txt"));
+    /* From the tree's root the working directory answers first, as before. */
+    const fs::path here = fs::current_path();
+    fs::current_path(root);
+    Recipe w;
+    REQUIRE_EQ(w.add_text(text, rf, &why), RAD_OK);
+    CHECK_EQ(lut(w, "a.weight"), std::string("data/codebooks/rad-test-lut.txt"));
+    fs::current_path(here);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
