@@ -99,7 +99,9 @@ void r2d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
                          const int* __restrict__ used, const int* __restrict__ bt, int bt_pitch,
                          const uint16_t* __restrict__ kvc, int kv_heads,
                          float scale, int causal, int q_ld, int k_ld, int k8_ld, int ks_ld,
-                         int v_ld, int o_ld, const float* __restrict__ gvs)
+                         int v_ld, int o_ld, const float* __restrict__ gvs,
+                         const int* __restrict__ modes, const float* __restrict__ biases,
+                         int total_q)
 {
     typedef DT16<0> D;
     typedef D::frag frag16;
@@ -146,11 +148,25 @@ void r2d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
 
     // Flat grid over all sequences' query blocks: block b is the b-th BQ-row block counting through
     // the sequences in order, instead of (longest sequence) x (sequences).
+    // Validate the reference variant's device metadata before any address arithmetic or write.
+    // Every block checks the whole batch, so an invalid later segment cannot leave a partial result.
+    if (modes) {
+        for (int sequence = 0; sequence < num_seqs; ++sequence) {
+            const int64_t begin = cu[sequence], end = cu[sequence + 1];
+            const int64_t first = modes[3 * sequence + 1], last = modes[3 * sequence + 2];
+            if (begin < 0 || begin >= end || end > total_q || first < begin ||
+                first > last || last > end ||
+                (biases[sequence] != -INFINITY &&
+                 (!isfinite(biases[sequence]) || fabsf(biases[sequence]) > 16.0f))) return;
+        }
+    }
     int seq = -1, q0 = 0;
-    for (int s = 0, b = blockIdx.x; s < num_seqs; ++s) {
-        const int nb = (cu[s + 1] - cu[s] + BQ - 1) / BQ;
-        if (b < nb) { seq = s; q0 = b * BQ; break; }
-        b -= nb;
+    int64_t block = blockIdx.x;
+    for (int sequence = 0; sequence < num_seqs; ++sequence) {
+        const int64_t length = (int64_t)cu[sequence + 1] - cu[sequence];
+        const int64_t blocks = (length + BQ - 1) / BQ;
+        if (block < blocks) { seq = sequence; q0 = (int)(block * BQ); break; }
+        block -= blocks;
     }
     if (seq < 0) return;
     const int s0 = cu[seq], slen = cu[seq + 1] - s0;
@@ -165,6 +181,12 @@ void r2d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
     const float mul = scale * 1.44269504089f;
     const int  qpos = q0 + qbi * 16 + c;
     const bool live = qpos < slen;
+    const int ref_begin = modes ? modes[3 * seq + 1] - s0 : 0;
+    const int ref_end = modes ? modes[3 * seq + 2] - s0 : 0;
+    const float bias = biases ? biases[seq] * 1.44269504089f : 0.0f;
+    const bool isolate = bias == -INFINITY;
+    const bool ref_query = isolate && qpos >= ref_begin && qpos < ref_end;
+    const bool boost = !isolate && bias != 0.0f && ref_begin < ref_end && qpos >= ref_end;
 
     // The query: bf16 fragments pre-multiplied by the softmax scale, or int8 codes against the row
     // absmax (a lane holds sixteen consecutive dims, lanes c and c+16 the same row) with the scale
@@ -551,6 +573,17 @@ void r2d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
                 }
             }
 
+            if (boost || ref_query) {
+                const int kq0 = k0 + mt * 16 + h;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int key = kq0 + 2 * e;
+                    const bool ref_key = key >= ref_begin && key < ref_end;
+                    if (boost && ref_key) sc[e] += bias;
+                    if (ref_query && !ref_key) sc[e] = -INFINITY;
+                }
+            }
+
             // qs > 0, so the max of the scaled scores is the scaled max.
             float smax = sc[0];
             #pragma unroll
@@ -637,7 +670,8 @@ static int r2d_attn_ps_launch(const void* q, const void* k, const void* k8, cons
                                const int* used, const int* bt, int bt_pitch, const void* kvc,
                                int num_seqs, int max_q, int n_head_kv, float scale, int causal,
                                int q_ld, int k_ld, int k8_ld, int ks_ld, int v_ld, int o_ld,
-                               const float* vs, hipStream_t s)
+                               const float* vs, hipStream_t s, const int* modes = nullptr,
+                               const float* biases = nullptr)
 {
     constexpr int BQ = NQB * 16;
     // At most total / BQ full blocks plus one partial block per sequence.
@@ -647,22 +681,23 @@ static int r2d_attn_ps_launch(const void* q, const void* k, const void* k8, cons
                        (const uint16_t*)q, (const uint16_t*)k, (const int8_t*)k8, ks,
                        (const uint16_t*)v, (uint16_t*)o, cu, cuk, num_seqs, used, bt, bt_pitch,
                        (const uint16_t*)kvc, n_head_kv, scale, causal, q_ld, k_ld, k8_ld, ks_ld,
-                       v_ld, o_ld, vs);
+                       v_ld, o_ld, vs, modes, biases, max_q);
     const hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
-/* head_dim 128 at gqa 1, 2, 4 and 8, and 64 (an audio stream's heads) without a prefix or the int8
- * and fp8 forms. Null `used`/`bt`/`kvc` means no prefix (the dense form). `max_q` is the total query
- * rows over all sequences and bounds the flat grid. Non-null `k8` selects the int8 Q.K form, gqa 1
- * only. Non-null `vs` selects the fp8 P.V form, gqa 1 and no prefix only. */
+/* head_dim 128 at gqa 1, 2, 4, 7 and 8, and 64 (an audio stream's heads) without a prefix or the
+ * int8 and fp8 forms. Null `used`/`bt`/`kvc` means no prefix (the dense form). `max_q` is the total
+ * query rows over all sequences and bounds the flat grid. Non-null `k8` selects the int8 Q.K form,
+ * gqa 1 only. Non-null `vs` selects the fp8 P.V form, gqa 1 and no prefix only. */
 static int r2d_attn_ps(const void* q, const void* k, const void* k8, const float* ks,
                         const void* v, void* o, const int* cu,
                         const int* used, const int* bt, int bt_pitch, const void* kvc,
                         int num_seqs, int max_q, int n_head, int n_head_kv, int head_dim,
                         float scale, int causal, int q_ld, int k_ld, int k8_ld, int ks_ld,
                         int v_ld, int o_ld, hipStream_t s, const float* vs = nullptr,
-                        const int* cuk = nullptr)
+                        const int* cuk = nullptr, const int* modes = nullptr,
+                        const float* biases = nullptr)
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
@@ -670,7 +705,7 @@ static int r2d_attn_ps(const void* q, const void* k, const void* k8, const float
     if (num_seqs <= 0 || max_q <= 0) return 0;
     const int gqa = n_head / n_head_kv;
     if (head_dim == 64) {
-        if (k8 || vs || used || bt || kvc) return -1;
+        if (k8 || vs || used || bt || kvc || modes || biases) return -1;
 #define R2D_PS64(G, NQB)                                                                          \
         return r2d_attn_ps_launch<64, G, NQB, 64, false, false>(q, k, k8, ks, v, o, cu, cuk, used, \
                                                                  bt, bt_pitch, kvc, num_seqs,      \
@@ -691,11 +726,13 @@ static int r2d_attn_ps(const void* q, const void* k, const void* k8, const float
     return r2d_attn_ps_launch<128, G, NQB, T, I8, false>(q, k, k8, ks, v, o, cu, cuk, used, bt,   \
                                                           bt_pitch, kvc, num_seqs, max_q,          \
                                                           n_head_kv, scale, causal, q_ld, k_ld,    \
-                                                          k8_ld, ks_ld, v_ld, o_ld, nullptr, s)
+                                                          k8_ld, ks_ld, v_ld, o_ld, nullptr, s,    \
+                                                          modes, biases)
     /* Sixteen query tiles per workgroup at gqa 1: a workgroup streams its head's whole K and V
      * once, so more rows per workgroup divide that traffic (libr4d's tuning, inherited). */
     if (vs) {
-        if (gqa != 1 || used || bt || kvc || (v_ld & 15) || ((uintptr_t)v & 15)) return -1;
+        if (gqa != 1 || used || bt || kvc || modes || biases || (v_ld & 15) || ((uintptr_t)v & 15))
+            return -1;
         if (k8)
             return r2d_attn_ps_launch<128, 1, 16, 64, true, true>(
                 q, k, k8, ks, v, o, cu, cuk, used, bt, bt_pitch, kvc, num_seqs, max_q, n_head_kv,
@@ -705,13 +742,14 @@ static int r2d_attn_ps(const void* q, const void* k, const void* k8, const float
             causal, q_ld, k_ld, k8_ld, ks_ld, v_ld, o_ld, vs, s);
     }
     if (k8) {
-        if (gqa != 1) return -1;
+        if (gqa != 1 || modes || biases) return -1;
         R2D_PS(1, 16, 64, true);
     }
     switch (gqa) {
         case 1: R2D_PS(1, 16, 64, false);
         case 2: R2D_PS(2, 4, 64, false);
         case 4: R2D_PS(4, 2, 64, false);
+        case 7: R2D_PS(7, 1, 64, false);
         case 8: R2D_PS(8, 1, 64, false);
         default: return -1;
     }
@@ -751,7 +789,7 @@ extern "C" int r2d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (pv8 && r2d_geti_or(a, "gqa", 1) != 1) return R2D_NO(RAD_E_UNSUPPORTED);
     const long long hd = r2d_geti_or(a, "head_dim", 0), gqa = r2d_geti_or(a, "gqa", 1);
     if (hd != 128 || gqa <= 0) return R2D_NO(RAD_E_SHAPE);
-    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd))
+    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd || !r2d_contig(kv)))
         return R2D_NO(RAD_E_SHAPE);
     if (!r2d_contig(cu) || (pre && !r2d_contig(su)) || cu->rank != 1 || cu->shape[0] < 2)
         return R2D_NO(RAD_E_SHAPE);
@@ -767,8 +805,20 @@ extern "C" int r2d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (hk != hv || ho != nh || hk * gqa != nh || (pre && hk != kv->shape[1]))
         return R2D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R2D_NO(RAD_E_SHAPE);
-    const long long bt_pitch = !pre ? 0 : bt->rank >= 2 ? bt->shape[1] : r2d_numel(bt) / num_seqs;
-    if (pre && bt->rank >= 2 && bt->stride[1] != 1) return R2D_NO(RAD_E_STRIDE);
+    long long bt_pitch = 0;
+    if (pre) {
+        if (bt->rank == 2) {
+            if (bt->shape[0] < num_seqs) return R2D_NO(RAD_E_SHAPE);
+            if (bt->stride[1] != 1 || bt->stride[0] < bt->shape[1]) return R2D_NO(RAD_E_STRIDE);
+            bt_pitch = bt->stride[0];
+        } else if (bt->rank == 1) {
+            if (!r2d_contig(bt)) return R2D_NO(RAD_E_STRIDE);
+            if (r2d_numel(bt) < num_seqs) return R2D_NO(RAD_E_SHAPE);
+            bt_pitch = r2d_numel(bt) / num_seqs;
+        } else {
+            return R2D_NO(RAD_E_SHAPE);
+        }
+    }
     const long long mq = total;
     /* Int8 Q.K form (`qk` "i8"): own-key codes [tokens, kv_heads * head_dim] and scales
      * [tokens, kv_heads], as quant_act_i8g writes them at group head_dim. */
@@ -808,13 +858,16 @@ extern "C" int r2d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
 }
 
 /* attn_dense at head_dim 128, causal or not: the same kernel with no prefix. */
-extern "C" int r2d_rad_attn_dense_h128(const RadArgs* a, RadStream s) {
+static int dense_h128(const RadArgs* a, RadStream s, bool reference_bias) {
     const RadTensor* q  = r2d_opt(a, 0);
     const RadTensor* k  = r2d_opt(a, 1);
     const RadTensor* v  = r2d_opt(a, 2);
     const RadTensor* cu = r2d_opt(a, 3);
     const RadTensor* o  = r2d_opt(a, 4);
     if (!q || !k || !v || !cu || !o) return R2D_NO(RAD_E_INVAL);
+    if (reference_bias && (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 ||
+                           v->dtype != RAD_BF16 || o->dtype != RAD_BF16 || cu->dtype != RAD_I32))
+        return R2D_NO(RAD_E_DTYPE);
     if (!r2d_contig(cu) || cu->rank != 1 || cu->shape[0] < 2) return R2D_NO(RAD_E_SHAPE);
     const long long hd = r2d_geti_or(a, "head_dim", 0), gqa = r2d_geti_or(a, "gqa", 1);
     if (hd != 128 || gqa <= 0) return R2D_NO(RAD_E_SHAPE);
@@ -831,16 +884,37 @@ extern "C" int r2d_rad_attn_dense_h128(const RadArgs* a, RadStream s) {
         return R2D_NO(RAD_E_STRIDE);
     if (hk != hv || ho != nh || hk * gqa != nh) return R2D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R2D_NO(RAD_E_SHAPE);
+    if (reference_bias && (total <= 0 || total > 2147483647LL ||
+                           cu->shape[0] - 1 > 2147483647LL / 3))
+        return R2D_NO(RAD_E_SHAPE);
     const int num_seqs = (int)(cu->shape[0] - 1);
+    const RadTensor* modes = reference_bias ? r2d_opt(a, 5) : nullptr;
+    const RadTensor* biases = reference_bias ? r2d_opt(a, 6) : nullptr;
+    const int causal = (int)r2d_geti_or(a, "causal", 0);
+    if (reference_bias && (!modes || modes->dtype != RAD_I32 || modes->rank != 1 ||
+                           !r2d_contig(modes) || modes->shape[0] != 3 * num_seqs + 1 ||
+                           !biases || biases->dtype != RAD_F32 || biases->rank != 1 ||
+                           !r2d_contig(biases) || biases->shape[0] != num_seqs || causal))
+        return R2D_NO(RAD_E_SHAPE);
     const float scale = (float)r2d_getf(a, "scale", 1.0 / std::sqrt((double)hd));
     const int e = r2d_attn_ps(q->data, k->data, nullptr, nullptr, v->data, o->data,
                                (const int*)cu->data, nullptr, nullptr, 0, nullptr, num_seqs,
                                (int)total, (int)nh, (int)hk, (int)hd, scale,
-                               (int)r2d_geti_or(a, "causal", 0), (int)q_ld, (int)k_ld, 0, 0,
-                               (int)v_ld, (int)o_ld, (hipStream_t)s);
+                               causal, (int)q_ld, (int)k_ld, 0, 0, (int)v_ld, (int)o_ld,
+                               (hipStream_t)s, nullptr, nullptr,
+                               modes ? (const int*)modes->data : nullptr,
+                               biases ? (const float*)biases->data : nullptr);
     if (e == -1 || e == -2) return R2D_NO(RAD_E_SHAPE);
     if (e == 0) return RAD_OK;
     return R2D_NO(e == -3 ? RAD_E_STRIDE : e <= -100 ? RAD_E_DEVICE : RAD_E_SHAPE);
+}
+
+extern "C" int r2d_rad_attn_dense_h128(const RadArgs* a, RadStream s) {
+    return dense_h128(a, s, false);
+}
+
+extern "C" int r2d_rad_attn_dense_ref_h128(const RadArgs* a, RadStream s) {
+    return dense_h128(a, s, true);
 }
 
 /* attn_cross at head_dim 64 or 128: the dense kernel with each entry's keys a run of their own
@@ -899,7 +973,7 @@ __global__ __launch_bounds__(256)
 void r2d_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
                            const uint16_t* __restrict__ gv, uint16_t* __restrict__ go,
                            const int* __restrict__ cu, int num_seqs, float scale, int q_ld,
-                           int k_ld, int v_ld, int o_ld)
+                           int k_ld, int v_ld, int o_ld, int total)
 {
     typedef DT16<0> D;
     constexpr int DW = HD / 8;          // dims a wave
@@ -919,7 +993,9 @@ void r2d_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __res
 
     int seq = -1, q0 = 0;
     for (int s = 0, b = blockIdx.x; s < num_seqs; ++s) {
-        const int nb = (cu[s + 1] - cu[s] + 15) / 16;
+        const int first = cu[s], end = cu[s + 1];
+        if (first < 0 || end < first || end > total) return;
+        const int nb = (end - first + 15) / 16;
         if (b < nb) { seq = s; q0 = b * 16; break; }
         b -= nb;
     }
@@ -1033,8 +1109,8 @@ void r2d_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __res
             ((uint16_t*)op)[16 * t + 2 * e + h] = f32_to_bf16(acc[t][e] * inv);
 }
 
-/* attn_dense at head_dim 384, 512, 768 or 1152 (image encoder/decoder mid block): one query head
- * per KV head, bidirectional. */
+/* Wide bidirectional attention for an image or video VAE mid block (384, 512, 640, 768, 1024,
+ * 1152): one query head per KV head. */
 extern "C" int r2d_rad_attn_dense_wide(const RadArgs* a, RadStream s) {
     const RadTensor* q  = r2d_opt(a, 0);
     const RadTensor* k  = r2d_opt(a, 1);
@@ -1042,9 +1118,12 @@ extern "C" int r2d_rad_attn_dense_wide(const RadArgs* a, RadStream s) {
     const RadTensor* cu = r2d_opt(a, 3);
     const RadTensor* o  = r2d_opt(a, 4);
     if (!q || !k || !v || !cu || !o) return R2D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 ||
+        o->dtype != RAD_BF16 || cu->dtype != RAD_I32) return R2D_NO(RAD_E_DTYPE);
     if (!r2d_contig(cu) || cu->rank != 1 || cu->shape[0] < 2) return R2D_NO(RAD_E_SHAPE);
     const long long hd = r2d_geti_or(a, "head_dim", 0);
-    if ((hd != 384 && hd != 512 && hd != 768 && hd != 1152) || r2d_geti_or(a, "gqa", 1) != 1 ||
+    if ((hd != 384 && hd != 512 && hd != 640 && hd != 768 && hd != 1024 && hd != 1152) ||
+        r2d_geti_or(a, "gqa", 1) != 1 ||
         r2d_geti_or(a, "causal", 0) != 0 ||
         r2d_geti_or(a, "window", 0) != 0 || r2d_geti_or(a, "block", 0) != 0 ||
         r2d_geti_or(a, "cu_div", 1) != 1)
@@ -1058,7 +1137,12 @@ extern "C" int r2d_rad_attn_dense_wide(const RadArgs* a, RadStream s) {
         return R2D_NO(RAD_E_STRIDE);
     if (hk != nh || hv != nh || ho != nh) return R2D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R2D_NO(RAD_E_SHAPE);
-    if ((q_ld | k_ld | v_ld | o_ld) & 7) return R2D_NO(RAD_E_STRIDE);
+    if ((q_ld | k_ld | v_ld | o_ld) & 7 || (reinterpret_cast<uintptr_t>(q->data) |
+        reinterpret_cast<uintptr_t>(k->data) | reinterpret_cast<uintptr_t>(v->data) |
+        reinterpret_cast<uintptr_t>(o->data)) & 15) return R2D_NO(RAD_E_STRIDE);
+    if (total > INT32_MAX - 64 || nh > 65535 || q_ld > INT32_MAX || k_ld > INT32_MAX ||
+        v_ld > INT32_MAX || o_ld > INT32_MAX || cu->shape[0] > INT32_MAX - (total + 15) / 16)
+        return R2D_NO(RAD_E_SHAPE);
     const int num_seqs = (int)(cu->shape[0] - 1);
     const float scale = (float)r2d_getf(a, "scale", 1.0 / std::sqrt((double)hd));
     dim3 grid((unsigned)((total + 15) / 16 + num_seqs), (unsigned)nh);
@@ -1066,11 +1150,13 @@ extern "C" int r2d_rad_attn_dense_wide(const RadArgs* a, RadStream s) {
     hipLaunchKernelGGL((r2d_attn_wide_kernel<HD>), grid, dim3(256), 0, (hipStream_t)s,           \
                        (const uint16_t*)q->data, (const uint16_t*)k->data,                        \
                        (const uint16_t*)v->data, (uint16_t*)o->data, (const int*)cu->data,        \
-                       num_seqs, scale, (int)q_ld, (int)k_ld, (int)v_ld, (int)o_ld)
-    if (hd == 384)      R2D_WIDE(384);
-    else if (hd == 512) R2D_WIDE(512);
-    else if (hd == 768) R2D_WIDE(768);
-    else                R2D_WIDE(1152);
+                       num_seqs, scale, (int)q_ld, (int)k_ld, (int)v_ld, (int)o_ld, (int)total)
+    if (hd == 384)       R2D_WIDE(384);
+    else if (hd == 512)  R2D_WIDE(512);
+    else if (hd == 640)  R2D_WIDE(640);
+    else if (hd == 768)  R2D_WIDE(768);
+    else if (hd == 1024) R2D_WIDE(1024);
+    else                 R2D_WIDE(1152);
 #undef R2D_WIDE
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
 }

@@ -685,6 +685,11 @@ static void dget_into(const void* d, std::vector<T>& v) {
     if (d && !v.empty()) st_memcpy(v.data(), d, v.size() * sizeof(T), hipMemcpyDeviceToHost);
 }
 
+template <class T>
+static void dput_into(void* d, const std::vector<T>& v) {
+    if (d && !v.empty()) st_memcpy(d, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice);
+}
+
 /* ---- an allocation whose ends are watched.
  *
  * `dalloc` is a bare hipMalloc: a kernel that writes one element past an output lands in the slack
@@ -1010,6 +1015,33 @@ static const RadKernelInfo* find(const Plugin& pl, const char* name) {
             if (!std::strcmp(pl.gen_kernel_at(k)->name, name)) return pl.gen_kernel_at(k);
     return nullptr;
 }
+
+static const RadKernelInfo* find_libref_row(const char* op) {
+    static void* ref = nullptr;
+    if (!ref && g_plugin) {
+        std::string path(g_plugin);
+        path = path.substr(0, path.find_last_of('/') + 1) + "libref.so";
+        ref = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!ref) return nullptr;
+    auto count = (int (*)(void))dlsym(ref, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(ref, "rad_kernel_at");
+    if (!count || !at) return nullptr;
+    for (int i = 0; i < count(); ++i)
+        if (std::strcmp(at(i)->op, op) == 0) return at(i);
+    return nullptr;
+}
+
+static const RadKernelInfo* require_row(const Plugin& pl, const char* name,
+                                        const char* label = nullptr) {
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) ok(label ? label : name, false, "row absent");
+    return r;
+}
+
+#define FIND_ROW_OR_RETURN(r, pl, name) \
+    const RadKernelInfo* r = require_row((pl), (name)); \
+    if (!(r)) return
 
 /* ------------------------------------------------------------------ per-family smoke tests */
 
@@ -12679,14 +12711,128 @@ void attn_dense_h64_f32_cases(const Plugin& pl) {
     ok("attn_dense_h64_f32 agrees with a double softmax/dot oracle", matches);
 }
 
-/* One wide head over every pixel, 384 and 512. */
-void attn_wide_cases(const Plugin& pl) {
-    for (const int64_t hd : { 384, 512 }) {
+/* Reference boost crosses key tiles in two unequal sequences. The CPU oracle reads the same
+ * BF16 operands; the test also proves malformed later segments leave the whole GPU output alone. */
+void attn_dense_ref_cases(const Plugin& pl) {
+    const char* name = "attn_dense_ref_h128_bf16";
+    const RadKernelInfo* row = find(pl, name);
+    if (!row || !g_plugin) { ok(name, false, "row or plugin path absent"); return; }
+    const RadKernelInfo* oracle = find_libref_row("attn_dense_ref");
+    if (!oracle) { ok(name, false, "reference operation unavailable"); return; }
+
+    constexpr int64_t total = 333, hd = 128, guard = 32;
+    const std::vector<int32_t> valid_cu{0, 197, 333}, valid_modes{0, 17, 149, 197, 218, 299, 333};
+    for (int gqa : {1, 2, 4, 7, 8}) {
+        const int64_t width = gqa * hd, elements = total * width;
+        auto q = randv((size_t)elements, 0.7f);
+        auto k = randv((size_t)(total * hd), 0.7f);
+        auto v = randv((size_t)(total * hd), 1.0f);
+        for (int64_t key = 218; key < 299; ++key)
+            for (int64_t dimension = 0; dimension < hd; ++dimension)
+                v[(size_t)(key * hd + dimension)] += 2.0f;
+        void* dq = up_bf16(q), *dk = up_bf16(k), *dv = up_bf16(v);
+        auto bf16 = [](const std::vector<float>& values) {
+            std::vector<uint16_t> result(values.size());
+            for (size_t i = 0; i < values.size(); ++i) result[i] = h_to_bf16(values[i]);
+            return result;
+        };
+        auto hq = bf16(q), hk = bf16(k), hv = bf16(v);
+        std::vector<int32_t> cu = valid_cu, modes = valid_modes;
+        std::vector<float> biases{0, std::log(4.0f)};
+        std::vector<float> initial((size_t)(elements + 2 * guard), 0.25f);
+        void* output_all = up_bf16(initial);
+        void* dcu = up_i32(cu), *dmodes = up_i32(modes), *dbiases = up_f32(biases);
+        if (!dq || !dk || !dv || !output_all || !dcu || !dmodes || !dbiases) {
+            ok(name, false, "allocation failed"); return;
+        }
+        auto* output = static_cast<uint16_t*>(output_all) + guard;
+        const auto initial_bytes = bf16(initial);
+        const std::vector<RadParam> params{PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
+            PI("causal", 0), PS("dtype", "bf16")};
+        auto cpu = [&](std::vector<uint16_t>& result) {
+            std::vector<RadTensor> tensors{T(hq.data(), RAD_BF16, {total, gqa, hd}),
+                T(hk.data(), RAD_BF16, {total, 1, hd}), T(hv.data(), RAD_BF16, {total, 1, hd}),
+                T(cu.data(), RAD_I32, {3}), T(result.data(), RAD_BF16, {total, gqa, hd}),
+                T(modes.data(), RAD_I32, {7}), T(biases.data(), RAD_F32, {2})};
+            RadArgs args = make_args(tensors, params); args.world_size = 1;
+            return oracle->launch(&args, nullptr);
+        };
+        auto gpu = [&]() {
+            dput_into(dcu, cu); dput_into(dmodes, modes);
+            dput_into(dbiases, biases); dput_into(output_all, initial_bytes);
+            return launch(row, {T(dq, RAD_BF16, {total, gqa, hd}), T(dk, RAD_BF16, {total, 1, hd}),
+                T(dv, RAD_BF16, {total, 1, hd}), T(dcu, RAD_I32, {3}),
+                T(output, RAD_BF16, {total, gqa, hd}), T(dmodes, RAD_I32, {7}),
+                T(dbiases, RAD_F32, {2})}, params);
+        };
+        auto guards_intact = [&]() {
+            const auto all = down_bf16(output_all, initial.size());
+            return std::all_of(all.begin(), all.begin() + guard, [](float x) { return x == 0.25f; }) &&
+                   std::all_of(all.end() - guard, all.end(), [](float x) { return x == 0.25f; });
+        };
+        for (int profile = 0; profile < 3; ++profile) {
+            biases = profile == 0 ? std::vector<float>{0, std::log(4.0f)} :
+                     profile == 1 ? std::vector<float>{-16, 16} :
+                                    std::vector<float>{-INFINITY, -INFINITY};
+            std::vector<uint16_t> wanted((size_t)elements);
+            const int reference_status = cpu(wanted), device_status = gpu();
+            ok(fmt("%s gqa%d profile%d launches", name, gqa, profile).c_str(),
+               reference_status == RAD_OK && device_status == RAD_OK);
+            if (reference_status != RAD_OK || device_status != RAD_OK) return;
+            std::vector<float> want(wanted.size());
+            for (size_t i = 0; i < wanted.size(); ++i) want[i] = h_bf16(wanted[i]);
+            const auto got = down_bf16(output, wanted.size());
+            check(fmt("%s gqa%d profile%d unequal/tile-crossing", name, gqa, profile),
+                  got, want, 2e-2);
+            for (size_t sequence = 0; sequence < 2; ++sequence) {
+                const int64_t begin = modes[3 * sequence + 2] * width;
+                const int64_t end = cu[sequence + 1] * width;
+                check(fmt("%s gqa%d profile%d target-sequence%zu", name, gqa, profile, sequence),
+                    std::vector<float>(got.begin() + begin, got.begin() + end),
+                    std::vector<float>(want.begin() + begin, want.begin() + end), 2e-2);
+            }
+            ok(fmt("%s gqa%d output guards", name, gqa).c_str(), guards_intact());
+            if (profile == 0) {
+                biases = {0, 0};
+                std::vector<uint16_t> neutral((size_t)elements);
+                if (cpu(neutral) != RAD_OK) { ok(name, false, "neutral control refused"); return; }
+                std::vector<float> plain(neutral.size());
+                for (size_t i = 0; i < neutral.size(); ++i) plain[i] = h_bf16(neutral[i]);
+                ok(fmt("%s gqa%d boost differs from neutral", name, gqa).c_str(), rel(plain, want) > 0.05);
+            }
+        }
+        if (gqa != 2) continue;
+        for (int invalid = 0; invalid < 10; ++invalid) {
+            cu = valid_cu; modes = valid_modes; biases = {0, 0};
+            if (invalid == 0) cu[2] = (int32_t)total + 1;
+            if (invalid == 1) cu[2] = cu[1] - 1;
+            if (invalid == 2) cu[0] = -1;
+            if (invalid == 3) modes[4] = cu[1] - 1;
+            if (invalid == 4) modes[5] = (int32_t)total + 1;
+            if (invalid == 5) biases[1] = INFINITY;
+            if (invalid == 6) biases[1] = -17.0f;
+            if (invalid == 7) biases[1] = NAN;
+            if (invalid == 8) biases[1] = 17.0f;
+            if (invalid == 9) biases[1] = 3.0e38f;
+            std::vector<uint16_t> wanted((size_t)elements, h_to_bf16(0.25f));
+            const int reference_status = cpu(wanted), device_status = gpu();
+            const auto all = down_bf16(output_all, initial.size());
+            ok(fmt("%s malformed second sequence case%d", name, invalid).c_str(),
+               reference_status == RAD_E_SHAPE && device_status == RAD_OK &&
+               std::all_of(wanted.begin(), wanted.end(), [](uint16_t x) { return x == h_to_bf16(0.25f); }) &&
+               std::all_of(all.begin(), all.end(), [](float x) { return x == 0.25f; }));
+        }
+    }
+}
+
+/* One wide head over every pixel, 384, 512, 640 and 1024. */
+void attn_wide_cases(const Plugin& pl, std::initializer_list<int> widths) {
+    for (const int64_t hd : widths) {
         const std::string row = fmt("attn_dense_h%lld_bf16", (long long)hd);
         const RadKernelInfo* r = find(pl, row.c_str());
         if (!r) { ok(row.c_str(), false, "row absent"); continue; }
         const int64_t N = 300;
-        const std::vector<int32_t> cu = { 0, (int32_t)N };
+        const std::vector<int32_t> cu = { 0, 139, (int32_t)N };
         std::vector<float> qkv = randv((size_t)(N * 3 * hd), 1.0f);
         for (float& x : qkv) x = bfr(x);
         void* d = up_bf16(qkv);
@@ -12696,7 +12842,7 @@ void attn_wide_cases(const Plugin& pl) {
             return t;
         };
         void* dout = dalloc((size_t)(N * hd) * 2);
-        const int rc = launch(r, { col(0), col(1), col(2), T(up_i32(cu), RAD_I32, { 2 }),
+        const int rc = launch(r, { col(0), col(1), col(2), T(up_i32(cu), RAD_I32, { 3 }),
                                    T(dout, RAD_BF16, { N, hd }) },
                               { PI("M", N), PI("head_dim", hd), PI("gqa", 1), PI("causal", 0),
                                 PS("dtype", "bf16") });
@@ -12709,8 +12855,59 @@ void attn_wide_cases(const Plugin& pl) {
                 v[(size_t)(i * hd + t)] = qkv[(size_t)(i * 3 * hd + 2 * hd + t)];
             }
         std::vector<float> want((size_t)(N * hd));
-        host_attn(q, k, v, hd, hd, 1, 1, hd, 0, N, 0, N, false, &want);
-        check(row + " one head over 300 rows", down_bf16(dout, want.size()), want, 2e-2);
+        for (int e = 0; e < 2; ++e)
+            host_attn(q, k, v, hd, hd, 1, 1, hd, cu[(size_t)e], cu[(size_t)e + 1],
+                      cu[(size_t)e], cu[(size_t)e + 1], false, &want);
+        check(row + " one head over two frames", down_bf16(dout, want.size()), want, 2e-2);
+    }
+}
+void attn_wide_cases(const Plugin& pl) { attn_wide_cases(pl, { 384, 512 }); }
+
+void umt5_attention_cases(const Plugin& pl) {
+    FIND_ROW_OR_RETURN(r, pl, "attn_umt5_bf16");
+    constexpr int64_t heads = 2, width = 128, pitch = 131;
+    for (const int64_t rows : { 3, 512 }) {
+        std::vector<float> q(rows * pitch), k(q), v(q), bias(32 * heads);
+        std::vector<float> initial(q), want(q);
+        for (int64_t row = 0; row < rows; ++row) {
+            initial[row * pitch + width] = 21.0f;
+            want[row * pitch + width] = 21.0f;
+        }
+        for (int64_t head = 0; head < heads; ++head) {
+            const int64_t col = head * 64 + 37;
+            if (rows == 3) {
+                q[col] = 1.0f; q[pitch + col] = .5f;
+                k[col] = .75f; k[pitch + col] = .25f;
+                v[col] = head == 0 ? 1.0f : 3.0f;
+                v[pitch + col] = head == 0 ? 3.0f : 1.0f;
+                v[2 * pitch + col] = 16.0f;
+                bias[17 * heads + head] = head == 0 ? .75f : -.125f;
+                bias[heads + head] = head == 0 ? -.125f : .75f;
+                want[col] = head == 0 ? 2.125f : 2.3125f;
+                want[pitch + col] = head == 0 ? 1.9375f : 2.46875f;
+                want[2 * pitch + col] = 16.0f;
+            } else {
+                v[(rows - 1) * pitch + col] = 2.0f;
+                for (int64_t row = 0; row < rows; ++row)
+                    want[row * pitch + col] = 1.0f / 256.0f;
+            }
+        }
+        const std::vector<int32_t> cu = rows == 3 ? std::vector<int32_t>{ 0, 2, 3 }
+                                                  : std::vector<int32_t>{ 0, 512 };
+        auto pitched = [&](void* p) {
+            RadTensor t = T(p, RAD_BF16, { rows, width });
+            t.stride[0] = pitch;
+            return t;
+        };
+        void* dst = up_bf16(initial);
+        const int rc = launch(r, { pitched(up_bf16(q)), pitched(up_bf16(k)), pitched(up_bf16(v)),
+                                   T(up_i32(cu), RAD_I32, { (int64_t)cu.size() }),
+                                   T(up_bf16(bias), RAD_BF16, { 32, heads }), pitched(dst) },
+                              { PI("M", rows), PI("heads", heads), PS("dtype", "bf16") });
+        const std::string name = fmt("attn_umt5_bf16 %lld rows, including pitch gaps", (long long)rows);
+        if (rc != RAD_OK) { ok(name.c_str(), false, "rc " + std::to_string(rc)); continue; }
+        const int64_t bad = differ(down_bf16(dst, want.size()), want);
+        ok(name.c_str(), bad == 0, fmt("%lld values differ", (long long)bad));
     }
 }
 
@@ -38707,6 +38904,9 @@ static void device_phase(const Plugin& pl) {
     if (sel("attn_dense_h96_bf16")) g3::attn_dense_h80_h96_cases(pl, 96);
     if (sel("attn_dense_h64_f32")) g3::attn_dense_h64_f32_cases(pl);
     if (sel("attn_dense_h384_bf16") || sel("attn_dense_h512_bf16")) g3::attn_wide_cases(pl);
+    if (sel("attn_dense_h640_bf16") || sel("attn_dense_h1024_bf16")) g3::attn_wide_cases(pl, { 640, 1024 });
+    if (sel("attn_dense_ref_h128_bf16")) g3::attn_dense_ref_cases(pl);
+    if (sel("attn_umt5_bf16")) g3::umt5_attention_cases(pl);
     if (sel("rms_mod_bf16") || sel("rms_mod_quant_fp8_bf16")) g3::rms_mod_forms(pl);
     if (sel("timestep_embed_bf16")) g3::timestep_round_cases(pl);
     /* LTX-2's. */

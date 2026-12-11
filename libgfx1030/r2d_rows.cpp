@@ -1041,10 +1041,6 @@ static const RadConstraint cDflashSelect[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cDflashMarkov[] = {
-    C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
-    C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
-};
 /* dflash_tree's frontier (nodes x top_k children) and its node table live in LDS. */
 static const RadConstraint cDflashTree[] = {
     C_GE("steps", 1), C_LE("steps", 63), C_GE("top_k", 1), C_LE("top_k", 32),
@@ -1059,20 +1055,6 @@ static const RadConstraint cNormJoin[] = {
 };
 static const RadConstraint cNormJoinRoute[] = {
     C_GE("n", 128), C_LE("n", 6144), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cPairArgmax[] = {
-    C_GE("n", 1), C_IN("dtype", "f32 fp32"),
-};
-static const RadConstraint cLiliCand[] = {
-    C_GE("k", 2), C_LE("k", 64), C_GE("world", 1), C_LE("world", 16), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cLiliAttn[] = {
-    C_GE("head_dim", 1), C_LE("head_dim", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cLiliFactor[] = { C_IN("dtype", "bf16") };
-static const RadConstraint cLiliWalk[] = { C_GE("k", 1), C_LE("k", 64), C_IN("dtype", "bf16") };
-static const RadConstraint cExpertScale[] = {
-    C_GE("top_k", 1), C_LE("top_k", 64), C_GE("n_expert", 1), C_IN("dtype", "bf16"),
 };
 /* Runtime LoRA. Any M, K and N: the scalar kernels loop over whatever extents arrive, and the grid
  * is M blocks (shrink) or M strips of 256 columns (expand). R and S are bounded only by the shims'
@@ -1129,36 +1111,6 @@ static const RadConstraint cHcReadE4m3[] = {
 };
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMhcPlain[] = {
-    C_GE("M", 1),  C_LE("M", 65535), C_GE("n", 1),          C_LE("n", 16384),
-    C_GE("hc", 2), C_LE("hc", 8),    C_IN("dtype", "bf16"),
-};
-/* GLM's split projection only: eight 2048-column chunks of a 4 x 4096 residual. */
-static const RadConstraint cMhcPrePartial[] = {
-    C_GE("M", 1),     C_LE("M", 65535), C_EQ("n", 4096),   C_EQ("hc", 4),     C_EQ("chunk", 2048),
-    C_GE("first", 0), C_LE("first", 7), C_GE("chunks", 1), C_LE("chunks", 8), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMhcPreFinish[] = {
-    C_GE("M", 1),        C_LE("M", 65535),      C_EQ("n", 4096),       C_EQ("hc", 4),
-    C_EQ("chunk", 2048), C_IN("dtype", "bf16"), C_GE("iterations", 1), C_LE("iterations", 256),
-};
-static const RadConstraint cKdaUpdate[] = {
-    C_GE("M", 1),          C_GE("heads", 1),    C_LE("heads", 65535),
-    C_EQ("head_k", 128),   C_EQ("head_v", 128), C_IN("mode", "prefill verify"),
-    C_IN("dtype", "bf16"),
-};
-/* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
- * rows): Nemotron-H's 64. */
-static const RadConstraint cSsdUpdate[] = {
-    C_GE("M", 1),           C_GE("heads", 1),     C_LE("heads", 65535),
-    C_EQ("d_state", 128),   C_GE("head_dim", 16), C_LE("head_dim", 256),
-    C_DIV("head_dim", 16),  C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMhcPre[] = {
-    C_GE("M", 1),          C_LE("M", 65535),      C_GE("n", 1),
-    C_LE("n", 16384),      C_GE("hc", 2),         C_LE("hc", 8),
-    C_IN("dtype", "bf16"), C_GE("iterations", 1), C_LE("iterations", 256),
 };
 static const RadConstraint cDsaPool[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("ratio", 4),
                                           C_IN("dtype", "bf16") };
@@ -1519,11 +1471,6 @@ static const RadConstraint cQsaTailStore[] = {
 /* No dtype: every operand is f32 or i32. */
 static const RadConstraint cQsaSelect[] = { C_GE("blocks", 1), C_GE("topk", 1), C_GE("ratio", 1) };
 
-/* The two byte planes are read by pitch, so only positivity is fixed: any block extent and any
- * ring depth the device can address. */
-static const RadConstraint cKvResolve[] = {
-    C_GE("blocks", 1), C_GE("slots", 1), C_GE("sel_pitch", 1), C_GE("block_bytes", 1),
-};
 
 /* A lane owns n/32 dims of both operands, so n is a wave multiple, at most eight of them. The
  * head bound is the register file: the query stays resident across the block loop. */
@@ -1670,9 +1617,6 @@ static const RadConstraint cRmsNormQuantI8g[] = {
 static const RadConstraint cAddRmsNorm[] = {
     C_GE("n", 1), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cKvLenTrim[] = {
-    C_GE("trim", 0), C_LE("max_seqs", 64),
-};
 static const RadConstraint cPrefetch[] = {
     C_GE("bytes", 1),
 };
@@ -1784,9 +1728,6 @@ static const RadConstraint cGatedHadQuantI8[] = {
 };
 static const RadConstraint cGdnGatedNormHadQuantI8[] = {
     C_DIV("n", 128), C_LE("group", 512), C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cDequantW4Bf16[] = {
-    C_DIV("N", 16), C_DIV("K", 64), C_IN("dtype", "w4"),
 };
 
 /* ---- the int4 / int8 / rotated-quant family, retained ------------------------------------------
@@ -2106,10 +2047,6 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* The n-gram hash reads no activation, so no dtype. The shift window lives in a register array;
  * `ngram` past 8 would spill it to scratch. */
 static const RadConstraint cNgramIds[]  = { C_GE("ngram", 2), C_LE("ngram", 8), C_GE("heads", 1) };
-/* PLE's gate. `n` is the per-stream width every reduction runs over within a workgroup; 4096 is
- * 16 values per thread at 256 threads, what the register arrays hold. */
-static const RadConstraint cPleGate[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_LE("n", 4096),
-                                            C_GE("hc", 2) };
 /* PLE's convolution. The kernel bounds (width-1)*dilation, the state write-back's register
  * window, at 16; a constraint cannot express a product, so these are the tightest separate caps
  * admitting every combination under it. */
@@ -2144,15 +2081,7 @@ static const RadConstraint cKvStoreK6v4[] = { C_GE("block_size", 1), C_DIV("head
                                               C_IN("kv_dtype", "k6_v4") };
 static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
                                             C_IN("mode", "neox mrope gptj imrope axial imrope_gptj") };
-/* The vision tower's rows. The GEMM stages 16-byte chunks, so K is a multiple of 8; the norm and
- * the position embedding take any width. */
-static const RadConstraint cLayernorm[] = { C_GE("n", 1), C_IN("dtype", "bf16") };
-static const RadConstraint cGridEmbed[] = { C_GE("n", 1), C_GE("side", 1), C_IN("dtype", "bf16") };
-/* window_order has no dtype of its own: its operands are i32 by schema, `M` the only band. */
-static const RadConstraint cWindowOrder[] = { C_GE("M", 1) };
 static const RadConstraint cGemmBias[]  = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
-/* The f32 GEMM reads its rows a float at a time: any K. */
-static const RadConstraint cGemmBiasF32[] = { C_GE("M", 1), C_IN("dtype", "f32") };
 static const RadConstraint cSampleVoc[] = { C_GE("n_vocab", 1) };
 static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
@@ -2173,13 +2102,8 @@ static const RadConstraint cLogitsVocab[] = { C_DIV("n_embd", 256), C_IN("dtype"
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
-static const RadConstraint cL2Clip[] = { C_IN("dtype", "bf16"), C_GE("group", 1) };
 static const RadConstraint cSconvRes[] = { C_IN("dtype", "bf16"), C_GE("width", 2),
                                            C_LE("width", 8), C_GE("heads", 0) };
-static const RadConstraint cAttnResMix[] = {
-    C_GE("n_state", 0), C_LE("n_state", 15), C_GE("n_query", 1), C_LE("n_query", 4),
-    C_IN("dtype", "bf16"),
-};
 #define R2D_REL_C(NAME, G, KV)                                                                    \
     static const RadConstraint NAME[] = {                                                          \
         C_EQ("head_dim", 128), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),          \
@@ -2238,6 +2162,12 @@ static const RadConstraint cAttnDenseH384[] = {
 };
 static const RadConstraint cAttnDenseH512[] = {
     C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH640[] = {
+    C_EQ("head_dim", 640), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH1024[] = {
+    C_EQ("head_dim", 1024), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cAttnDenseH768[] = {
     C_EQ("head_dim", 768), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
@@ -2330,13 +2260,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r2d_rad_embed_lookup_q, nullptr, r2d_rad_layout_embed_q, nullptr,
   r2d_shape_embed_lookup_q },
 
-{ "ple_gate_bf16", "ple_gate", "norm",
-  "PLE's dot-product gate, one workgroup a (row, stream) pair",
-  "n up to 4096 -- every reduction is over one stream's n and lives in a workgroup",
-  "bf16 activations, F32 norm gains",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cPleGate), NOTUNE,
-  nullptr, nullptr, r2d_rad_ple_gate },
 
 { "ple_conv_bf16", "ple_conv", "norm",
   "PLE's dilated depthwise conv, silu and residual add; one thread a channel",
@@ -2475,71 +2398,12 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r2d_rad_rmsnorm_p, nullptr, nullptr, nullptr,
   r2d_shape_unary },
 
-{ "layernorm_bf16", "layernorm", "norm",
-  "layer norm with a gain and an optional bias, two passes over the row",
-  "any n; mean and variance accumulate in f32 and only the store narrows",
-  "bf16 or f32 x, bf16 y, f32 or bf16 gain and bias",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cLayernorm), NOTUNE,
-  nullptr, nullptr, r2d_rad_layernorm, nullptr, nullptr, nullptr,
-  r2d_shape_layernorm },
 
-{ "grid_embed_bf16", "grid_embed", "elem",
-  "a learned position grid resampled bilinearly to each row's grid and added in",
-  "any n and side; coord [4, M] dense; one workgroup a row",
-  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cGridEmbed), NOTUNE,
-  nullptr, nullptr, r2d_rad_grid_embed, nullptr, nullptr, nullptr,
-  r2d_shape_grid_embed },
 
-{ "grid_embed_aa_bf16", "grid_embed_aa", "elem",
-  "a learned position grid resampled as torch's antialiased bilinear and added in (SigLIP2)",
-  "side up to 1024, any n; coord [4, M] dense; one workgroup a row, its taps in LDS",
-  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cGridEmbed), NOTUNE,
-  nullptr, nullptr, r2d_rad_grid_embed_aa, nullptr, nullptr, nullptr,
-  r2d_shape_grid_embed },
 
-{ "grid_embed_cpe_bf16", "grid_embed_cpe", "elem",
-  "a learned position grid resampled half-pixel bilinear onto a square and cropped (RADIO's CPE)",
-  "any n and side; coord [4, M] dense; one workgroup a row",
-  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cGridEmbed), NOTUNE,
-  nullptr, nullptr, r2d_rad_grid_embed_cpe, nullptr, nullptr, nullptr,
-  r2d_shape_grid_embed_cpe },
 
-{ "grid_embed_hw_bf16", "grid_embed_hw", "elem",
-  "a learned position grid resampled half-pixel bilinear onto the grid's own height and width "
-  "(Inkling 2)",
-  "any n and side; coord [4, M] dense; one workgroup a row",
-  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cGridEmbed), NOTUNE,
-  nullptr, nullptr, r2d_rad_grid_embed_hw, nullptr, nullptr, nullptr,
-  r2d_shape_grid_embed_cpe },
 
-{ "grid_embed_pad_bf16", "grid_embed_pad", "elem",
-  "the position grid resampled half-pixel bilinear with zero-padded off-table taps and added in "
-  "(Muse's)",
-  "any n and side; coord [4, M] dense; one workgroup a row",
-  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cGridEmbed), NOTUNE,
-  nullptr, nullptr, r2d_rad_grid_embed_pad, nullptr, nullptr, nullptr,
-  r2d_shape_grid_embed_pad },
 
-{ "window_order_i32", "window_order", "elem",
-  "the window-attention permutation of one pass from its coordinate planes: idx, its inverse, "
-  "the swapped one-offset rope positions and the cumulative window boundaries",
-  "M in [1, P); one workgroup the pass",
-  "i32 coord [4, P] and cu [S+1]; i32 idx, inv, pos [2, P] and cuw [P+1]",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cWindowOrder), NOTUNE,
-  nullptr, nullptr, r2d_rad_window_order, nullptr, nullptr, nullptr,
-  r2d_shape_window_order },
 
 { "gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
   "biased GEMM C = res + act(A @ W^T + bias) over 64-deep K tiles, the K tail staged as zeros, "
@@ -2552,21 +2416,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r2d_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
   r2d_shape_gemm_nt_bias },
 
-{ "gemm_f32_nt_bias", "gemm_nt_bias", "gemm",
-  "biased f32 GEMM C = res + act(A @ W^T + bias): a register-blocked FMA tile of 128 rows by 128, "
-  "96, 64 or 32 columns over LDS-staged 16-deep K slabs, the activation and residual in the store",
-  "any M, N and K; A and C at their own row pitches; `res` may be the output itself",
-  "f32 A / W, f32 or bf16 bias, f32 accumulate, C f32 or bf16 with res in C's dtype (each epilogue "
-  "step rounded to C's dtype)",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cGemmBiasF32), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_f32_nt_bias, nullptr, nullptr, nullptr,
-  r2d_shape_gemm_nt_bias },
-{ "gemm_f32_nt", "gemm_nt", "gemm",
-  "unbiased f32 GEMM on the shared FMA tile", "pitched A and Y, contiguous W", "f32",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cF32Row), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_f32_nt, nullptr, nullptr, nullptr, r2d_shape_gemm_nt },
 
 { "attn_dense_h64_f32", "attn_dense", "attn",
   "f32 causal encoder attention without a global score plane", "M <= 512, head_dim 64, gqa 1", "f32",
@@ -2798,21 +2647,6 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r2d_rad_silu_mul, nullptr, nullptr, nullptr,
   r2d_shape_silu_mul },
-{ "situ_mul_bf16", "situ_mul", "elem",
-  "SiTU gated product over a fused [M, 2n] gate_up, Inkling 2's expert activation",
-  "any n; the gate is the first half; a cap of 0 is no softcap",
-  "bf16 in and out, fp32 arithmetic",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cBf16Row), NOTUNE,
-  nullptr, nullptr, r2d_rad_situ_mul, nullptr, nullptr, nullptr,
-  r2d_shape_silu_mul },
-{ "l2_clip_bf16", "l2_clip", "elem",
-  "Inkling 2's per-group L2 clip with an optional scale and a position tau; one wave a (row, group)",
-  "any group size dividing n",
-  "bf16 activations and scale, i32 positions; pitched x and y, y may alias x",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cL2Clip), NOTUNE,
-  nullptr, nullptr, r2d_rad_l2_clip },
 { "sconv_res_bf16", "sconv_res", "conv",
   "Inkling 2's short convolution with its residual and dynamic taps; one thread a channel",
   "width up to 8, undilated; heads 0 or a count dividing n",
@@ -2827,14 +2661,6 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cSconvRes), NOTUNE,
   nullptr, nullptr, r2d_rad_sconv_res_add },
-{ "attn_res_mix_bf16", "attn_res_mix", "norm",
-  "block attention residuals over bf16 states, cur and addend, f32 query and gain",
-  "any M and n; one workgroup a row; depth at most 16, queries at most 4",
-  "bf16 states, cur, addend and y; f32 query and w",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cAttnResMix), NOTUNE,
-  nullptr, nullptr, r2d_rad_attn_res_mix, nullptr, nullptr, nullptr,
-  r2d_shape_attn_res_mix },
 /* attn_paged_rel (Inkling 2's attention, r2d_attn_rel.hip): head_dim 128 at gqa 1, 2, 3, 4 and 8,
  * bf16 or int8 cache, any window (0 is full) and causal or not. One entry per cache form picks the
  * kernel per launch: the WMMA prefill, the packed WMMA verify, the split-KV decode, or the generic
@@ -3122,19 +2948,6 @@ R2D_REL_ROW(8, i8kv, i8kv, cRelG8I8, "int8 (an f16 scale of K and of V per token
   nullptr, nullptr, r2d_rad_sample_dry, nullptr, nullptr, nullptr,
   r2d_shape_sample_dry },
 
-{ "sample_ngram_ban_f32", "sample_ngram_ban", "sample",
-  "the windowed no-repeat-ngram ban (Unlimited-OCR's SlidingWindowNoRepeatNgramProcessor): every "
-  "token that would complete an n-gram the last `window` tokens of the row's history contain is "
-  "set to -infinity",
-  "any vocabulary; ONE BLOCK A ROW, the search positions dealt across its threads, the n-1-token "
-  "prefix staged in LDS. Integer comparisons and one constant store, so it is bit-identical to "
-  "libref; the same column written by two positions is an idempotent -infinity",
-  "f32 logits in place, i32 history, i32 {n, window} per-row pair",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cSampleVoc), NOTUNE,
-  /* No `opd_shape`: r2d_shapes.cpp declares the sampler's shapes, and the oracle (libref) describes
-   * this op for the tools that ask. */
-  nullptr, nullptr, r2d_rad_sample_ngram_ban },
 
 { "sample_temp_f32", "sample_temp", "sample",
   "per-request temperature",
@@ -5085,42 +4898,6 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGdnConvRecurrentUpdate), NOTUNE,
   nullptr, nullptr, r2d_rad_gdn_conv_recurrent_update_had },
 
-{ "kda_update_k128_v128_bf16", "kda_update", "gdn", "per-channel KDA recurrence and candidate rollback",
-  "heads 1..65535, K=V=128, prefill and verify", "bf16 activations, f32 gates and state",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cKdaUpdate), NOTUNE,
-  nullptr, nullptr, r2d_rad_kda_update, nullptr, nullptr, nullptr,
-  r2d_shape_kda_update },
-{ "ssd_update_n128_bf16", "ssd_update", "gdn", "Mamba-2 recurrence and candidate states",
-  "heads 1..65535, d_state 128, head_dim a multiple of 16 up to 256, prefill and verify",
-  "bf16 activations, f32 A_log, dt_bias, D and state",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cSsdUpdate), NOTUNE,
-  nullptr, nullptr, r2d_rad_ssd_update, nullptr, nullptr, nullptr,
-  r2d_shape_ssd_update },
-{ "mhc_pre_bf16", "mhc_pre", "norm", "manifold residual gates and Sinkhorn mixing",
-  "M 1..65535, n 1..16384, hc 2..8, iterations 1..256", "bf16 activation, f32 weights and coefficients",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMhcPre), NOTUNE,
-  nullptr, nullptr, r2d_rad_mhc_pre, nullptr, nullptr, nullptr,
-  r2d_shape_mhc_pre },
-{ "mhc_pre_partial_bf16", "mhc_pre_partial", "norm", "mHC projection partials of a chunk range",
-  "n 4096, hc 4, chunk 2048 (GLM)", "bf16 activation, f32 weights and partials",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMhcPrePartial), NOTUNE,
-  nullptr, nullptr, r2d_rad_mhc_pre_partial, nullptr, nullptr, nullptr,
-  r2d_shape_mhc_pre_partial },
-{ "mhc_pre_finish_bf16", "mhc_pre_finish", "norm", "mHC gates and Sinkhorn mixing from gathered partials",
-  "n 4096, hc 4, chunk 2048 (GLM), iterations 1..256", "bf16 activation, f32 partials and coefficients",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMhcPreFinish), NOTUNE,
-  nullptr, nullptr, r2d_rad_mhc_pre_finish, nullptr, nullptr, nullptr,
-  r2d_shape_mhc_pre_finish },
-{ "mhc_post_bf16", "mhc_post", "norm", "source-to-destination manifold residual update",
-  "M 1..65535, n 1..16384, hc 2..8", "bf16 activation, f32 coefficients",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMhcPlain), NOTUNE,
-  nullptr, nullptr, r2d_rad_mhc_post, nullptr, nullptr, nullptr,
-  r2d_shape_mhc_post },
-{ "mhc_contract_bf16", "mhc_contract", "norm", "mean over manifold residual streams",
-  "M 1..65535, n 1..16384, hc 2..8", "bf16",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMhcPlain), NOTUNE,
-  nullptr, nullptr, r2d_rad_mhc_contract, nullptr, nullptr, nullptr,
-  r2d_shape_mhc_contract },
 
 /* ---------------------------------------------------------------- the gated residual --------
  * r2d_hc_bf16.hip. Three rows; the read is two launches behind one entry point, because `x`
@@ -5900,14 +5677,6 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cGemmW8A8Tiled), ROW(tGemmTiled), nullptr,
   nullptr, nullptr, r2d_rad_gemm_w8a8_tiled, nullptr, r2d_rad_layout_w8a8, r2d_rad_relayout_w8a8 },
 
-{ "dequant_w4_bf16", "dequant_w4", "gemm",
-  "the packed 4-bit weight back to row-major bf16, undoing the WMMA fragment order",
-  "N a multiple of 16, K a multiple of 64; group must divide K; one thread per packed dword",
-  "4-bit in with an f16 scale and a zero in the dword's high half, bf16 out",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cDequantW4Bf16), NOTUNE,
-  nullptr, nullptr, r2d_rad_dequant_w4, nullptr, nullptr, nullptr,
-  r2d_shape_dequant_w4 },
 
 { "scale_rows_bf16", "scale_rows", "elem",
   "one scalar a row, optionally through a sigmoid, broadcast across the row",
@@ -6364,17 +6133,6 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 /* The residency map of a streamed KV group, in one workgroup: the CLOCK hand is serial state and
  * the phases are barriers. The copies run in the same launch. */
-{ "kv_resolve_i32", "kv_resolve", "attn",
-  "turn selected KV block ids into ring slots, evict by CLOCK and copy misses in from the host",
-  "any block count, ring depth and block byte extent; the mirror and the ring are read by byte "
-  "pitch, so every cache layout is the same launch",
-  "i32 selection and residency maps, u8 host mirror, the group's KV cache; the selection and both "
-  "maps are rewritten in place. A call that needs more distinct blocks than slots latches "
-  "ctl[3] and leaves those entries naming blocks, never a fabricated slot",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cKvResolve), NOTUNE,
-  nullptr, nullptr, r2d_rad_kv_resolve, r2d_rad_kv_resolve_scratch, nullptr, nullptr,
-  r2d_shape_kv_resolve },
 
 /* The indexer's score. One workgroup per query, one wave per block: a lane owns n/32 consecutive
  * dims of the query heads and the block key, so a head's dot product is one wave reduction and the
@@ -6696,13 +6454,6 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_add_rmsnorm, nullptr, nullptr, nullptr,
   r2d_shape_add_rmsnorm, nullptr, r2d_fuse_add_rmsnorm },
 
-{ "kv_len_trim", "kv_len_trim", "misc",
-  "a batch's per-sequence context lengths less a runtime trim, one workgroup",
-  "at most 64 sequences; the trim is the extent of `tail`",
-  "int32 in, int32 out, clamped at zero",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cKvLenTrim), NOTUNE,
-  nullptr, nullptr, r2d_rad_kv_len_trim, nullptr, nullptr, nullptr, nullptr, nullptr },
 
 /* Reads its weight's stored bytes, whatever form the weight's GEMM gave them (RAD_LAYOUT_ANY). */
 { "prefetch", "prefetch", "misc",
@@ -7131,24 +6882,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr,
   r2d_shape_dflash_conv_add_rmsnorm },
 
-{ "dflash_markov_greedy_bf16", "dflash_markov_greedy", "dflash",
-  "Full-vocabulary DSpark Markov bias and serial greedy argmax; dependent positions each follow "
-  "a complete scan of the draft-head vocabulary",
-  "steps >= 1, rank a multiple of 32 and <= 512, 64 vocabulary ids per scratch tile",
-  "bf16 logits and codebooks, i32 anchor, f32/i32 tile winners, i32 tokens out",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cDflashMarkov), NOTUNE,
-  nullptr, nullptr, r2d_rad_dflash_markov_greedy, nullptr, nullptr, nullptr,
-  r2d_shape_dflash_markov },
 
-{ "dflash_markov_greedy_f32", "dflash_markov_greedy_f32", "dflash",
-  "Full-vocabulary DSpark greedy walk with F32 base logits",
-  "steps >= 1, rank a multiple of 32 and <= 512, 64 vocabulary ids per scratch tile",
-  "f32 logits, bf16 codebooks, i32 anchor, f32/i32 tile winners, i32 tokens out",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cDflashMarkov), NOTUNE,
-  nullptr, nullptr, r2d_rad_dflash_markov_greedy_f32, nullptr, nullptr, nullptr,
-  r2d_shape_dflash_markov_f32 },
 
 { "dflash_select_bf16", "dflash_select", "dflash",
   "DFlash2 candidate selector: the low-rank edge scores and the greedy walk over them, one "
@@ -7175,51 +6909,10 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
  * opd_shape: libref has no row for them, and tests/r2d_emu holds their source to the replaced chain
  * bit for bit on the host. pair_argmax is described as libref describes it. */
 /* LiLiCorr's correlator: a few microseconds of a draft step each (r2d_lili.hip). */
-{ "lili_cand_bf16", "lili_cand", "draft",
-  "LiLiCorr candidates: the ranks' logprob rows merged, five rank features through layernorm, "
-  "the up projection and silu, and the lattice rows' additive part",
-  "k <= 64, world <= 16; one workgroup a draft position",
-  "f32 stats, layernorm and up projection; bf16 activations, slot and rank tables; i32 cand",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cLiliCand), NOTUNE,
-  nullptr, nullptr, r2d_rad_lili_cand, nullptr, nullptr, nullptr,
-  r2d_shape_lili_cand },
-{ "lili_attn_bf16", "lili_attn", "draft",
-  "LiLiCorr lattice attention with learned slot biases, no mask",
-  "steps * k <= 64, head_dim <= 128; one workgroup a (sequence, head)",
-  "bf16 qkv and out, f32 biases",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cLiliAttn), NOTUNE,
-  nullptr, nullptr, r2d_rad_lili_attn, nullptr, nullptr, nullptr,
-  r2d_shape_lili_attn },
-{ "lili_factor_bf16", "lili_factor", "draft",
-  "LiLiCorr factor input [h | a | h * a]",
-  "any M and n; one workgroup a row",
-  "bf16",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cLiliFactor), NOTUNE,
-  nullptr, nullptr, r2d_rad_lili_factor, nullptr, nullptr, nullptr,
-  r2d_shape_lili_factor },
-{ "lili_walk_bf16", "lili_walk", "draft",
-  "LiLiCorr normalised edge scores and their greedy walk",
-  "k <= 64, steps * k * k <= 512; one workgroup a sequence",
-  "bf16 edges and anchor, i32 cand and tokens, f32 scores",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cLiliWalk), NOTUNE,
-  nullptr, nullptr, r2d_rad_lili_walk, nullptr, nullptr, nullptr,
-  r2d_shape_lili_walk },
 
 /* pair_argmax, the sandwich-norm joins and expert_scale. The joins and expert_scale have no
  * opd_shape: libref has no row for them, and tests/r2d_emu holds their source to the replaced chain
  * bit for bit on the host. pair_argmax is described as libref describes it. */
-{ "pair_argmax_f32", "pair_argmax", "select",
-  "the top-1 of a row of (id, value) pairs, ties to the lower id, negative ids skipped",
-  "any M and n; one wave a row; the outputs one element a row at their own pitch",
-  "f32 pairs (int32 id bits, f32 value), i32 idx, f32 val",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cPairArgmax), NOTUNE,
-  nullptr, nullptr, r2d_rad_pair_argmax_f32, nullptr, nullptr, nullptr,
-  r2d_shape_pair_argmax },
 
 { "norm_add_norm_bf16", "norm_add_norm", "norm",
   "post-norm, residual add, next pre-norm: one block a row, rounding where the chain rounds",
@@ -7254,13 +6947,6 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   ROW(cNormJoin), NOTUNE,
   nullptr, nullptr, r2d_rad_join_add_scale_bf16 },
 
-{ "expert_scale_bf16", "expert_scale", "moe",
-  "routing weight times its expert's scale, in place: one thread an element",
-  "any M, top_k <= 64, row pitches honoured",
-  "i32 ids, bf16 table and weights",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cExpertScale), NOTUNE,
-  nullptr, nullptr, r2d_rad_expert_scale_bf16 },
 
 /* Runtime LoRA, the scalar f32 rows (r2d_lora_bf16.hip). No opd_shape: libref describes both ops,
  * so rad-kbench draws the same operands for this row as for the oracle (`slot` in [0, S], S a base
@@ -7375,6 +7061,38 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH512), NOTUNE,
   nullptr, nullptr, r2d_rad_attn_dense_wide },
+
+{ "attn_dense_h640_bf16", "attn_dense", "attn",
+  "one 640-wide head over every pixel in each video frame",
+  "head_dim 640 split across eight waves, 16 queries a workgroup",
+  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cAttnDenseH640), NOTUNE,
+  nullptr, nullptr, r2d_rad_attn_dense_wide },
+
+{ "attn_dense_h1024_bf16", "attn_dense", "attn",
+  "one 1024-wide head over every pixel in each video frame",
+  "head_dim 1024 split across eight waves, 16 queries a workgroup",
+  "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cAttnDenseH1024), NOTUNE,
+  nullptr, nullptr, r2d_rad_attn_dense_wide },
+
+{ "attn_dense_ref_h128_bf16", "attn_dense_ref", "attn",
+  "dense attention with a logit bias on target queries to reference keys",
+  "head_dim 128, 1/2/4/7/8 query heads a KV head",
+  "bf16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cAttnDenseH128), NOTUNE,
+  nullptr, nullptr, r2d_rad_attn_dense_ref_h128 },
+
+{ "attn_umt5_bf16", "attn_umt5", "attn",
+  "UMT5 signed relative-position attention",
+  "head_dim 64, up to 512 tokens per sequence",
+  "bf16 operands and learned bias, f32 softmax",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cGenBf16), NOTUNE,
+  nullptr, nullptr, r2d_rad_attn_umt5 },
 
 { "attn_dense_h768_bf16", "attn_dense", "attn",
   "one 768-wide head over every row of a segment: an image encoder's mid-block attention",
@@ -7769,7 +7487,7 @@ extern "C" int rad_kernel_chain(int i) {
         "moe_gemm_bf16", "silu_mul_bf16",
         /* the pass's single launches at decode heights: the n-gram ids, the connection's entry,
          * the rotary table, the n-gram block's gate, convolution and sum */
-        "ngram_ids_i32", "ngram_hint_i32", "hc_enter_bf16", "rope_table_f32", "ple_gate_bf16",
+        "ngram_ids_i32", "ngram_hint_i32", "hc_enter_bf16", "rope_table_f32",
         "ple_conv_bf16",
         "add_bf16", "mul_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
