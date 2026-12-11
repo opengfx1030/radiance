@@ -41,9 +41,6 @@
 #include <cstdlib>
 #include <cstring>
 
-/* The f32 reference encoder shares rope's schema but keeps its activations in f32 (r2d_audio.hip,
- * libr4d's encoder_rope). */
-extern "C" int r2d_rad_encoder_rope(const RadArgs*, RadStream);
 
 namespace {
 
@@ -2384,6 +2381,40 @@ extern "C" int r2d_rad_gelu_mul(const RadArgs* a, RadStream s) {
 
 /* ------------------------------------------------------------------ rope */
 
+__global__ __launch_bounds__(256) void encoder_rope_f32_kernel(
+    float* x, const int* positions, int heads, int pitch, float theta, float scale) {
+    const int r = blockIdx.x;
+    for (int k = threadIdx.x; k < heads * 32; k += 256) {
+        const int h = k / 32, j = k % 32;
+        float* row = x + (size_t)r * pitch + h * 64;
+        const float angle = positions[r] / scale / powf(theta, (2.0f * j) / 64.0f);
+        float sn, cs;
+        sincosf(angle, &sn, &cs);
+        const float a = row[j], b = row[j + 32];
+        row[j] = a * cs - b * sn; row[j + 32] = a * sn + b * cs;
+    }
+}
+
+static int encoder_rope_f32(const RadArgs* a, RadStream s) {
+    const auto *x = r2d_opt(a, 0), *p = r2d_opt(a, 1);
+    if (!x || !p || x->dtype != RAD_F32 || p->dtype != RAD_I32) return R2D_NO(RAD_E_DTYPE);
+    const long long nh = r2d_geti_or(a, "n_head", 0), nk = r2d_geti_or(a, "n_head_kv", 0);
+    const char* mode = r2d_gets(a, "mode");
+    if (r2d_geti_or(a, "head_dim", 0) != 64 || r2d_geti_or(a, "rotary_dim", 64) != 64 ||
+        nh < 1 || nh > 64 || nk != nh || !mode || std::strcmp(mode, "neox") || p->rank != 1 ||
+        r2d_gets(a, "sections") || r2d_getf(a, "yarn_factor", 0) != 0 ||
+        r2d_getf(a, "llama3_factor", 0) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
+    long long rx = 0;
+    const auto xp = r2d_rows_pitch(x, 3 * nh * 64, &rx), rows = r2d_numel(p);
+    if (xp < 0 || !r2d_contig(p)) return R2D_NO(RAD_E_STRIDE);
+    const float theta = r2d_getf(a, "theta", 10000), scale = r2d_getf(a, "scale", 1);
+    if (rows < 1 || rows > 65535 || rx < rows || xp > 0x7fffffffll || !(theta > 0) || !(scale > 0))
+        return R2D_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(encoder_rope_f32_kernel, dim3((unsigned)rows), dim3(256), 0, (hipStream_t)s,
+        (float*)x->data, (const int*)p->data, (int)(nh + nk), (int)xp, theta, scale);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+}
+
 enum { RP_QKV = 0, RP_POS };
 
 extern "C" int r2d_rad_rope(const RadArgs* a, RadStream s) {
@@ -2393,7 +2424,7 @@ extern "C" int r2d_rad_rope(const RadArgs* a, RadStream s) {
     // ERNIE-5.5's rotated tail (rotary_offset) and inverse rotation: only 0 and 0 are here.
     if (r2d_geti_or(a, "rotary_offset", 0) != 0 || r2d_geti_or(a, "inverse", 0) != 0)
         return R2D_NO(RAD_E_UNSUPPORTED);
-    if (qkv->dtype == RAD_F32) return r2d_rad_encoder_rope(a, s);
+    if (qkv->dtype == RAD_F32) return encoder_rope_f32(a, s);
     R2D_NEED(dt_bf16(qkv));
     R2D_NEED(dt_i32(pos));
     /* A component list is read at its own pitch: a [C, M] view of a [C, P] buffer (a tower's

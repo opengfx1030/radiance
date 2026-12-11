@@ -158,12 +158,15 @@ static std::string fmt(const char* f, ...) {
 
 struct Plugin {
     void* h = nullptr;
+    void* h_gen = nullptr;
     uint32_t (*abi)(void) = nullptr;
     const RadPluginInfo* (*info)(void) = nullptr;
     int (*schema_count)(void) = nullptr;
     const RadOpSchema* (*schema_at)(int) = nullptr;
     int (*kernel_count)(void) = nullptr;
     const RadKernelInfo* (*kernel_at)(int) = nullptr;
+    int (*gen_kernel_count)(void) = nullptr;
+    const RadKernelInfo* (*gen_kernel_at)(int) = nullptr;
     /* Test hooks, not part of the plugin ABI: libr2d's own, resolved from the same .so. halo.h
      * explains why the wave count cannot be compared any other way. */
     void (*pin_mw)(int) = nullptr;
@@ -264,6 +267,19 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "rad_kernel_schema_at", &pl->schema_at);
     okall &= sym(pl->h, "rad_kernel_count", &pl->kernel_count);
     okall &= sym(pl->h, "rad_kernel_at", &pl->kernel_at);
+    {
+        const std::string p(path);
+        const size_t sl = p.find_last_of('/');
+        const std::string gp = (sl == std::string::npos ? std::string() : p.substr(0, sl + 1)) + "libgeneric.so";
+        if ((pl->h_gen = dlopen(gp.c_str(), RTLD_NOW | RTLD_LOCAL))) {
+            void* p1 = dlsym(pl->h_gen, "rad_kernel_count");
+            void* p2 = dlsym(pl->h_gen, "rad_kernel_at");
+            if (p1 && p2) {
+                std::memcpy(&pl->gen_kernel_count, &p1, sizeof p1);
+                std::memcpy(&pl->gen_kernel_at, &p2, sizeof p2);
+            }
+        }
+    }
     /* The optional test hooks: absent is not a failure, and neither is a generated weak body (see
      * `hook`). Everything else on this list is required: `record` and `pin_late_push` are called
      * unguarded by the cases that use them, so they stay on `sym` and a plugin without them fails
@@ -989,6 +1005,9 @@ static void run_case(const RadKernelInfo* r, std::vector<RadTensor>& ts,
 static const RadKernelInfo* find(const Plugin& pl, const char* name) {
     for (int k = 0; k < pl.kernel_count(); ++k)
         if (!std::strcmp(pl.kernel_at(k)->name, name)) return pl.kernel_at(k);
+    if (pl.gen_kernel_count && pl.gen_kernel_at)
+        for (int k = 0; k < pl.gen_kernel_count(); ++k)
+            if (!std::strcmp(pl.gen_kernel_at(k)->name, name)) return pl.gen_kernel_at(k);
     return nullptr;
 }
 
@@ -39712,7 +39731,12 @@ static void device_phase(const Plugin& pl) {
         bf16_tiled_identity(pl, 1000, 2560, 2560);    /* the PLE value projection: one slice */
         bf16_tiled_identity(pl, 333, 1040, 2560);     /* ragged M and N, two slices */
         bf16_tiled_identity(pl, 77, 128, 64);         /* one slice per k step, the band's floor */
+        bf16_tiled_identity(pl, 65600, 128, 64);      /* M > 65536 chunked launch across both rows */
         bf16_gemm_numeric(pl, "gemm_bf16_nt_tiled", 300, 1040, 2560);
+    }
+    if (sel("gemm_bf16_nt_m64")) {
+        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 65600, 24, 64); /* skinny-N M > 65536 chunked */
+        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 65600, 8, 64);  /* ultra-skinny-N M > 65536 */
     }
 
     /* Every collective has a host twin (r2d_rows.cpp): the same kernel with its mailbox in pinned
