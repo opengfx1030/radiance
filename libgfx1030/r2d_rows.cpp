@@ -884,6 +884,9 @@ static const RadConstraint cAttnDenseH256G2[] = {
 static const RadConstraint cAttnDenseH256G4[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 4), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cAttnDenseH256G6[] = {
+    C_EQ("head_dim", 256), C_EQ("gqa", 6), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH256G8[] = {
     C_EQ("head_dim", 256), C_DIV("gqa", 8), C_IN("dtype", "bf16"),
 };
@@ -1110,10 +1113,6 @@ static const RadConstraint cHcReadE4m3[] = {
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cDsaPool[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("ratio", 4),
-                                          C_IN("dtype", "bf16") };
-static const RadConstraint cDsaQuery[] = { C_GE("M", 1), C_LE("M", 2147483644), C_EQ("n", 128),
-                                           C_IN("dtype", "bf16") };
 static const RadConstraint cFp8F32Scale[] = {
     C_GE("M", 1),    C_GE("N", 128),     C_DIV("N", 128),          C_GE("K", 128),
     C_DIV("K", 128), C_EQ("group", 128), C_IN("dtype", "fp8a8f32")
@@ -2103,37 +2102,10 @@ static const RadConstraint cVsa[] = {
 /* A thread quantises eight columns: one 16-byte load and one 8-byte store a row. */
 static const RadConstraint cQuantCols[] = { C_DIV("n", 8), C_IN("dtype", "bf16") };
 
-static const RadConstraint cPixtralPatch[] = { C_IN("dtype","bf16"), C_EQ("K",588), C_GE("M",1), C_LE("M",2147483647), C_GE("N",1), C_LE("N",2147483647) };
-static const RadConstraint cNemotron[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647) };
-static const RadConstraint cNemotronMerge[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("merge",2) };
-static const RadConstraint cNemotronRope64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64) };
-static const RadConstraint cNemotronRope128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128) };
 static const RadConstraint cNemotronAttn64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64), C_EQ("causal",0) };
 static const RadConstraint cNemotronAttn128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128), C_EQ("causal",0) };
 
 static const RadKernelInfo kKernels[] = {
-{ "gemm_bf16_pixtral_patch", "gemm_nt", "gemm", "RGB 14x14 patch projection with ordered f32 dots",
-  "K=588, M<=INT_MAX, N<=INT_MAX, pitched bf16 rows", "bf16",
-  RAD_DOMAIN_DEVICE, 10, ROW(cPixtralPatch), NOTUNE,
-  nullptr, nullptr, r2d_rad_pixtral_patch },
-{ "position_scale_bf16", "position_scale", "attn", "Ministral rounded query scale", "pitched active rows, nonnegative i32 positions", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotron), NOTUNE,
-  nullptr, nullptr, r2d_rad_position_scale, r2d_nemotron_scratch },
-{ "pixtral_merge_bf16", "pixtral_merge", "vision", "Channel-major complete raster-grid merger", "merge 2, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronMerge), NOTUNE,
-  nullptr, nullptr, r2d_rad_pixtral_merge, r2d_nemotron_scratch },
-{ "ministral_rope_h64_bf16", "ministral_rope", "attn", "Ministral rotary with separately rounded products", "head_dim 64, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope64), NOTUNE,
-  r2d_ministral_init, r2d_rotary_fini, r2d_rad_ministral_rope, r2d_nemotron_scratch },
-{ "ministral_rope_h128_bf16", "ministral_rope", "attn", "Ministral rotary with separately rounded products", "head_dim 128, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope128), NOTUNE,
-  r2d_ministral_init, r2d_rotary_fini, r2d_rad_ministral_rope, r2d_nemotron_scratch },
-{ "pixtral_rope_h64_bf16", "pixtral_rope", "attn", "Pixtral axial rotary with BF16 product seams", "head_dim 64, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope64), NOTUNE,
-  r2d_pixtral_init, r2d_rotary_fini, r2d_rad_pixtral_rope, r2d_nemotron_scratch },
-{ "pixtral_rope_h128_bf16", "pixtral_rope", "attn", "Pixtral axial rotary with BF16 product seams", "head_dim 128, pitched active rows", "bf16",
-  RAD_DOMAIN_DEVICE, 50, ROW(cNemotronRope128), NOTUNE,
-  r2d_pixtral_init, r2d_rotary_fini, r2d_rad_pixtral_rope, r2d_nemotron_scratch },
 { "embed_attn_h64_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 64, pitched active rows", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
   nullptr, nullptr, r2d_rad_embed_attn, r2d_nemotron_scratch },
@@ -2231,14 +2203,6 @@ static const RadKernelInfo kKernels[] = {
   ROW(cCastF32), NOTUNE,
   nullptr, nullptr, r2d_rad_cast, nullptr, nullptr, nullptr,
   r2d_shape_cast },
-
-{ "seg_mean_bf16_sum", "seg_mean_bf16_sum", "elem",
-  "native BF16 sum/division mean pooling over whole nonempty segments",
-  "M and segment count fit int32; pitched BF16 rows and int32 cumulative lengths",
-  "f32 sum, BF16 sum rounding, BF16 quotient",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cBf16Row), NOTUNE,
-  nullptr, nullptr, r2d_rad_seg_mean_bf16_sum, r2d_nemotron_scratch },
 
 { "rmsnorm_bf16", "rmsnorm", "norm",
   "root-mean-square norm with a gain, two passes over the row",
@@ -2472,21 +2436,11 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMlaProject), NOTUNE,
   nullptr, nullptr, r2d_rad_mla_project, nullptr, nullptr, nullptr,
   r2d_shape_mla_project },
-{ "dsa_query_fp8", "dsa_query", "attn", "normalized index queries in wave-local registers",
-  "n=128; flattened heads and pitched rows", "bf16 input, E4M3 codes and power-of-two f32 scale",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDsaQuery), NOTUNE,
-  nullptr, nullptr, r2d_rad_dsa_query, nullptr, nullptr, nullptr,
-  r2d_shape_dsa_query },
 { "gemm_nt_f32_bf16", "gemm_nt_f32", "gemm", "F32 routing and index gate projection",
   "N<=512, K<=16384; pitched rows", "bf16 input, f32 weights and output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r2d_shape_gemm_nt_f32 },
-{ "dsa_pool_fp8", "dsa_pool", "attn", "learned compressed index keys in wave-local registers",
-  "n=128, ratio=4; pitched rows", "bf16 keys/gates, f32 position bias; FP8 codes and f32 scale",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDsaPool), NOTUNE,
-  nullptr, nullptr, r2d_rad_dsa_pool, nullptr, nullptr, nullptr,
-  r2d_shape_dsa_pool },
 { "silu_mul_bf16", "silu_mul", "elem",
   "silu-gated product over a fused [M, 2n] gate_up",
   "any n; the gate is the first half",
@@ -4531,6 +4485,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 query / key / value / out, f16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH256G4), NOTUNE,
+  nullptr, nullptr, r2d_rad_attn_dense },
+
+{ "attn_dense_h256_gqa6_bf16", "attn_dense", "attn",
+  "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or "
+  "causal with an optional window behind",
+  "head_dim 256, six query heads a KV head in one workgroup, the key range cut to the window",
+  "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cAttnDenseH256G6), NOTUNE,
   nullptr, nullptr, r2d_rad_attn_dense },
 
 { "attn_dense_h256_gqa8_bf16", "attn_dense", "attn",
@@ -6863,8 +6826,7 @@ extern "C" int rad_kernel_concurrent(int i) {
         "kv_resolve",
         /* Each model-local entry validates metadata before its dependent data launch
          * (r2d_nemotron_bf16.hip), as libr4d's. */
-        "position_scale_", "ministral_rope_", "pixtral_rope_", "pixtral_merge_", "embed_attn_",
-        "seg_mean_bf16_sum",
+        "embed_attn_",
     };
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;

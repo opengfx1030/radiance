@@ -4,57 +4,12 @@
 #include "r2d_args.h"
 #include "r2d_common.h"
 #include "r2d_emit.h"
-#include "r2d_fwht.h"
-#include "r2d_q8.h"
 #include "r2d_fp8_wmma.h"
 #include "r2d_dt16.h"      // fp8x16_to_16x8w, the 16-wide gfx1151 fragment
 #include "r2d_wmma.h"
 #include <climits>
 
 namespace {
-__global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, long xp, long qp,
-                                 long sp, int rows) {
-    const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (r >= rows) return;
-    float v[4];
-#pragma unroll
-    for (int d = 0; d < 4; ++d) v[d] = bf16_to_f32(x[(long)r * xp + lane * 4 + d]);
-    r2d_fwht_wave<128>(v, lane);
-    float am = 1e-4f;
-#pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        v[d] = bf16_to_f32(f32_to_bf16(v[d] * 0.08838834764831845f));
-        am = fmaxf(am, fabsf(v[d]));
-    }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-    const float sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
-    if (!lane) scale[(long)r * sp] = sc;
-    const uint32_t packed = q8_pack4<false>(v[0], v[1], v[2], v[3], 1.0f / sc);
-    uint8_t* dst = q + (long)r * qp + lane * 4;
-    if (((uintptr_t)dst & 3) == 0)
-        *(uint32_t*)dst = packed;
-    else {
-#pragma unroll
-        for (int d = 0; d < 4; ++d) dst[d] = (uint8_t)(packed >> (8 * d));
-    }
-}
-int query_body(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 3) return RAD_E_INVAL;
-    const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];
-    if (x.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32) return RAD_E_DTYPE;
-    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
-    if (r2d_geti_or(a, "n", 0) != 128 || x.rank != 2 || q.rank != 2 || s.rank != 2 ||
-        x.shape[0] < 1 || x.shape[0] > INT_MAX - 3 || x.shape[1] != 128 ||
-        q.shape[0] != x.shape[0] || q.shape[1] != 128 || s.shape[0] != x.shape[0] ||
-        s.shape[1] != 1 || x.stride[1] != 1 || q.stride[1] != 1 || s.stride[1] != 1 ||
-        x.stride[0] < 128 || q.stride[0] < 128 || s.stride[0] < 1)
-        return RAD_E_SHAPE;
-    return R2D_EMIT(stream, dsa_query_kernel, dim3((x.shape[0] + 3) / 4), dim3(128), 0,
-                    (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
-                    q.stride[0], s.stride[0], (int)x.shape[0]);
-}
 struct ScoreMeta {
     long qr, qh, qsr, qsc, gr, gc, kr, ksr, btr, btc, cur, ncr, op;
     int rows, blocks, seqs, pages, row0;
@@ -259,94 +214,6 @@ int score_body(const RadArgs* a, RadStream stream) {
     return SCORE(2);
 #undef SCORE
 }
-/* One wave per pool: all softmax channels and the full Hadamard stay in registers. */
-__global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q, float* scale,
-                                const int* page, uint8_t* cache, long kp, long ap, long qp, long sp,
-                                long pp, long cp, int rows, int pages) {
-    const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (r >= rows) return;
-    float v[4];
-#pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        const int col = lane * 4 + d;
-        float g[4], mx = -INFINITY;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            g[j] = bf16_to_f32(kg[((long)r * 4 + j) * kp + 128 + col]) + ape[(long)j * ap + col];
-            mx = fmaxf(mx, g[j]);
-        }
-        float num = 0, den = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float p = expf(g[j] - mx);
-            num += p * bf16_to_f32(kg[((long)r * 4 + j) * kp + col]);
-            den += p;
-        }
-        v[d] = bf16_to_f32(f32_to_bf16(num / den));
-    }
-    r2d_fwht_wave<128>(v, lane);
-    float am = 1e-4f;
-#pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        v[d] = bf16_to_f32(f32_to_bf16(v[d] * 0.08838834764831845f));
-        am = fmaxf(am, fabsf(v[d]));
-    }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-    const float sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
-    if (!lane) scale[(long)r * sp] = sc;
-    const uint32_t packed = q8_pack4<false>(v[0], v[1], v[2], v[3], 1.0f / sc);
-    uint8_t* dst = q + (long)r * qp + lane * 4;
-    if (((uintptr_t)dst & 3) == 0)
-        *(uint32_t*)dst = packed;
-    else {
-#pragma unroll
-        for (int d = 0; d < 4; ++d) dst[d] = (uint8_t)(packed >> (8 * d));
-    }
-    if (cache) {
-        const int p = page[(long)r * pp];
-        if (p >= 0 && p < pages) {
-            uint8_t* out = cache + (long)p * cp;
-            *(uint32_t*)(out + lane * 4) = packed;
-            if (!lane) *(float*)(out + 128) = sc;
-        }
-    }
-}
-int pool_body(const RadArgs* a, RadStream stream) {
-    if (r2d_geti_or(a, "block_size", 4) != 4) return RAD_E_SHAPE;
-    if (!a || a->n_t < 4) return RAD_E_INVAL;
-    const auto &kg = a->t[0], &ape = a->t[1], &q = a->t[2], &s = a->t[3];
-    const auto *page = rad_arg_in(a, 4), *cache = rad_arg_in(a, 5);
-    if ((page != nullptr) != (cache != nullptr)) return RAD_E_INVAL;
-    if (cache &&
-        (page->dtype != RAD_I32 || page->rank != 1 || page->shape[0] != q.shape[0] ||
-         page->stride[0] < 1 || cache->dtype != RAD_U8 || cache->rank != 4 || cache->shape[0] < 1 ||
-         cache->shape[0] > INT_MAX || cache->shape[1] != 1 || cache->shape[2] != 4 ||
-         cache->shape[3] != 34 || cache->stride[3] != 1 || cache->stride[2] != 34 ||
-         cache->stride[0] < 136 || cache->stride[0] % 4 || ((uintptr_t)cache->data & 3)))
-        return RAD_E_SHAPE;
-    if (kg.dtype != RAD_BF16 || ape.dtype != RAD_F32 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32)
-        return RAD_E_DTYPE;
-    if (r2d_geti_or(a, "n", 0) != 128 || r2d_geti_or(a, "ratio", 0) != 4 || kg.rank != 2 ||
-        ape.rank != 2 || q.rank != 2 || s.rank != 2 || !kg.data || !ape.data || !q.data ||
-        !s.data || q.shape[0] < 1 || q.shape[0] > INT_MAX / 4 || kg.shape[0] != q.shape[0] * 4 ||
-        kg.shape[1] != 256 || ape.shape[0] != 4 || ape.shape[1] != 128 || q.shape[1] != 128 ||
-        s.shape[0] != q.shape[0] || s.shape[1] != 1 || kg.stride[1] != 1 || ape.stride[1] != 1 ||
-        q.stride[1] != 1 || s.stride[1] != 1 || kg.stride[0] < 256 || ape.stride[0] < 128 ||
-        q.stride[0] < 128 || s.stride[0] < 1)
-        return RAD_E_SHAPE;
-    return R2D_EMIT(
-        stream, dsa_pool_kernel, dim3((q.shape[0] + 3) / 4), dim3(128), 0, (const uint16_t*)kg.data,
-        (const float*)ape.data, (uint8_t*)q.data, (float*)s.data,
-        page ? (const int*)page->data : nullptr, cache ? (uint8_t*)cache->data : nullptr,
-        kg.stride[0], ape.stride[0], q.stride[0], s.stride[0], page ? page->stride[0] : 0,
-        cache ? cache->stride[0] : 0, (int)q.shape[0], cache ? (int)cache->shape[0] : 0);
-}
-}
-extern "C" int r2d_rad_dsa_pool(const RadArgs* a, RadStream stream) { return pool_body(a, stream); }
-extern "C" int r2d_rad_dsa_query(const RadArgs* a, RadStream stream) {
-    return query_body(a, stream);
 }
 extern "C" int r2d_rad_dsa_score(const RadArgs* a, RadStream stream) {
     return score_body(a, stream);

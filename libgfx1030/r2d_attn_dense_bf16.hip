@@ -419,6 +419,7 @@ void r2d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
 //   h64  gqa1: 8 query blocks of 16, K/V tiles of 64 keys          (the vision towers' heads)
 //   h256 gqa1: 8 query blocks of 16, tiles of 32 (LDS: 37 KiB)
 //   h256 gqa2, 4, 8: 8, 4, 2 query blocks x the heads, tiles of 32 (LDS: 37 KiB)
+//   h256 gqa6: 2 query blocks x the heads (384 threads), tiles of 32 (LDS: 37 KiB)
 //   h512 gqa2, 4, 8: 4, 2, 1 query blocks x the heads x 2 head halves, tiles of 16 (LDS: 57 KiB)
 // The LDS holds one K/V tile, so the query heads a workgroup carries change its waves, not it.
 // A wider group (16 query heads a KV head and up, any multiple of 8) runs as krep workgroups of
@@ -486,6 +487,7 @@ extern "C" int r2d_attn_dense_bf16(const void* q, const void* k, const void* v, 
             case 1: R2D_DENSE(256, 1, 8, 1, 32);
             case 2: R2D_DENSE(256, 2, 8, 1, 32);
             case 4: R2D_DENSE(256, 4, 4, 1, 32);
+            case 6: R2D_DENSE(256, 6, 2, 1, 32);
             case 8: R2D_DENSE(256, 8, 2, 1, 32);
             default: return -1;
         }

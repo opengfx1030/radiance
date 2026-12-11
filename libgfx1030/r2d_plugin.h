@@ -902,14 +902,10 @@ int     r2d_rad_attn_rel_h128_i8kv  (const RadArgs*, RadStream);
 int64_t r2d_rad_attn_rel_scratch    (const RadArgs*);
 int r2d_shape_attn_paged_rel (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_attn_res_mix   (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_rad_dsa_pool(const RadArgs*, RadStream);
-int r2d_shape_dsa_pool(const RadParam*, int, int, RadOpdDesc*);
-int r2d_rad_dsa_query(const RadArgs*, RadStream);
 int r2d_rad_fp8_f32scale(const RadArgs*, RadStream);
 int r2d_rad_moe_fp8_f32scale(const RadArgs*, RadStream);
 int r2d_layout_fp8_f32scale(const RadParam*, int, int, const RadEncoding*, const int*,
                            const RadTensor*, int, RadLayout*);
-int r2d_shape_dsa_query(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_gemm_nt_f32(const RadArgs*, RadStream);
 int r2d_shape_gemm_nt_f32(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_mla_project(const RadArgs*, RadStream);
@@ -1100,18 +1096,9 @@ int r2d_fuse_attn_paged_gate_quant(const RadParam*, int, uint64_t, int, RadFuseS
 int r2d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
 
 /* -- libr4d's model-specific and media rows, ported (2026-11-17) --
- * Nemotron / Pixtral / Ministral seams (r2d_nemotron_bf16.hip). */
-int r2d_rad_pixtral_patch(const RadArgs*, RadStream);
-int r2d_rad_position_scale(const RadArgs*, RadStream);
-int r2d_rad_ministral_rope(const RadArgs*, RadStream);
-int r2d_rad_pixtral_rope(const RadArgs*, RadStream);
-int r2d_rad_pixtral_merge(const RadArgs*, RadStream);
+ * Nemotron / embed_attn seam (r2d_nemotron_bf16.hip). */
 int r2d_rad_embed_attn(const RadArgs*, RadStream);
-int r2d_rad_seg_mean_bf16_sum(const RadArgs*, RadStream);
 int64_t r2d_nemotron_scratch(const RadArgs*);
-int r2d_ministral_init(const RadParam*, int, int, int, void**);
-int r2d_pixtral_init(const RadParam*, int, int, int, void**);
-void r2d_rotary_fini(void*);
 /* LiLiCorr's correlator (r2d_lili.hip). */
 int     r2d_shape_lili_cand      (const RadParam*, int, int operand, RadOpdDesc*);
 int     r2d_shape_lili_attn      (const RadParam*, int, int operand, RadOpdDesc*);

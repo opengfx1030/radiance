@@ -10675,7 +10675,7 @@ void conv1d_dw_bias_cases(const Plugin& pl) {
  * and 4, segments longer than the window, against libref's mask. And the refusals: a right side
  * without a window, and the rows that read every key. */
 void attn_window_right_cases(const Plugin& pl, const char* name, int64_t nh, int64_t nkv,
-                             int64_t window, int64_t wright) {
+                             int64_t window, int64_t wright, int64_t causal = 0) {
     const RadKernelInfo* r = find(pl, name);
     if (!r) { ok(name, false, "row absent"); return; }
     const int64_t hd = 256, total = 330, wq = nh * hd, wkv = nkv * hd, width = wq + 2 * wkv;
@@ -10691,11 +10691,11 @@ void attn_window_right_cases(const Plugin& pl, const char* name, int64_t nh, int
     void* dout = dalloc((size_t)(total * wq) * 2);
     const float scale = 0.0625f;
     std::vector<RadParam> ps = { PI("M", total), PI("head_dim", hd), PI("gqa", nh / nkv),
-                                 PI("causal", 0), PS("dtype", "bf16"), PF("scale", scale),
+                                 PI("causal", causal), PS("dtype", "bf16"), PF("scale", scale),
                                  PI("max_seqlen", 290), PI("window", window),
                                  PI("window_right", wright) };
-    const std::string nm = fmt("%s window %lld window_right %lld", name, (long long)window,
-                               (long long)wright);
+    const std::string nm = fmt("%s window %lld window_right %lld%s", name, (long long)window,
+                               (long long)wright, causal ? " causal" : "");
     const int rc = launch(r, { col(0, wq), col(wq, wkv), col(wq + wkv, wkv), T(up_i32(cu), RAD_I32, { 3 }),
                                T(dout, RAD_BF16, { total, wq }) },
                           ps);
@@ -10707,7 +10707,8 @@ void attn_window_right_cases(const Plugin& pl, const char* name, int64_t nh, int
         for (int64_t h = 0; h < nh; ++h) {
             const int64_t kh = h / (nh / nkv);
             for (int64_t i = b0; i < b1; ++i) {
-                const int64_t jb = std::max(b0, i - window + 1), je = std::min(b1, i + wr);
+                const int64_t jb = window > 0 ? std::max(b0, i - window + 1) : b0;
+                const int64_t je = causal ? (i + 1) : (window > 0 ? std::min(b1, i + wr) : b1);
                 std::vector<double> sc((size_t)(je - jb));
                 double mx = -1e300;
                 for (int64_t j = jb; j < je; ++j) {
@@ -39091,6 +39092,15 @@ static void device_phase(const Plugin& pl) {
     if (sel("attn_dense_h256_gqa4_bf16")) {
         au::attn_window_right_cases(pl, "attn_dense_h256_gqa4_bf16", 4, 1, 256, 257);
         au::attn_window_right_cases(pl, "attn_dense_h256_gqa4_bf16", 4, 1, 9, 0);
+    }
+    if (sel("attn_dense_h256_gqa6_bf16")) {
+        for (const int64_t nh : { (int64_t)24, (int64_t)12 }) {
+            const int64_t nkv = nh / 6;
+            au::attn_window_right_cases(pl, "attn_dense_h256_gqa6_bf16", nh, nkv, 0, 0, 0);
+            au::attn_window_right_cases(pl, "attn_dense_h256_gqa6_bf16", nh, nkv, 0, 0, 1);
+            au::attn_window_right_cases(pl, "attn_dense_h256_gqa6_bf16", nh, nkv, 9, 5, 0);
+            au::attn_window_right_cases(pl, "attn_dense_h256_gqa6_bf16", nh, nkv, 9, 0, 0);
+        }
     }
     if (sel("attn_dense_h256_gqa2_bf16")) {
         au::attn_window_right_cases(pl, "attn_dense_h256_gqa2_bf16", 4, 2, 9, 5);
