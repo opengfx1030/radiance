@@ -430,99 +430,22 @@ int     r2d_rad_attn_dense_h64_f32(const RadArgs*, RadStream);
 /* Unlimited-OCR's SAM tower: windowed tiles with decomposed relative position
  * (r2d_sam_attn_bf16.hip). */
 int     r2d_rad_sam_attn              (const RadArgs*, RadStream);
-int     r2d_rad_seg_sinusoid          (const RadArgs*, RadStream);
 /* The image generator's attention (r2d_attn_gen.hip): a paged prefix and the pass's own rows, the
  * causal-capable dense form at head_dim 128 (a text encoder's prompt), and one 1152-wide head
  * (an image decoder's mid block). */
 int     r2d_rad_attn_prefix_self      (const RadArgs*, RadStream);
 int     r2d_rad_attn_dense_h128       (const RadArgs*, RadStream);
 int     r2d_rad_attn_cross            (const RadArgs*, RadStream);
-int     r2d_rad_table_add             (const RadArgs*, RadStream);
-int     r2d_rad_mix_rows              (const RadArgs*, RadStream);
-int     r2d_rad_chan_stats            (const RadArgs*, RadStream);
 int     r2d_rad_attn_dense_wide       (const RadArgs*, RadStream);
 /* The image generator's other ops (r2d_gen.hip). */
-int     r2d_rad_ln_mod                (const RadArgs*, RadStream);
-int     r2d_rad_ln_mod_quant_fp8      (const RadArgs*, RadStream);
-int     r2d_rad_ln_mod_had_quant_i8g(const RadArgs*, RadStream);
-int     r2d_rad_gate_add              (const RadArgs*, RadStream);
-int     r2d_rad_timestep_embed        (const RadArgs*, RadStream);
-int     r2d_rad_gather_rows2          (const RadArgs*, RadStream);
-int     r2d_rad_lane_gather           (const RadArgs*, RadStream);
-int     r2d_rad_lane_store            (const RadArgs*, RadStream);
-int     r2d_rad_randn_lanes           (const RadArgs*, RadStream);
-int     r2d_rad_flow_euler            (const RadArgs*, RadStream);
-int     r2d_rad_kd_input              (const RadArgs*, RadStream);
-int     r2d_rad_kd_step               (const RadArgs*, RadStream);
-int     r2d_rad_chan_affine           (const RadArgs*, RadStream);
 int     r2d_rad_conv2d_nhwc           (const RadArgs*, RadStream);
-int     r2d_rad_im2col_nhwc           (const RadArgs*, RadStream);
-int     r2d_rad_l2norm_chan           (const RadArgs*, RadStream);
-int     r2d_rad_d2s_add               (const RadArgs*, RadStream);
-int     r2d_rad_s2d_avg_add           (const RadArgs*, RadStream);
-int     r2d_rad_to_rgba8              (const RadArgs*, RadStream);
-int     r2d_rad_gelu_tanh             (const RadArgs*, RadStream);
-int     r2d_rad_gelu_quick            (const RadArgs*, RadStream);
-int     r2d_rad_scatter_add_rows      (const RadArgs*, RadStream);
 /* r2d_audio.hip */
 int     r2d_rad_conv1d                (const RadArgs*, RadStream);
 int     r2d_rad_conv_t1d              (const RadArgs*, RadStream);
-int     r2d_rad_conv1d_f32            (const RadArgs*, RadStream);
-int     r2d_rad_conv_t1d_f32          (const RadArgs*, RadStream);
-int     r2d_rad_snake                 (const RadArgs*, RadStream);
-int     r2d_rad_cfg_topk_sample       (const RadArgs*, RadStream);
-int     r2d_rad_rvq_embed             (const RadArgs*, RadStream);
-int     r2d_rad_vq_encode             (const RadArgs*, RadStream);
-int     r2d_rad_frame_mix_store       (const RadArgs*, RadStream);
-int     r2d_rad_end_status            (const RadArgs*, RadStream);
-int     r2d_rad_ras_pick              (const RadArgs*, RadStream);
-int     r2d_rad_frame_store           (const RadArgs*, RadStream);
-int     r2d_rad_resample_nearest      (const RadArgs*, RadStream);
-int     r2d_rad_fourier_embed         (const RadArgs*, RadStream);
-int     r2d_rad_win_input             (const RadArgs*, RadStream);
-int     r2d_rad_win_prep              (const RadArgs*, RadStream);
-int     r2d_rad_win_finish            (const RadArgs*, RadStream);
-int     r2d_rad_chan_split            (const RadArgs*, RadStream);
-int     r2d_rad_interleave2           (const RadArgs*, RadStream);
-int     r2d_rad_attn_dense_small_h256 (const RadArgs*, RadStream);
-int     r2d_rad_iota                  (const RadArgs*, RadStream);
-int     r2d_rad_cu_repeat             (const RadArgs*, RadStream);
-int     r2d_rad_int_affine            (const RadArgs*, RadStream);
-int     r2d_rad_sub_i32               (const RadArgs*, RadStream);
 /* r2d_video.hip */
-int     r2d_rad_rms_mod               (const RadArgs*, RadStream);
-int     r2d_rad_rms_mod_quant_fp8     (const RadArgs*, RadStream);
-int     r2d_rad_rms_mod_quant_i8      (const RadArgs*, RadStream);
-int     r2d_rad_rms_mod_had_quant_i8g(const RadArgs*, RadStream);
-int     r2d_rad_flow_x0_step          (const RadArgs*, RadStream);
-int     r2d_rad_flow_res_multistep    (const RadArgs*, RadStream);
-int     r2d_rad_patch_unfold          (const RadArgs*, RadStream);
-int     r2d_rad_vtile_gather          (const RadArgs*, RadStream);
-int     r2d_rad_vtile_stitch          (const RadArgs*, RadStream);
-int     r2d_rad_grid_pos3             (const RadArgs*, RadStream);
-int     r2d_rad_snake_aa              (const RadArgs*, RadStream);
 /* r2d_upscaler.hip: a video latent upscaler's 3D convolution, group norm, temporal depthwise
  * convolution and resize, the patch fold and the re-noise. */
 int     r2d_rad_conv3d_ndhwc          (const RadArgs*, RadStream);
-int     r2d_rad_group_norm            (const RadArgs*, RadStream);
-int     r2d_rad_tconv_dw              (const RadArgs*, RadStream);
-int     r2d_rad_resize_bilinear       (const RadArgs*, RadStream);
-int     r2d_rad_patch_fold            (const RadArgs*, RadStream);
-int     r2d_rad_flow_renoise          (const RadArgs*, RadStream);
-int     r2d_rad_rope_split            (const RadArgs*, RadStream);
-int     r2d_rad_head_gate             (const RadArgs*, RadStream);
-int     r2d_rad_ltx_guide             (const RadArgs*, RadStream);
-int     r2d_rad_pixel_norm            (const RadArgs*, RadStream);
-int     r2d_rad_d2s3d                 (const RadArgs*, RadStream);
-int     r2d_rad_s2d3d                 (const RadArgs*, RadStream);
-int     r2d_rad_pix_patch             (const RadArgs*, RadStream);
-int     r2d_rad_vol_index             (const RadArgs*, RadStream);
-int     r2d_rad_attn_na3d             (const RadArgs*, RadStream);
-int     r2d_rad_tile_grid             (const RadArgs*, RadStream);
-int     r2d_rad_tile_crop             (const RadArgs*, RadStream);
-int     r2d_rad_tile_stitch           (const RadArgs*, RadStream);
-int     r2d_rad_stft_logmel           (const RadArgs*, RadStream);
-int     r2d_rad_bwe_up                (const RadArgs*, RadStream);
 /* r2d_vsa.hip: video sparse attention's selection (scratch for the tile means) and attention. */
 int     r2d_rad_vsa_select            (const RadArgs*, RadStream);
 int64_t r2d_rad_vsa_select_scratch    (const RadArgs*);
@@ -1005,24 +928,6 @@ int r2d_rad_rmsnorm_p       (const RadArgs*, RadStream);
 int r2d_rad_add             (const RadArgs*, RadStream);
 int r2d_rad_mul             (const RadArgs*, RadStream);
 int r2d_rad_mul_weight      (const RadArgs*, RadStream);
-int r2d_rad_act_mul         (const RadArgs*, RadStream);
-int r2d_rad_seg_mean        (const RadArgs*, RadStream);
-int r2d_rad_qk_norm_rope    (const RadArgs*, RadStream);
-int r2d_rad_cast_widen      (const RadArgs*, RadStream);
-int r2d_rad_cast_f16        (const RadArgs*, RadStream);
-int r2d_rad_cast_bf16       (const RadArgs*, RadStream);
-int r2d_rad_pool_rows       (const RadArgs*, RadStream);
-int r2d_rad_pool_cols       (const RadArgs*, RadStream);
-int r2d_rad_point_fourier   (const RadArgs*, RadStream);
-int r2d_rad_relu            (const RadArgs*, RadStream);
-int r2d_rad_silu            (const RadArgs*, RadStream);
-int r2d_rad_gelu            (const RadArgs*, RadStream);
-int r2d_rad_clamp           (const RadArgs*, RadStream);
-int r2d_rad_conv2d          (const RadArgs*, RadStream);
-int r2d_rad_conv1d_dw       (const RadArgs*, RadStream);
-int r2d_rad_rel_sinusoid    (const RadArgs*, RadStream);
-int r2d_rad_conv2d_unfold   (const RadArgs*, RadStream);
-int r2d_rad_attn_local_rel  (const RadArgs*, RadStream);
 int r2d_rad_softmax2(const RadArgs*, RadStream);
 int r2d_rad_sigmoid         (const RadArgs*, RadStream);
 int r2d_rad_fill            (const RadArgs*, RadStream);
@@ -1297,22 +1202,13 @@ int     r2d_shape_lili_attn      (const RadParam*, int, int operand, RadOpdDesc*
 int     r2d_shape_lili_factor    (const RadParam*, int, int operand, RadOpdDesc*);
 int     r2d_shape_lili_walk      (const RadParam*, int, int operand, RadOpdDesc*);
 /* The audio tokenizer's f32 encoder rows (r2d_audio.hip, r2d_gemm_f32_nt_bias.hip). */
-int     r2d_rad_vq_euclidean          (const RadArgs*, RadStream);
-int     r2d_rad_elu                   (const RadArgs*, RadStream);
-int     r2d_rad_encoder_layernorm     (const RadArgs*, RadStream);
-int     r2d_rad_encoder_gelu          (const RadArgs*, RadStream);
 int     r2d_rad_gemm_f32_nt           (const RadArgs*, RadStream);
 int     r2d_shape_vq_euclidean        (const RadParam*, int, int, RadOpdDesc*);
 /* The video encoder's tiling (r2d_video.hip) and the upscaler's conditioning noise. */
-int     r2d_rad_vtile_plan            (const RadArgs*, RadStream);
-int     r2d_rad_vtile_crop            (const RadArgs*, RadStream);
-int     r2d_rad_vtile_join            (const RadArgs*, RadStream);
-int     r2d_rad_cond_aug              (const RadArgs*, RadStream);
 /* ple_conv's bias form, the short-row op names, the segment pools. */
 int r2d_rad_ple_conv_bias   (const RadArgs*, RadStream);
 int r2d_rad_rmsnorm_rows    (const RadArgs*, RadStream);
 int r2d_rad_rope_rows       (const RadArgs*, RadStream);
-int r2d_rad_seg_softmax_pool(const RadArgs*, RadStream);
 /* The vision towers' position embeddings and window order (r2d_vit_norm_embed.hip,
  * r2d_vit_muse.hip). */
 int r2d_rad_grid_embed_cpe   (const RadArgs*, RadStream);

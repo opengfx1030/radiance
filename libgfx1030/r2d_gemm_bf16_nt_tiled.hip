@@ -24,6 +24,7 @@
 #include "r2d_gemm_args.h"
 #include "r2d_common.h"
 #include "r2d_gdn_wmma.h"
+#include "r2d_bf16_gemm_rows.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
 
@@ -392,23 +393,32 @@ int r2d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, 
   if (M < 1 || N < 1 || K < BT_BK_MIN || K % BT_BK_MIN) return -1;
   if (SK < 1 || K % (SK * 16)) return -1;
   if (tile != 1 && tile != 2) return -1;
-  // 32-bit element offsets: the last row of either operand has to be addressable.
-  if ((long long)M * K >= (1ll << 32) || (long long)N * K >= (1ll << 32)) return -1;
+  // 32-bit element offsets: W whole, and A from each launch's base (a chunk of rows).
+  if ((long long)N * K >= (1ll << 32)) return -1;
   const int spk = K / SK / 16;
   const int bm = 64, bn = tile == 1 ? 128 : 64;
-  dim3 grid((N + bn - 1) / bn, (M + bm - 1) / bm), block(tile == 1 ? 256 : 128);
-  auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
-  auto Cp = (__hip_bfloat16*)c;
+  const int chunk = r2d_bf16_gemm_chunk_rows(M, N, K, bm, bn);
+  if (!chunk) return -1;
+  dim3 block(tile == 1 ? 256 : 128);
+  auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
   const bool split = SK > 1;
-  if (tile == 1) {
-    if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<true>),  grid, block, 0, st, Ap, Wp, Cp, M, K, N, spk);
-    else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<false>), grid, block, 0, st, Ap, Wp, Cp, M, K, N, spk);
-  } else {
-    if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<true>),   grid, block, 0, st, Ap, Wp, Cp, M, K, N, spk);
-    else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<false>),  grid, block, 0, st, Ap, Wp, Cp, M, K, N, spk);
+  for (int64_t m0 = 0; m0 < M; m0 += chunk) {
+    const int mm = (int)std::min<int64_t>(chunk, M - m0);
+    dim3 grid((N + bn - 1) / bn, (mm + bm - 1) / bm);
+    auto Ap = (const unsigned short*)a + m0 * K;
+    auto Cp = (__hip_bfloat16*)c + m0 * N;
+    if (tile == 1) {
+      if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<true>),  grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
+      else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<false>), grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
+    } else {
+      if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<true>),   grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
+      else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<false>),  grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
+    }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return (int)e;
   }
-  return (int)hipGetLastError();
+  return 0;
 }
 
 // ============================================================== the plugin ABI entry point
@@ -416,6 +426,7 @@ extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   GemmOps g;
   int rc = gemm_ops(a, &g, 0);
   if (rc != RAD_OK) return rc;
+  if (!r2d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 64, 64)) return R2D_NO(RAD_E_SHAPE);
   // The skinny row's split rule with the same arguments keeps the two rows' outputs identical.
   Cfg c;
   rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);
