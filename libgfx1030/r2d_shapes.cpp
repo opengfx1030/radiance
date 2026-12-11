@@ -2511,3 +2511,28 @@ extern "C" int r2d_shape_dflash_markov_f32(const RadParam* p, int n_p, int opera
     if (rc == RAD_OK && operand == 0) out->dtype = RAD_F32;
     return rc;
 }
+
+extern "C" int r2d_shape_token_map(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), nv = pi(p, n_p, "n_vocab");
+    if (M <= 0 || nv < 1) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd_idx(M, 0, nv),                 /* ids */
+        opd_idx(nv, 0, nv),                /* table */
+        opd((uint32_t)RAD_I32, M),         /* mapped */
+    };
+    R2D_PICK(l);
+}
+
+extern "C" int r2d_shape_rope_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), nh = pi(p, n_p, "n_head"), hd = pi(p, n_p, "head_dim");
+    const int64_t rot = pi(p, n_p, "rot"), off = pi(p, n_p, "off", -1);
+    if (M <= 0 || nh < 1 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, nh * hd),                /* x, rotated in place */
+        opd((uint32_t)RAD_F32, M, rot),    /* cos_sin: a rope_table plane of M rows */
+        opd_idx(M, 0, M),                  /* positions */
+    };
+    R2D_PICK(l);
+}
