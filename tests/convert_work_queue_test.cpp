@@ -48,3 +48,13 @@ TEST(split_queues_propagate_worker_failure) {
 }
 
 RAD_TEST_MAIN()
+
+/* Without --gpu-workers, a run with cards reserves one device worker a card for the small trellis
+ * jobs (each MoE expert matrix), always leaving a host worker; without cards, the shared queue. */
+TEST(the_default_reserves_a_device_worker_a_card_and_keeps_one_for_the_host) {
+    CHECK_EQ(rad::convert_default_gpu_workers(0, 16), 0);   /* no cards, or --cpu */
+    CHECK_EQ(rad::convert_default_gpu_workers(1, 16), 1);
+    CHECK_EQ(rad::convert_default_gpu_workers(4, 16), 4);
+    CHECK_EQ(rad::convert_default_gpu_workers(8, 4), 3);    /* a host worker is always left */
+    CHECK_EQ(rad::convert_default_gpu_workers(2, 1), 0);    /* one worker: nothing to reserve */
+}

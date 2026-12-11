@@ -314,8 +314,8 @@ void usage() {
         "                       no quantiser plugin that has a device path, refused\n"
         "      --gpu-workers N  with --gpus, reserve N OpenMP workers for trellis GPTQ jobs;\n"
         "                       other workers process CPU jobs, either side can steal. N must\n"
-        "                       be less than OMP_NUM_THREADS and at most the cards in --gpus. "
-        "Default: one shared queue\n"
+        "                       be less than OMP_NUM_THREADS and at most the cards in --gpus;\n"
+        "                       0 is one shared queue. Default: one a card (with --gpus)\n"
         "      --cpu            force every quantiser's host path, even when --gpus is given\n"
         "      --large-f32-bytes N  a weight of N f32 bytes or more is quantised across every\n"
         "                       thread (and with --gpus a card each), a smaller one on one\n"
@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
     int         kv_dtype = RAD_DT_INVALID;
     std::vector<std::pair<std::string, std::string>> set_kv;
     std::vector<int> gpus;           /* --gpus: the cards the quantisers may run on */
-    int gpu_workers = 0;             /* 0: the original shared OpenMP job queue */
+    int gpu_workers = -1;            /* -1: one a card with --gpus; 0: the shared OpenMP job queue */
     bool        force_cpu = false;   /* --cpu: the host path, even with --gpus */
     int64_t     large_f32_bytes = (int64_t)32 << 20;   /* --large-f32-bytes */
 
@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
             for (const std::string& d : rad_split_list(next("--gpus")))
                 gpus.push_back((int)rad_flag_int("rad-convert", "--gpus", d.c_str(), 0, 1023));
         }
-        else if (a == "--gpu-workers") gpu_workers = (int)num("--gpu-workers", 1, 1023);
+        else if (a == "--gpu-workers") gpu_workers = (int)num("--gpu-workers", 0, 1023);
         else if (a == "--kv-cache-dtype") {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
@@ -563,7 +563,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
     }
-    if (gpu_workers) {
+    if (gpu_workers > 0) {
         if (gpus.empty()) {
             std::fprintf(stderr, "rad-convert: --gpu-workers needs --gpus\n"); return 2;
         }
@@ -826,6 +826,13 @@ int main(int argc, char** argv) {
     if (force_cpu) {
         gpus.clear();
         RAD_INFO("--cpu: quantisers run on the host; cards ignored");
+    }
+    if (gpu_workers < 0) {
+#ifdef _OPENMP
+        gpu_workers = convert_default_gpu_workers(gpus.size(), omp_get_max_threads());
+#else
+        gpu_workers = 0;
+#endif
     }
     if (rad_tools_load_plugins(home, hierarchy, meta.arch, meta.quant, &plugins, imported) < 0) {
         RAD_ERR("rad-convert runs the architecture plugin's declare: its name map says which "
