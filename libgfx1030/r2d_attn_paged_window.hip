@@ -78,6 +78,7 @@
 #include "r2d_dt16.h"
 #include "r2d_fp8_wmma.h"
 #include "r2d_launch.h"
+#include <type_traits>
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
 #error "this attention is written for wave32 (RDNA): build without -mwavefrontsize64"
@@ -97,6 +98,7 @@ constexpr int kMaxSplit = 64;
 template <int HD> struct Geo;
 /* R query rows per workgroup (R / 8 per wave), BK keys per tile. BK * 2 * HD bf16 = 32 KiB of LDS
  * either way: two paged blocks at 256, one at 512, four at 128. */
+template <> struct Geo<64>  { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<128> { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<256> { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<512> { static constexpr int R = 16, BK = 16; };
@@ -141,6 +143,10 @@ template <int I, int N> struct StaticFor {
     }
 };
 
+__device__ __forceinline__ void bf16x2(unsigned w, float (&f)[2]) {
+    f[0] = bf16w_lo(w);
+    f[1] = bf16w_hi(w);
+}
 __device__ __forceinline__ void bf16x4(uint2 w, float (&f)[4]) {
     f[0] = bf16w_lo(w.x);
     f[1] = bf16w_hi(w.x);
@@ -178,7 +184,20 @@ __device__ __forceinline__ float f16_at(const unsigned char* p) {
     return (float)__builtin_bit_cast(_Float16, *(const unsigned short*)p);
 }
 
-/* Four elements of one slot row, at element offset `e`, out of the LDS tile. */
+/* Two or four elements of one slot row, at element offset `e`, out of the LDS tile. */
+template <int KV8>
+__device__ __forceinline__ void lds2(const unsigned char* row, int e, float (&f)[2]) {
+    if constexpr (KV8 == 2) {
+        const unsigned short w = *(const unsigned short*)(row + e);
+        f[0] = (float)(signed char)(w & 0xffu);
+        f[1] = (float)(signed char)(w >> 8);
+    } else if constexpr (KV8 == 1) {
+        const v2f a = r2d_fp8::e4m3_pk<false>(*(const unsigned short*)(row + e));
+        f[0] = a.x; f[1] = a.y;
+    } else {
+        bf16x2(*(const unsigned*)(row + 2 * e), f);
+    }
+}
 template <int KV8>
 __device__ __forceinline__ void lds4(const unsigned char* row, int e, float (&f)[4]) {
     if constexpr (KV8) kv8x4<KV8>(*(const unsigned*)(row + e), f);
@@ -275,7 +294,8 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
 template <int HD, int GQA, int KV8, bool TREE = false>
 __device__ __forceinline__ void attn_body(AttnArgs A) {
     constexpr int R = Geo<HD>::R, BK = Geo<HD>::BK, RW = R / kWaves, BQ = R / GQA;
-    constexpr int NC = HD / 128;                     /* 4-element chunks a lane holds of a row */
+    constexpr int EL = HD < 128 ? 2 : 4;             /* elements a lane holds per chunk */
+    constexpr int NC = HD / (32 * EL);               /* chunks a lane holds of a row */
     constexpr int ESZ = KV8 ? 1 : 2;
     constexpr int TAIL = KV8 == 2 ? 4 : 0;           /* the int8 cache's two f16 scales */
     constexpr int KEY_BYTES = 2 * HD * ESZ + TAIL;   /* one slot: K then V (then the scales) */
@@ -285,7 +305,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
     constexpr int NPT = (TILE_U4 + kThreads - 1) / kThreads;
     constexpr int BLK_U4 = 16 * KEY_BYTES / 16;      /* one paged block of one kv head */
     constexpr int NB = BK / 16;                      /* paged blocks a key tile spans */
-    static_assert(R % kWaves == 0 && R % GQA == 0, "rows must split over waves and heads");
+    static_assert(R % kWaves == 0, "rows must split over waves");
     static_assert(TAIL != 0 || (TILE_U4 % kThreads == 0 && BLK_U4 % kThreads == 0),
                   "tile must split over threads");
     static_assert(BK == 32 || BK == 16, "the reduce-scatter is written for 16 or 32 keys");
@@ -355,7 +375,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
     const float vds = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
 
     /* ---- this wave's query rows: row r is position r / GQA, head kh * GQA + r % GQA */
-    float qf[RW][NC][4], o[RW][NC][4], m[RW], l[RW];
+    float qf[RW][NC][EL], o[RW][NC][EL], m[RW], l[RW];
     int pos[RW];
     bool val[RW];
     /* TREE: each row's ancestors inside the block (a bit per row of the block, itself included),
@@ -396,10 +416,13 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
         const float qs = A.qscale * kds;             /* k_descale folds into the query */
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (val[i]) bf16x4(*(const uint2*)(qp + c * 128 + lane * 4), f);
+            float f[EL]{};
+            if (val[i]) {
+                if constexpr (EL == 2) bf16x2(*(const unsigned*)(qp + c * 64 + lane * 2), f);
+                else bf16x4(*(const uint2*)(qp + c * 128 + lane * 4), f);
+            }
 #pragma unroll
-            for (int e = 0; e < 4; ++e) { qf[i][c][e] = f[e] * qs; o[i][c][e] = 0.0f; }
+            for (int e = 0; e < EL; ++e) { qf[i][c][e] = f[e] * qs; o[i][c][e] = 0.0f; }
         }
     }
 
@@ -463,10 +486,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 float acc = 0.0f;
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    float k[4];
-                    lds4<KV8>(row, c * 128 + lane * 4, k);
+                    float k[EL];
+                    if constexpr (EL == 2) lds2<KV8>(row, c * 64 + lane * 2, k);
+                    else lds4<KV8>(row, c * 128 + lane * 4, k);
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
+                    for (int e = 0; e < EL; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
                 }
                 if constexpr (KV8 == 2) acc *= f16_at(row + 2 * HD);
                 sc[j] = acc;
@@ -496,7 +520,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
             for (int c = 0; c < NC; ++c)
 #pragma unroll
-                for (int e = 0; e < 4; ++e) o[i][c][e] *= corr;
+                for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
 #pragma unroll
             for (int j = 0; j < BK; ++j) {
                 const float pj = readlane(p, j);     /* uniform; a masked key's V is never read */
@@ -505,10 +529,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                     const float pv = KV8 == 2 ? pj * f16_at(row + 2 * HD + 2) : pj;
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
-                        float v[4];
-                        lds4<KV8>(row, HD + c * 128 + lane * 4, v);
+                        float v[EL];
+                        if constexpr (EL == 2) lds2<KV8>(row, HD + c * 64 + lane * 2, v);
+                        else lds4<KV8>(row, HD + c * 128 + lane * 4, v);
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) o[i][c][e] = __builtin_fmaf(pv, v[e], o[i][c][e]);
+                        for (int e = 0; e < EL; ++e) o[i][c][e] = __builtin_fmaf(pv, v[e], o[i][c][e]);
                     }
                 }
             }
@@ -531,7 +556,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
                     for (int c = 0; c < NC; ++c)
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) o[i][c][e] *= corr;
+                        for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
                     l[i] = l[i] * corr + 1.0f;
                     m[i] = s2;
                 } else {
@@ -541,10 +566,16 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             const float inv = l[i] > 0.0f ? vds / l[i] : 0.0f;
             uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs;
 #pragma unroll
-            for (int c = 0; c < NC; ++c)
-                *(uint2*)(op + c * 128 + lane * 4) =
-                    make_uint2(pack2(o[i][c][0] * inv, o[i][c][1] * inv),
-                               pack2(o[i][c][2] * inv, o[i][c][3] * inv));
+            for (int c = 0; c < NC; ++c) {
+                if constexpr (EL == 2) {
+                    *(unsigned*)(op + c * 64 + lane * 2) =
+                        pack2(o[i][c][0] * inv, o[i][c][1] * inv);
+                } else {
+                    *(uint2*)(op + c * 128 + lane * 4) =
+                        make_uint2(pack2(o[i][c][0] * inv, o[i][c][1] * inv),
+                                   pack2(o[i][c][2] * inv, o[i][c][3] * inv));
+                }
+            }
         } else {
             const long long slot = (((long long)tile * A.kv_heads + kh) * A.n_split + z) * R + r;
             float* pp = A.part + slot * (HD + 4);
@@ -553,9 +584,15 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
              * accumulator, so it is not written (uniform: m is the wave's) */
             if (m[i] == -__builtin_inff()) continue;
 #pragma unroll
-            for (int c = 0; c < NC; ++c)
-                *(float4*)(pp + c * 128 + lane * 4) =
-                    make_float4(o[i][c][0] * vds, o[i][c][1] * vds, o[i][c][2] * vds, o[i][c][3] * vds);
+            for (int c = 0; c < NC; ++c) {
+                if constexpr (EL == 2) {
+                    *(float2*)(pp + c * 64 + lane * 2) =
+                        make_float2(o[i][c][0] * vds, o[i][c][1] * vds);
+                } else {
+                    *(float4*)(pp + c * 128 + lane * 4) =
+                        make_float4(o[i][c][0] * vds, o[i][c][1] * vds, o[i][c][2] * vds, o[i][c][3] * vds);
+                }
+            }
         }
     }
 }
@@ -597,7 +634,8 @@ constexpr int kDQ = 128;            /* dims of a wave's slice of the head */
 constexpr int kWmmaMinQ = 64;       /* a launch whose longest query is shorter stays scalar */
 
 template <int HD> struct WGeo {
-    static constexpr int NS = HD / kDQ;           /* slices: waves sharing one 16-row group */
+    static constexpr int DQ = HD < 128 ? HD : 128;
+    static constexpr int NS = HD / DQ;            /* slices: waves sharing one 16-row group */
     static constexpr int RG = kWWaves / NS;       /* row groups a workgroup */
     static constexpr int R = RG * 16;             /* rows a workgroup */
     static constexpr int KS = HD * 2 + 16;        /* bytes a key row of the K tile */
@@ -1024,7 +1062,9 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
  * over the splits that saw a key, four at a time, each lane accumulating its 4 * NC dims. */
 template <int HD, int GQA>
 __device__ __forceinline__ void merge_body(AttnArgs A) {
-    constexpr int R = Geo<HD>::R, NC = HD / 128;
+    constexpr int R = Geo<HD>::R;
+    constexpr int EL = HD < 128 ? 2 : 4;
+    constexpr int NC = HD / (32 * EL);
     static_assert(kMaxSplit <= 64, "two splits a lane");
     const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
     const int lane = lane_id(), wave = (int)(threadIdx.x >> 5);
@@ -1047,7 +1087,10 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
         const float mt = wave_max(__builtin_fmaxf(m0, m1));
         if (mt == ninf) {                            /* no key visible to the row: a zero row */
 #pragma unroll
-            for (int c = 0; c < NC; ++c) *(uint2*)(op + c * 128 + lane * 4) = make_uint2(0u, 0u);
+            for (int c = 0; c < NC; ++c) {
+                if constexpr (EL == 2) *(unsigned*)(op + c * 64 + lane * 2) = 0u;
+                else *(uint2*)(op + c * 128 + lane * 4) = make_uint2(0u, 0u);
+            }
             continue;
         }
         /* A sink joins the max and the sum with no value (log2 domain); without one this is the
@@ -1057,11 +1100,11 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
         const float w0 = ex2(m0 - ms), w1 = ex2(m1 - ms);    /* an empty split: ex2(-inf) = 0 */
         const float lt = wave_sum(__builtin_fmaf(l0, w0, l1 * w1)) + (A.sinks ? ex2(s2 - ms) : 0.0f);
         const float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
-        float acc[NC][4];
+        float acc[NC][EL];
 #pragma unroll
         for (int c = 0; c < NC; ++c)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) acc[c][e] = 0.0f;
+            for (int e = 0; e < EL; ++e) acc[c][e] = 0.0f;
         /* Splits with weight, as a wave-uniform 64-bit set, taken four at a time so 4 * NC loads
          * are in flight before the first FMA. A short group repeats its first split at weight 0
          * (a written split, so 0 * finite). An empty split's accumulator is never read. */
@@ -1079,29 +1122,32 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
                 if (!have) wj[j] = 0.0f;
             }
         };
-        auto load = [&](const int (&zi)[4], float4 (&v)[4][NC]) {
+        using Vec = typename std::conditional<EL == 2, float2, float4>::type;
+        auto load = [&](const int (&zi)[4], Vec (&v)[4][NC]) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float* pp = A.part + (base + (long long)zi[j] * R) * (HD + 4);
 #pragma unroll
-                for (int c = 0; c < NC; ++c) v[j][c] = *(const float4*)(pp + c * 128 + lane * 4);
+                for (int c = 0; c < NC; ++c) v[j][c] = *(const Vec*)(pp + c * 32 * EL + lane * EL);
             }
         };
-        auto fold = [&](const float (&wj)[4], const float4 (&v)[4][NC]) {
+        auto fold = [&](const float (&wj)[4], const Vec (&v)[4][NC]) {
 #pragma unroll
             for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     acc[c][0] = __builtin_fmaf(wj[j], v[j][c].x, acc[c][0]);
                     acc[c][1] = __builtin_fmaf(wj[j], v[j][c].y, acc[c][1]);
-                    acc[c][2] = __builtin_fmaf(wj[j], v[j][c].z, acc[c][2]);
-                    acc[c][3] = __builtin_fmaf(wj[j], v[j][c].w, acc[c][3]);
+                    if constexpr (EL == 4) {
+                        acc[c][2] = __builtin_fmaf(wj[j], v[j][c].z, acc[c][2]);
+                        acc[c][3] = __builtin_fmaf(wj[j], v[j][c].w, acc[c][3]);
+                    }
                 }
         };
         if (live) {
             int za[4], zb[4];
             float wa[4], wb[4];
-            float4 va[4][NC], vb[4][NC];
+            Vec va[4][NC], vb[4][NC];
             take(za, wa);
             load(za, va);
             while (true) {
@@ -1116,10 +1162,16 @@ __device__ __forceinline__ void merge_body(AttnArgs A) {
             }
         }
 #pragma unroll
-        for (int c = 0; c < NC; ++c)
-            *(uint2*)(op + c * 128 + lane * 4) =
-                make_uint2(pack2(acc[c][0] * inv, acc[c][1] * inv),
-                           pack2(acc[c][2] * inv, acc[c][3] * inv));
+        for (int c = 0; c < NC; ++c) {
+            if constexpr (EL == 2) {
+                *(unsigned*)(op + c * 64 + lane * 2) =
+                    pack2(acc[c][0] * inv, acc[c][1] * inv);
+            } else {
+                *(uint2*)(op + c * 128 + lane * 4) =
+                    make_uint2(pack2(acc[c][0] * inv, acc[c][1] * inv),
+                               pack2(acc[c][2] * inv, acc[c][3] * inv));
+            }
+        }
     }
 }
 
@@ -1292,7 +1344,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
      * Decode and verify batches keep the scalar kernel and its split-KV. Needs 16-byte aligned
      * query and output rows. Both agree with libref's ref_attn_paged to a few 1e-3 rel_l2 (the
      * standalone check in the lane's log) and differ from each other only in summation order. */
-    {
+    if constexpr (WGeo<HD>::R % GQA == 0) {
         int64_t qmax_w = qlen_u;
         if (cu) {
             qmax_w = r2d_geti_or(a, "q_len", rows);
@@ -1397,7 +1449,7 @@ R2D_WIN_DEF(512, 1) R2D_WIN_DEF(512, 2) R2D_WIN_DEF(512, 4) R2D_WIN_DEF(512, 8)
     int r2d_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
         return r2d_win::launch_attn<HD, G, 2>(a, s);                                              \
     }
-R2D_WIN_DEF2(128, 16) R2D_WIN_DEF2(512, 16)
+R2D_WIN_DEF2(64, 7) R2D_WIN_DEF2(128, 16) R2D_WIN_DEF2(512, 16)
 #undef R2D_WIN_DEF2
 
 /* attn_paged_ahead and attn_paged_qrow_ahead: a non-causal window that bounds the keys behind only
@@ -1453,6 +1505,7 @@ R2D_WINSINK_DEF(128, 8) R2D_WINSINK_DEF(128, 16)
 
 /* Called at declare with no tensors. Partials are capped at kPartBudget (tile, head, split)
  * triples for any batch, so the size is a constant. */
+int64_t r2d_rad_attn_window_h64_scratch(const RadArgs*) { return r2d_win::scratch_need<64>(); }
 int64_t r2d_rad_attn_window_h128_scratch(const RadArgs*) { return r2d_win::scratch_need<128>(); }
 int64_t r2d_rad_attn_window_h256_scratch(const RadArgs*) { return r2d_win::scratch_need<256>(); }
 int64_t r2d_rad_attn_window_h512_scratch(const RadArgs*) { return r2d_win::scratch_need<512>(); }

@@ -204,30 +204,6 @@ int r2d_gdn_kkt_solve_k128_c64_bf16(const void* k, const void* beta, const void*
                                     const void* cu, int N, int T, int H, int Hg, int K, int bt,
                                     void* stream);
 
-// DFlash2's grouped dynamic depthwise convolution in one pass (the reference uses ~6 elementwise
-// passes and a materialised coefficient tensor). delta is a slice of the [T, 2, taps, NG] kernel
-// projection, so dpitch is 2*taps*NG; out must not alias x. block_size must be a power of two.
-int r2d_dflash_conv_t2_g16_bf16(
-        const void* x, const void* delta, const void* base, void* out,
-        int T, int H, int dpitch, int NG, int taps, int group, int block_size, void* stream);
-
-// DFlash2's candidate selector: the low-rank edge scores and the greedy path walk, one workgroup
-// a sequence. `cand` and `unary` are row_topk's two output planes at row s*steps+l, `hp` is
-// hidden_projection(x) for the same row, and `anchor` is the token the target just committed,
-// read at anchor[s * anchor_stride]. R must be a multiple of 32 and at most 512; K at most 32.
-//
-// A null `hp` means ones: the score is the plain bigram <pred[prev], succ[c]>, DSpark's rank-256
-// Markov head over the base head's top K; `hp_ld` is then ignored.
-//
-// `V` is the codebooks' row count. An id outside [0, V) (a merge pad is -1) reads no codebook row:
-// the predecessor contributes nothing and the candidate scores its unary term alone, as in
-// ref_dflash_select.
-int r2d_dflash_select_bf16(
-        const void* cand, const void* unary, const void* hp, const void* anchor,
-        const void* pred, const void* succ, void* out,
-        int M, int steps, int K, int R, int V, int cand_ld, int hp_ld, int out_ld,
-        int anchor_stride, void* stream);
-
 // Everything between the qkv projection and the chunked scan, in one kernel: the depthwise causal
 // convolution (width 4, silu) with its state cache, the q/k/v split, the l2 norm on q and k, the
 // gate g = -exp(A_log).softplus(a + dt_bias) with its per-chunk cumsum, and beta = sigmoid(b).
@@ -897,13 +873,6 @@ struct R2dSpecDraw {
     unsigned int  tok_excl;   // a draw with `query` removed and the remainder renormalised
     float         p_query;    // filtered probability of `query` -- the accept probability
 };
-// `logits[pos*col_stride + v*row_stride]`, so either head layout is read without a transpose.
-// `query` may be 0; `u` is two uniforms a position. `n_vocab` is the full vocabulary: a
-// vocab-parallel rank gathers the other bands first, since a nucleus needs the whole distribution.
-int  r2d_sample_chain_f32(long logits, long query, long u, long out,
-                          int M, int n_vocab, int row_stride, int col_stride,
-                          float temperature, float top_p, int top_k, float min_p, long stream);
-
 // ---------------------------------------------------------------------------- the quantisers
 //
 // These take the plugin ABI's arguments: `int r2d_rad_<name>(const RadArgs*, RadStream)`, declared
