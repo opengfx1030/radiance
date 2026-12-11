@@ -3706,8 +3706,10 @@ static void router_gemm_fused_case(const Plugin& pl) {
         { 512, 2560, 10, 254, 3, "0,17,101,253", true, { 5, 45 } },
         { 512, 2560, 10, 254, 3, nullptr, false, { 13 } },
         { 256, 2048,  8, 256, 0, nullptr, true,  { 4, 33 } },
+        /* Gemma 4's router: 128 experts, K 2816, top 8, no shared gate -- one column a block. */
+        { 128, 2816,  8, 128, 0, nullptr, false, { 1, 4 } },
     };
-    const int64_t maxM = 64, maxNe = 512, maxK = 2560;
+    const int64_t maxM = 64, maxNe = 512, maxK = 2816;
 
     uint64_t rs64 = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { rs64 ^= rs64 << 13; rs64 ^= rs64 >> 7; rs64 ^= rs64 << 17; return rs64; };

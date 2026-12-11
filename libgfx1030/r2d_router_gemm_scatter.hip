@@ -598,7 +598,21 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     const uint32_t nw = m16 ? r2d_routertopk::scatter_waves((uint32_t)M) : 8u;
     long long tpb = m16 ? 1 : std::max(1LL, (long long)nw / cr.sk);
     if (tpb > ntiles) tpb = ntiles;
+    /* libhalo's rule (halo_router_gemm_scatter.hip), lost in the port, which kept a fixed 16: below
+     * 16 rows a block takes nw / SK columns, one item a wave, and four a wave when NW is a multiple of
+     * SK and at least 32 blocks remain, which cuts the blocks' arrival-counter atomics 4x. On the V620
+     * the fixed 16 left Gemma 4's router (128 x 2816, SK 16) eight blocks of 32 items a wave in turn:
+     * 67 -> 38 us a layer; Qwen4's (256 x 2048): 15.5 -> 10.2 us. The 32-block floor holds on the
+     * V620's 36 WGPs too: Qwen4's x4 gives 64 blocks, which still reach every WGP, and beat the 256
+     * blocks without it (9.7 vs 13.8 us), counter contention costing more than the extra blocks give.
+     * An item's arithmetic and the ascending split sum are unchanged, so no byte moves. */
     long long cpb = 16;
+    if (m16 && mt <= 8) {
+        cpb = std::max(1LL, (long long)nw / skr);
+        if ((nw % (uint32_t)skr) == 0u && n_expert >= 4 * cpb && (n_expert / (4 * cpb)) >= 32)
+            cpb *= 4;
+        if (cpb > n_expert) cpb = n_expert;
+    }
     const long long nrb = m16 ? (n_expert + cpb - 1) / cpb : (ntiles + tpb - 1) / tpb;
     size_t lds = (size_t)(tpb * cr.sk) * 256 * sizeof(float);
     if (wg) lds = std::max(lds, (size_t)cg.sk * 256 * sizeof(float));
