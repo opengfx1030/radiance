@@ -1465,7 +1465,10 @@ weights are `RAD_ACCESS_PER_REQUEST` in groups past every text layer, declared w
 declares at most two encoders: one for images and video, one for audio.
 
 **Encoding happens between steps, never inside one** (`core/engine_mm.cpp`). The scheduler holds a
-request back until its items are encoded (`Scheduler::media_ready`). The engine packs whole
+request back until the items its prefill will read are encoded (`Scheduler::media_ready`): an item
+wholly inside the prefix-cache hit the request resumes past is never encoded, and a hit that comes
+out shorter at admission gives the admission back until what the prefill then reaches is encoded
+(`Scheduler::admit_one`). The engine packs whole
 segments (a picture, or a video's temporal group) into passes, every rank running the whole tower,
 and reads the rows back into host memory. The batch builder copies them in with the chunk that
 reaches them (`RadBatch::mm_rows` / `mm_embd`). Rank 0 gets the rows and every other rank zeros,
@@ -1481,9 +1484,11 @@ plus the prompt's final shift. QSA block keys rotate at their first token's thre
 (`qsa_work`'s `rope` operand, a `[work, 3]` `bpos`).
 
 **The prefix cache keys a media run by its content** (a hash of the item's patches and the run's
-row offset), never by its placeholder ids, which are the same for every picture. A hit that covers
-a whole item still encodes it before admission, and the same picture in two requests is encoded
-twice; a cache of the tower's output would avoid both.
+row offset), never by its placeholder ids, which are the same for every picture. The key is taken
+from the patches before the encoder runs, so a hit that covers a whole item skips its encoder as
+well as its prefill. A picture the prefill does reach is encoded for each request that reads it,
+so the same new picture in two requests is encoded twice; a cache of the tower's output would
+avoid that.
 
 **Containers gain the tower in place.** `rad-convert --reuse C --in-place` writes only the new
 weights past the end of `C` with fresh tables and rewrites the header last (`<C>.pre-append` keeps

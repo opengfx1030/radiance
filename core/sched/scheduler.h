@@ -160,6 +160,12 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* Where this request's prefill will resume, as the prefix cache promised it when the admission
+     * walk first found the request's media not encoded (Scheduler::media_ready), or -1 before
+     * that. A picture wholly below it lies in the reused prefix: its KV is adopted and no chunk
+     * reads its rows, so it is never encoded. A hit that comes out shorter at admission lowers it
+     * and gives the admission back until what the prefill then reaches is encoded (admit_one). */
+    int64_t  media_from = -1;
 
     /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
@@ -928,8 +934,13 @@ private:
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
-    /* Are all of this request's items encoded? The ones that are not are queued for the encoder. */
+    /* Are the items this request's prefill will read encoded -- every one at or past
+     * SchedReq::media_from? The ones that are not are queued for the encoder. */
     bool media_ready(SchedReq& s);
+    /* The position a waiting request's prefill would resume at if it were admitted now: the
+     * adoptable part of a read-only prefix lookup, cut as admit_one cuts it, and 0 with the cache
+     * off or for an embedding input. A prediction only: admit_one checks the hit it takes. */
+    int64_t media_resume(const SchedReq& s) const;
 
     /* Set by shutdown(); add() refuses from then on. */
     bool     closed_ = false;

@@ -2484,7 +2484,10 @@ TEST(a_request_waiting_on_its_encoder_lets_the_queue_past_it) {
     CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
     CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);
-    CHECK_EQ(f.pc.lookups, 1);                    /* nothing looked up for the ones that wait */
+    /* Nothing adopted for the ones that wait: each is only asked, read-only, where it would
+     * resume, which says which of its items it needs (no hit: all of them). */
+    CHECK_EQ(f.pc.lookups - f.pc.read_only_lookups, 1);
+    CHECK_EQ(f.pc.read_only_lookups, 2);
     uint64_t q[8];
     int n = f.sch.queue_snapshot(q, 8);
     REQUIRE_EQ(n, 2);
@@ -2506,6 +2509,7 @@ TEST(a_request_waiting_on_its_encoder_lets_the_queue_past_it) {
     CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Running);
     CHECK_EQ(f.sch.queue_snapshot(q, 8), 0);
     CHECK_EQ(f.sch.metrics().admitted, 3);
+    CHECK_EQ(f.pc.read_only_lookups, 2);          /* asked once a wait, not once a step */
 }
 
 /* ================================================================== preemption */
@@ -10344,6 +10348,369 @@ TEST(media_rows_are_staged_by_chunk_at_the_tokens_that_take_them) {
         f.commit_plain();
     }
 }
+
+/* ================================================================== media under a prefix hit */
+/* A picture of four encoder rows as the processor lays one out: its start marker, four
+ * placeholders, its end marker (mm::Item::expand), the run at the first placeholder. `key` is its
+ * content key's low half, and the fake encoder below writes row r as key + r * 4 + column, so a
+ * row staged from the wrong item or not at all reads as a wrong number. */
+static std::shared_ptr<mm::Item> picture(uint64_t key) {
+    auto it = std::make_shared<mm::Item>();
+    it->kind = mm::Kind::Image;
+    it->grid_t = 1;
+    it->grid_h = it->grid_w = 2;
+    it->rows_h = it->rows_w = 2;
+    it->n_seg = 1;
+    it->seg_rows = 4;
+    it->n_patch = 4;
+    it->patch_dim = 4;
+    it->pixels.assign(16, 1);
+    it->expand = { 90, 91, 91, 91, 91, 92 };
+    it->seg_at = { 1 };
+    it->key_hi = 1;
+    it->key_lo = key;
+    return it;
+}
+
+/* A program with a picture encoder of four-wide rows, on a full-attention trunk (no snapshot to
+ * resume at: a hit resumes at its last block). */
+static void media_fixture(Fixture& f, int64_t blocks = 4096) {
+    f.build(blocks, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 4;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 128;
+}
+
+/* A request for prompt tokens 1000, 1001, ... with a picture at each of `at`, sharing `media`
+ * when it is given (the server's `n` choices share their prompt's items). */
+static std::unique_ptr<Request> picture_request(Fixture& f, int n_prompt, int max_tokens,
+                                                std::initializer_list<int32_t> at,
+                                                std::shared_ptr<mm::PromptMedia>* media) {
+    auto r = f.request(n_prompt, max_tokens);
+    if (!*media) {
+        *media = std::make_shared<mm::PromptMedia>();
+        uint64_t key = 1000;
+        for (int32_t tok : at) {
+            (*media)->items.push_back(mm::Placed{ picture(key), tok });
+            key += 1000;
+        }
+        (*media)->layout();
+    }
+    for (const mm::Placed& p : (*media)->items)
+        for (size_t k = 0; k < p.item->expand.size(); ++k)
+            r->prompt[(size_t)p.tok + k] = p.item->expand[k];
+    r->media = *media;
+    return r;
+}
+
+/* The engine's side of the encoder (Engine::run_encodes) in one pass: every queued item gets its
+ * rows. Returns how many it encoded. */
+static int encode_queued(Fixture& f) {
+    std::vector<std::shared_ptr<mm::Item>> items;
+    f.sch.take_encodes(&items);
+    int n = 0;
+    for (auto& ip : items) {
+        mm::Item& it = *ip;
+        if (it.encoded || it.cancelled.load()) continue;
+        it.embd.resize((size_t)it.n_rows() * 4);
+        for (int64_t r = 0; r < it.n_rows(); ++r)
+            for (int c = 0; c < 4; ++c)
+                it.embd[(size_t)(r * 4 + c)] = (uint16_t)(it.key_lo + (uint64_t)(r * 4 + c));
+        it.encoded = true;
+        it.pixels.clear();
+        ++n;
+    }
+    f.sch.encodes_done(n, 4 * n);
+    return n;
+}
+
+/* The media rows a pass staged, as (batch row, first value) pairs, the values checked whole. */
+static std::vector<std::pair<int32_t, int>> staged_rows(const RadBatch* b) {
+    std::vector<std::pair<int32_t, int>> out;
+    for (int64_t k = 0; k < b->n_mm_rows; ++k) {
+        const uint16_t* e = static_cast<const uint16_t*>(b->mm_embd) + k * 4;
+        for (int c = 1; c < 4; ++c) CHECK_EQ((int)e[c], (int)e[0] + c);
+        out.emplace_back(b->mm_rows[k], (int)e[0]);
+    }
+    return out;
+}
+
+/* Step, encoding whatever the step left queued, until `id` ends; a step that plans nothing is
+ * the engine's encoder turn. */
+static void run_to_end(Fixture& f, uint64_t id) {
+    for (int i = 0; i < 64 && f.sch.find(id)->state != ReqState::Finished &&
+                    f.sch.find(id)->state != ReqState::Failed; ++i) {
+        if (f.sch.step()) f.commit_plain();
+        if (f.sch.encodes_pending()) encode_queued(f);
+    }
+}
+
+/* An agent's next turn: its history, pictures included, is the previous turn's prompt, which the
+ * cache holds. The cache keys a picture by its content key, taken before the encoder runs, so the
+ * hit is known while the items are still unencoded, and the pictures inside it are neither
+ * prefilled nor encoded: the request is admitted on the first step with no encoder pass. Encoding
+ * them anyway cost a live server ~0.8 s a picture of every turn's time to first token. */
+TEST(a_prefix_hit_over_a_requests_pictures_admits_it_without_encoding_them) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.seed(320);                               /* the previous turn: 20 blocks */
+    std::shared_ptr<mm::PromptMedia> pm;
+    const uint64_t a = f.add(picture_request(f, 400, 4, { 16, 200, 300 }, &pm));
+
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(a)->n_computed, 320);
+    CHECK_EQ(b->ctx_lens[0], 320);
+    CHECK_EQ(b->n_tok, 80);
+    CHECK_EQ(b->n_mm_rows, 0);                    /* no chunk reads a picture's rows */
+    CHECK(!f.sch.encodes_pending());
+    CHECK_EQ(f.sch.metrics().encode_pending, 0);
+    for (const mm::Placed& p : pm->items) {
+        CHECK(!p.item->queued);
+        CHECK(!p.item->encoded);
+    }
+    /* One read-only lookup placed it and one lookup admitted it. */
+    CHECK_EQ(f.pc.read_only_lookups, 1);
+    CHECK_EQ(f.pc.lookups, 2);
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    for (const mm::Placed& p : pm->items) CHECK(p.item->embd.empty());
+    CHECK_EQ(f.sch.metrics().encode_items, 0);
+}
+
+/* A picture the turn adds past the hit is still encoded, and only it: the request waits for that
+ * one pass and its chunk stages exactly that picture's rows at its tokens. */
+TEST(a_picture_past_the_prefix_hit_is_encoded_and_its_rows_staged) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.seed(320);
+    std::shared_ptr<mm::PromptMedia> pm;
+    const uint64_t a = f.add(picture_request(f, 400, 4, { 16, 330 }, &pm));
+    const std::shared_ptr<mm::Item> old_pic = pm->items[0].item, new_pic = pm->items[1].item;
+
+    CHECK(f.sch.step() == nullptr);               /* it waits for its encoder */
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().encode_pending, 1);
+    CHECK(!old_pic->queued);
+    CHECK(new_pic->queued);
+    REQUIRE_EQ(encode_queued(f), 1);
+    CHECK(new_pic->encoded);
+
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ(b->ctx_lens[0], 320);
+    CHECK_EQ(b->n_tok, 80);
+    /* Tokens 331..334 are its placeholders: batch rows 11..14, its rows 0..3. */
+    const auto rows = staged_rows(b);
+    REQUIRE_EQ(rows.size(), 4u);
+    for (int k = 0; k < 4; ++k) {
+        CHECK_EQ(rows[(size_t)k].first, 11 + k);
+        CHECK_EQ(rows[(size_t)k].second, 2000 + 4 * k);
+    }
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(!old_pic->encoded);
+    CHECK(old_pic->embd.empty());
+    CHECK_EQ(f.sch.metrics().encode_items, 1);
+}
+
+/* The hit the request was placed by is gone by its admission (evicted down to its first block):
+ * the prefill now starts below a picture that was never encoded. The admission is given back,
+ * holding no block, that picture is queued, and the request is admitted once it is encoded,
+ * its chunk staging both pictures' rows. No chunk ever reaches an unencoded item. */
+TEST(a_prefix_hit_that_shrinks_before_admission_waits_for_the_pictures_it_reaches) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.seed(320);
+    std::shared_ptr<mm::PromptMedia> pm;
+    const uint64_t a = f.add(picture_request(f, 400, 4, { 16, 330 }, &pm));
+    const std::shared_ptr<mm::Item> old_pic = pm->items[0].item, new_pic = pm->items[1].item;
+
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(encode_queued(f), 1);              /* the new picture only, as promised */
+    CHECK(!old_pic->queued);
+
+    f.pc.attn = 16;                               /* evicted since: one block is left */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+    CHECK(old_pic->queued);
+    CHECK(f.sch.encodes_pending());
+    CHECK(f.kv.block_table(a, 0).empty());        /* the adopted block went back */
+    CHECK(std::find(f.pc.holds.begin(), f.pc.holds.end(), a) != f.pc.holds.end());
+    CHECK_EQ(f.sch.metrics().admitted, 0);
+    REQUIRE_EQ(encode_queued(f), 1);
+
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ(b->ctx_lens[0], 16);
+    CHECK_EQ(b->n_tok, 384);
+    /* The old picture's placeholders 17..20 at batch rows 1..4, the new one's 331..334 at
+     * 315..318. */
+    const auto rows = staged_rows(b);
+    REQUIRE_EQ(rows.size(), 8u);
+    for (int k = 0; k < 4; ++k) {
+        CHECK_EQ(rows[(size_t)k].first, 1 + k);
+        CHECK_EQ(rows[(size_t)k].second, 1000 + 4 * k);
+        CHECK_EQ(rows[(size_t)(4 + k)].first, 315 + k);
+        CHECK_EQ(rows[(size_t)(4 + k)].second, 2000 + 4 * k);
+    }
+    /* The hit is counted once, for the admission that happened. */
+    CHECK_EQ(f.sch.metrics().prompt_tokens, 400);
+    CHECK_EQ(f.sch.metrics().attn_cached_tokens, 16);
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().encode_items, 2);
+}
+
+/* A request admitted past its pictures and preempted comes back by recompute; if the cache no
+ * longer holds its prefix, the recompute reads pictures it never encoded. They are encoded before
+ * its chunk is planned, and it finishes (a chunk reaching one would fail it in the batch build). */
+TEST(a_preempted_request_whose_hit_is_gone_encodes_the_pictures_its_recompute_reads) {
+    Fixture f;
+    media_fixture(f, /*blocks=*/20);   /* the cache's block and both prompts fill it */
+    CHECK_OK(f.start());
+    f.pc.seed(16);                                /* the cache holds its first block */
+    std::shared_ptr<mm::PromptMedia> pm;
+    const uint64_t a = f.add(picture_request(f, 160, 16, { 2 }, &pm));   /* low priority: the victim */
+    const uint64_t b = f.submit(160, 4, /*priority=*/5);
+    const std::shared_ptr<mm::Item> pic = pm->items[0].item;
+
+    const RadBatch* s1 = f.step_req();
+    CHECK_EQ(s1->n_seq, 2);
+    CHECK_EQ(f.sch.find(a)->n_computed, 16);
+    CHECK(!pic->queued);                          /* inside the hit */
+    f.commit_plain();
+    /* Both decode at 160; the pool cannot give both their next block. */
+    (void)f.step_req();
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+
+    f.pc.attn = 0;                                /* and the cache gave its prefix up */
+    run_to_end(f, b);
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(pic->encoded);
+    CHECK_EQ(f.sch.metrics().encode_items, 1);
+    CHECK_EQ(f.sch.metrics().failed, 0);
+}
+
+/* Items another request shares are marked cancelled when that request closes. A second choice of
+ * the same prompt that reads one the first never encoded (the first resumed past it) still gets
+ * it encoded, rather than waiting forever on an item the queue drops. */
+TEST(a_shared_picture_another_request_skipped_is_encoded_for_the_one_that_reads_it) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.seed(320);
+    std::shared_ptr<mm::PromptMedia> pm;
+    const uint64_t a = f.add(picture_request(f, 400, 2, { 16 }, &pm));
+    const std::shared_ptr<mm::Item> pic = pm->items[0].item;
+    run_to_end(f, a);
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(!pic->encoded);
+    CHECK(pic->cancelled.load());                 /* the close marked its items */
+
+    f.pc.attn = 0;
+    const uint64_t c = f.add(picture_request(f, 400, 2, { 16 }, &pm));
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    CHECK(!pic->cancelled.load());
+    REQUIRE_EQ(encode_queued(f), 1);
+    run_to_end(f, c);
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Finished);
+}
+
+/* What the hit does not change: with the cache off, and for an embedding input (which reads all
+ * of its input), every picture is encoded before admission and nothing is looked up for it; a
+ * request without media is placed by no lookup at all. */
+TEST(pictures_are_all_encoded_with_the_cache_off_or_for_an_embedding_input) {
+    {
+        Fixture f;
+        media_fixture(f);
+        f.cfg.prefix_cache = false;
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 16, 200 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.metrics().encode_pending, 2);
+        CHECK_EQ(f.pc.lookups, 0);
+        REQUIRE_EQ(encode_queued(f), 2);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->ctx_lens[0], 0);
+        CHECK_EQ(b->n_mm_rows, 8);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    }
+    {
+        Fixture f;
+        media_fixture(f);
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        auto r = picture_request(f, 400, 1, { 16, 200 }, &pm);
+        r->embed = true;
+        f.add(std::move(r));
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.metrics().encode_pending, 2);
+        CHECK_EQ(f.pc.read_only_lookups, 0);
+    }
+    {
+        Fixture f;
+        media_fixture(f);
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        const uint64_t a = f.submit(400, 2);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->ctx_lens[0], 320);
+        CHECK_EQ(f.pc.read_only_lookups, 0);
+        CHECK_EQ(f.pc.lookups, 1);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+        CHECK_EQ(f.sch.metrics().encode_pending, 0);
+    }
+}
+
+/* Throughput scores a request still waiting for its encoder by its real hit, as it does any
+ * other: the content keys exist before the encoder runs. Scored cold, the cached turn with
+ * pictures would wait behind every cheaper cold prompt. */
+TEST(throughput_scores_a_request_waiting_on_its_encoder_by_its_hit) {
+    Fixture f;
+    throughput_setup(f);
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(16, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                                   /* x holds the one card */
+    const uint64_t cold_short = f.submit(300, 4);
+    std::shared_ptr<mm::Item> pic;
+    const uint64_t cached = f.submit_unencoded(2000, 4, &pic);
+    f.pc.probes[cached] = { 1984, 0 };                  /* 16 tokens left */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    uint64_t q[8];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 8), 2);
+    CHECK_EQ(q[0], cached);
+    CHECK_EQ(q[1], cold_short);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+}
+
 
 /* DeepStack features belong to each request's encoded item, not to the last
  * vision pass. Chunk A, chunk B, then A again; every TP rank receives the taps,
