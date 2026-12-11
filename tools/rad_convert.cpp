@@ -1052,17 +1052,9 @@ int main(int argc, char** argv) {
     };
 
     /* Ops resolved in no domain: nothing has checked their weights' planned encoding. Device-only
-     * holes are placement options, not refusals. */
-    auto dead_ops = [](const Program& p) {
-        size_t n = 0;
-        for (size_t i = 1; i < p.ops.size(); ++i) {
-            bool any = false;
-            for (const Band& bd : p.ops[i].bands)
-                for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
-            if (!any) ++n;
-        }
-        return n;
-    };
+     * holes are placement options, not refusals. Declined optional probes are not counted
+     * (rad_unresolved_ops): the engine never issues them. */
+    auto dead_ops = [](const Program& p) { return rad_unresolved_ops(p); };
     /* The KV cache width is a serve-time choice the container does not record; only the kernels
      * differ (an int8-cache attention may have no bf16 form). Without --kv-cache-dtype, check
      * against the first width at which every op resolves, else report the one with fewest holes. */

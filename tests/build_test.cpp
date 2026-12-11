@@ -1641,6 +1641,26 @@ TEST(the_op_sentinel_is_not_counted_as_a_reference_fallback) {
     CHECK_OK(rad_gate_reference_kernels(p, false, "serve"));
 }
 
+/* rad-convert refuses a container when an op resolves to no kernel in any domain. A probe the
+ * arch declared optional (RAD_OP_OPT) and the build declined is never issued -- the engine falls
+ * back to the ops beside it -- so it must not count: Qwen3.8-27B's fused
+ * attn_paged_gate_had_quant probes, which gfx1030 does not serve, were refused as 17 dead ops. */
+TEST(a_declined_optional_probe_is_not_an_unresolved_op) {
+    Program p = with_ops({ op_on("rmsnorm", "libr4d"), op_on("attn_paged_gate_had_quant", nullptr) });
+    CHECK_EQ(rad_unresolved_ops(p), (size_t)1);     /* a required op with no kernel still counts */
+    p.ops[2].optional_declined = true;
+    CHECK_EQ(rad_unresolved_ops(p), (size_t)0);
+    p.ops[2].optional_declined = false;
+    p.ops[2].lora_declined = true;
+    CHECK_EQ(rad_unresolved_ops(p), (size_t)0);
+    Program q = with_ops({ op_on("gemm", nullptr), op_on("rmsnorm", nullptr) });
+    q.ops[2].optional_declined = true;
+    CHECK_EQ(rad_unresolved_ops(q), (size_t)1);     /* only the declined one is excused */
+    Program e;
+    e.ops.emplace_back();                           /* the sentinel is not an op */
+    CHECK_EQ(rad_unresolved_ops(e), (size_t)0);
+}
+
 TEST(an_op_only_the_reference_serves_refuses_the_serve) {
     Program p = with_ops({ op_on("rmsnorm", "libr4d"),
                            op_on("gemm", kRef) });

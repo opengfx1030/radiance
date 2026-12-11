@@ -95,6 +95,19 @@ int rad_reference_ops(const Program& p, std::vector<std::string>* out) {
     return n;
 }
 
+size_t rad_unresolved_ops(const Program& p) {
+    size_t n = 0;
+    for (size_t i = 1; i < p.ops.size(); ++i) {
+        const OpInfo& oi = p.ops[i];
+        if (oi.lora_declined || oi.optional_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
+        bool any = false;
+        for (const Band& b : oi.bands)
+            for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (b.dom[d]) any = true;
+        if (!any) ++n;
+    }
+    return n;
+}
+
 int rad_gate_reference_kernels(const Program& p, bool allow, const char* what) {
     std::vector<std::string> ops;
     const int n = rad_reference_ops(p, &ops);
