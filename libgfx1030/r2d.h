@@ -963,14 +963,6 @@ void r2d_ar_ln_had_quant_i8(long peer_scratch, long my_scratch, long peer_flags,
 // `zgrp`/`zblk` let Z be the interleaved qkvz projection instead of a compacted gate: element i of
 // the flattened row is at (i / zblk) * zgrp + (i % zblk). Pass 0 for a contiguous gate.
 //   r2d_rad_gdn_gated_norm_hq_i8
-// The packed 4-bit weight back to plain row-major bf16 [N, K], undoing the fragment order. For
-// prefill, where W4A8 gains nothing: dequantise a layer into scratch and use the bf16 GEMM. Serves
-// both grids; the zero comes from the scale dword's high half (the constant 8 for symz).
-// `twos` selects the encoding: 1 for the symmetric grid's two's-complement code (value =
-// (n^8)-8, what radiance_w4.pack writes), 0 for the asymmetric grid's unsigned nibble minus a
-// per-group zero. They differ by bit 3; the wrong one agrees for n<8 and is off by 16 above.
-void r2d_dequant_w4_bf16(long wq, long ws, long out, int N, int K, int group, int twos,
-                         long stream);
 
 // ---- the small bf16 model ops (r2d_model_bf16.hip) ---------------------------------------------
 //
