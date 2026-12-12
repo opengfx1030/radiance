@@ -8197,22 +8197,6 @@ TEST(gemma4_probe_names_the_dflash_blocks_depth) {
     CHECK_EQ(r.draft_depth, 0);
 }
 
-/* With Google's assistant head the step chains its launches while the head drafts (RAD_CHAIN_SPEC):
- * on the V620 the 26B-A4B's MTP 3 step went from 19.18 to 18.25 ms on a chat prompt. A model
- * with no drafter keeps them unchained. */
-TEST(gemma4_probe_chains_launches_with_the_assistant_head) {
-    RadModelMeta with = gemma4_draft_meta();
-    RadArchProbe p{};
-    CHECK_OK(gemma4::probe(&with, &p));
-    CHECK(p.draft_depth > 0);
-    CHECK_EQ(p.chain_pays, RAD_CHAIN_SPEC);
-
-    RadModelMeta plain = gemma4_moe_meta();
-    RadArchProbe r{};
-    CHECK_OK(gemma4::probe(&plain, &r));
-    CHECK_EQ(r.chain_pays, RAD_CHAIN_NONE);
-}
-
 /* ================== gemma4 + Google's assistant MTP head: the drafter the dense family serves ================== */
 
 namespace {
@@ -8254,6 +8238,28 @@ std::vector<const char*> g4moe_assist_vals() {
     return v;
 }
 }  /* namespace */
+
+/* The probe on the 26B-A4B (the model the V620 numbers come from): with its assistant head, the
+ * head's serial depth (3, an operating point, not fixed); with or without it, chained launches
+ * while a drafter speculates (RAD_CHAIN_SPEC: the head's MTP, or --spec-ngram's prompt lookup,
+ * which runs the trunk alone). The core chains only a speculative step. */
+TEST(gemma4_probe_chains_launches_while_a_drafter_speculates) {
+    const std::vector<const char*> keys = g4moe_assist_keys(), vals = g4moe_assist_vals();
+    RadModelMeta with = gemma4_moe_meta();
+    attach_kv(with, keys, vals);
+    RadArchProbe p{};
+    CHECK_OK(gemma4::probe(&with, &p));
+    CHECK_EQ(p.draft_depth, 3);
+    CHECK_EQ(p.draft_depth, gemma4::kHeadDepth);
+    CHECK_EQ(p.draft_depth_fixed, 0);
+    CHECK_EQ(p.chain_pays, RAD_CHAIN_SPEC);
+
+    RadModelMeta plain = gemma4_moe_meta();
+    RadArchProbe r{};
+    CHECK_OK(gemma4::probe(&plain, &r));
+    CHECK_EQ(r.draft_depth, 0);
+    CHECK_EQ(r.chain_pays, RAD_CHAIN_SPEC);
+}
 
 /* (a) The assistant head is declared when the container's `draft.architectures` says
  * Gemma4Assistant: a serial drafter over the trunk's own cache, depth an operating point (not a

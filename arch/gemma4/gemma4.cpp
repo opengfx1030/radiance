@@ -2575,10 +2575,17 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (has_assistant(meta)) {
         out->draft_depth = kHeadDepth;
         out->draft_depth_fixed = 0;
-        /* Chained launches while the head drafts: on a V620 the 26B-A4B's MTP 3 step went from
-         * 19.18 to 18.25 ms (lcpp3 prose 146.5 -> 153.9 tok/s, the same accepted tokens). */
-        out->chain_pays = RAD_CHAIN_SPEC;
     }
+    /* Chained launches while a drafter decodes speculatively (the core chains only when the step
+     * speculates, so a plain decode is unchanged), measured on one V620 with the 26B-A4B,
+     * acceptance within run-to-run noise in each case:
+     *   - the assistant head, MTP 3, against the build before this change: decode window
+     *     -9.1 % over 128 tokens (GPU busy 83 -> 93 %), chat +4-5 %, prefill time +1-2 %;
+     *   - --spec-ngram 4 (prompt lookup; the core leaves any head undeclared, so this is the
+     *     trunk alone), two rounds against RADIANCE_AQL_CHAIN=0: step 14.2-14.6 -> 13.4-13.7 ms,
+     *     decode +7/+5/+3/+2 % at 0/4K/16K/30K context, prefill time +1 %.
+     * Not measured at more than one rank. DFlash's probe below sets its own value. */
+    out->chain_pays = RAD_CHAIN_SPEC;
     (void)dflash_probe(meta, out);
     if (Gemma4Vision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
