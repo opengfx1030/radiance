@@ -6,6 +6,7 @@
 #include "rad_arch.h"
 #include "rad_block_dflash1.h"
 #include "rad_draft_head.h"
+#include "rad_spechub.h"
 
 #include <cmath>
 #include <cstdio>
@@ -180,6 +181,16 @@ struct Gemma4HeadT {
     bool        q2 = false;
     DraftHeadQ2 dhead{};
     rad_buf b_dq = 0, b_ds = 0, b_dsum = 0, b_dlog = 0, b_didx = 0, b_dval = 0;
+
+    /* --draft-coupling (RadBuildCtx::draft_coupling), set before declare: each round samples its
+     * proposal from the reranked shortlist's law (mtp_couple_propose), and the sampler couples the
+     * target's draw to it, which adaptive depth and traversal verify read. When the assistant's
+     * config sets final_logit_softcapping (Google's 26B-A4B assistants set none), the eight reranked
+     * logits take it first, so the law is the one the full head would give them. */
+    bool    coupled = false;
+    rad_buf b_cdraws = 0, b_cstate = 0;
+    rad_op  op_dcap = 0;
+    rad_op  op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
 
     int declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, const Geom& trunk,
                 const ClassGeom& cs, const ClassGeom& cg, rad_kvgroup kv_s, rad_kvgroup kv_g,
@@ -511,6 +522,61 @@ struct Gemma4HeadT {
             RAD_ARCH_TRY(dhead.declare_rerank(b, gh, rows, kTopR, g.n_vocab, false, w_lm, b_hd,
                                               b_didx, b_dval, 0));
         }
+        if (coupled) {
+            /* op_drerank is 0 only without an lm_head, which the head refuses earlier; kept as a guard. */
+            if (!q2 || !dhead.op_drerank) {
+                fprintf(stderr, "radiance: gemma4 assistant: --draft-coupling on requires the low-bit "
+                                "draft head (mtp.draft_head.weight, one rank) reranked against the "
+                                "lm_head\n");
+                return RAD_E_UNSUPPORTED;
+            }
+            if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                fprintf(stderr, "radiance: gemma4 assistant: --draft-coupling on needs a draft depth in "
+                                "1..%d (got %lld)\n", RAD_MTP_COUPLE_MAX_ROUNDS, (long long)g.max_spec);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (!rad_op_declared(b, "mtp_couple_propose")) {
+                fprintf(stderr, "radiance: gemma4 assistant: --draft-coupling on: no kernel serves "
+                                "mtp_couple_propose (load the spechub kernels)\n");
+                return RAD_E_UNSUPPORTED;
+            }
+            if (softcap > 0.0 && !rad_op_declared(b, "logit_softcap")) {
+                fprintf(stderr, "radiance: gemma4 assistant: --draft-coupling on: the assistant's "
+                                "final_logit_softcapping needs a kernel that serves logit_softcap\n");
+                return RAD_E_UNSUPPORTED;
+            }
+            b_cdraws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                              {g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+            b_cstate = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                              {g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS}, RAD_BUF_PERSIST);
+            if (!b_cdraws || !b_cstate) return RAD_E_INVAL;
+            if (softcap > 0.0) {
+                op_dcap = rw(b, RAD_OP(b, "logit_softcap",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", kTopR),
+                                            RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
+                                 RAD_NOWEIGHTS),
+                             {b_dval}, {b_dval});
+                if (!op_dcap) {
+                    fprintf(stderr, "radiance: gemma4 assistant: --draft-coupling on: no logit_softcap "
+                                    "kernel serves the reranked top%lld at f32\n", (long long)kTopR);
+                    return RAD_E_INVAL;
+                }
+            }
+            for (int rd = 1; rd <= g.max_spec; ++rd) {
+                op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
+                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n_vocab", g.n_vocab_all),
+                               RAD_INT("round", rd), RAD_INT("max_rounds", g.max_spec)),
+                    RAD_NOWEIGHTS), {b_didx, b_dval, b_cdraws}, {b_didx, b_cstate});
+                if (!op_couple[rd - 1]) {
+                    fprintf(stderr, "radiance: gemma4 assistant: --draft-coupling on: mtp_couple_propose "
+                                    "refused round %d of %lld\n", rd, (long long)g.max_spec);
+                    return RAD_E_INVAL;
+                }
+            }
+            rad_note(b, "gemma4 assistant: coupled proposals from the reranked top%lld%s, %lld round(s)",
+                     (long long)kTopR, op_dcap ? " after the assistant's softcap" : "",
+                     (long long)g.max_spec);
+        }
         if (g.world == 2 && g.wire_exact && std::strcmp(g.dtype, "bf16") == 0 &&
             (n % 8) == 0 && n <= 30720 && rad_op_declared(b, "ar_sandwich_rmsnorm")) {
             auto decl_j = [&](rad_weight w_next, rad_weight w_post, rad_weight w_sc, rad_buf y_out) {
@@ -567,6 +633,12 @@ struct Gemma4HeadT {
     void step(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
         if (T <= 0) return;
+        /* The history pass carries round 1 (there is no pass 1); rounds 2.. have passes of their own. */
+        if (coupled && batch->draft_pass >= 0 &&
+            (batch->draft_pass < 2 || batch->draft_pass > g.max_spec)) {
+            rad_step_fail(c, "the gemma4 assistant's coupled round is outside the declared draft depth");
+            return;
+        }
         if (batch->draft_pass < 0) {
             if (batch->n_draft_out != T || batch->n_out != T) {
                 rad_step_fail(c, "the gemma4 assistant head was handed a history pass that is not one row "
@@ -646,6 +718,13 @@ struct Gemma4HeadT {
         if (q2) {
             dhead.step_logits(c, T, b_hd, b_dq, b_ds, b_dsum, b_dlog);
             dhead.step_topk_rerank_merge(c, T, b_hd, b_dlog, b_didx, b_dval, 0, 0, w_lm);
+            if (coupled) {
+                const int rd = batch->draft_pass < 0 ? 1 : batch->draft_pass;
+                if (op_dcap) RAD_ISSUE_N(c, op_dcap, T, brows(b_dval, T), brows(b_dval, T));
+                RAD_ISSUE_N(c, op_couple[rd - 1], T, brows(b_didx, T), brows(b_dval, T),
+                            praw(batch->seq_ids, RAD_I32, batch->n_seq), brows(b_cdraws, T),
+                            RAD_B(b_cstate));
+            }
         } else {
             RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(logits, T));
             if (op_cap) RAD_ISSUE_N(c, op_cap, T, brows(logits, T), brows(logits, T));
