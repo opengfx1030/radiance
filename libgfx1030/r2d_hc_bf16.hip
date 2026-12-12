@@ -272,6 +272,7 @@ static int hc_common(const RadArgs* a, const RadTensor* h, long long* rows, long
     const long long HN = *n * *hc;
     *hrow = r2d_rows_pitch(h, HN, rows);
     if (*hrow < 0 || *rows <= 0) return R2D_NO(RAD_E_STRIDE);
+    if (*rows > 65535) return R2D_NO(RAD_E_SHAPE);
     return RAD_OK;
 }
 
