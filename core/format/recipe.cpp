@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <system_error>
 
 namespace rad {
 
@@ -61,6 +63,27 @@ bool expand(const std::string& in, std::string* out, std::string* why) {
         i = braced ? e : e - 1;
     }
     return true;
+}
+
+/* A relative file a recipe names (tcq_lut=) is read from the working directory, as it always was;
+ * when it is not there, from the recipe file's own directory and then each directory above it, so
+ * a shipped recipe (data/recipes/, naming data/codebooks/...) converts from any directory. Rules
+ * that come from no file (--quant, the built-in ones) and names found nowhere are left as written,
+ * so the quantiser's refusal still names what the recipe said. */
+void resolve_recipe_file(std::string* v, const std::string& origin) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(*v);
+    if (v->empty() || p.is_absolute() || fs::exists(p, ec)) return;
+    if (!fs::is_regular_file(origin, ec)) return;
+    fs::path d = fs::absolute(origin, ec).parent_path();
+    if (ec) return;
+    for (; !d.empty(); d = d.parent_path()) {
+        std::error_code miss; /* a missing candidate sets it: try the next one up */
+        const fs::path c = d / p;
+        if (fs::is_regular_file(c, miss)) { *v = c.string(); return; }
+        if (d == d.root_path()) break;
+    }
 }
 
 bool add_option(RecipeRule* r, const std::string& kv, std::string* why) {
@@ -218,6 +241,8 @@ int Recipe::add_text(const std::string& text, const std::string& origin, std::st
                 return RAD_E_FORMAT;
             }
         }
+        for (auto& o : r.options)
+            if (o.first == "tcq_lut") resolve_recipe_file(&o.second, origin);
         rules_.push_back(std::move(r));
     }
     return RAD_OK;
