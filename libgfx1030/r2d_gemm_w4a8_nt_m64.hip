@@ -124,7 +124,7 @@ __device__ __forceinline__ v8i mmai(v4i a, v4i b, v8i c) {
 // threads = 32*WV*SK <= 32*64/NPW. A flat 1024 would budget 32 waves per workgroup and make NPW=4
 // and NPW=8 spill, though they can never run more than 16 or 8 waves. The bound is a hard launch
 // limit, so the host checks WV*SK against the same expression.
-#define R2D_W4A8_BOUNDS(NPW) ((NPW) >= 8 ? 256 : ((NPW) >= 4 ? 512 : 1024))
+#define R2D_W4A8_BOUNDS(MT, NPW) ((NPW) >= 8 ? 256 : (((NPW) >= 4 || (MT) * (NPW) >= 8) ? 512 : 1024))
 
 // CHAIN brackets the body with the chained launch's wait and add (r2d_chain.h); every block runs
 // to the end. The two kernels below are the plain form and the chained one (r2d_r4dchain*).
@@ -297,11 +297,11 @@ __device__ __forceinline__ void r2d_gemm_w4a8_nt_m64_body(
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,                        \
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK
 template <int MT, int NPW, bool NT, bool ASYM>
-__global__ __launch_bounds__(R2D_W4A8_BOUNDS(NPW)) void r2d_gemm_w4a8_nt_m64_kernel(R2D_W4A8_PARAMS) {
+__global__ __launch_bounds__(R2D_W4A8_BOUNDS(MT, NPW)) void r2d_gemm_w4a8_nt_m64_kernel(R2D_W4A8_PARAMS) {
   r2d_gemm_w4a8_nt_m64_body<MT, NPW, NT, ASYM, false>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK);
 }
 template <int MT, int NPW, bool NT, bool ASYM>
-__global__ __launch_bounds__(R2D_W4A8_BOUNDS(NPW)) void r2d_r4dchain_gemm_w4a8_nt_m64(R2D_W4A8_PARAMS) {
+__global__ __launch_bounds__(R2D_W4A8_BOUNDS(MT, NPW)) void r2d_r4dchain_gemm_w4a8_nt_m64(R2D_W4A8_PARAMS) {
   r2d_gemm_w4a8_nt_m64_body<MT, NPW, NT, ASYM, true>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK);
 }
 #undef R2D_W4A8_PARAMS
@@ -314,7 +314,7 @@ static void r2d_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum,
   if (N % 16) throw std::runtime_error("r4d gemm_w4a8_nt_m64: N must be a multiple of 16");
   if (K % (SK * R2D_GEMM_W4A8_GROUP))
     throw std::runtime_error("r4d gemm_w4a8_nt_m64: K must be divisible by SK*group");
-  if (WV * SK * WAVE32 > R2D_W4A8_BOUNDS(NPW))
+  if (WV * SK * WAVE32 > R2D_W4A8_BOUNDS(MB, NPW))
     throw std::runtime_error("r4d gemm_w4a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
   if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w4a8_nt_m64: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4 && NPW != 8)
@@ -410,7 +410,7 @@ static void multi_user_point(const RadArgs* a, long long M, long long N, long lo
     else if (N >= 8192)   { mb = 2; npw = 4; }
     else if (K <= 2048)   { mb = 2; npw = 1; }
     else                  { mb = 1; npw = 2; }
-    if (c->wv * c->sk * WAVE32 > block_bound(BR_NPW, mb, npw)) return;
+    if (c->wv * c->sk * WAVE32 > block_bound(BR_W4A8, mb, npw)) return;
     if ((size_t)c->wv * npw * c->sk * 256 * sizeof(float) > 64 * 1024) return;
     c->mb = mb;
     c->npw = npw;
@@ -427,7 +427,7 @@ extern "C" int r2d_rad_gemm_w4a8_m64(const RadArgs* a, RadStream s) {
     if (!g.ascale) return R2D_NO(RAD_E_INVAL);
     const int group = r2d_gemm_w4a8_nt_m64_group();
     Cfg c;
-    rc = cfg_for(a, g.K, g.M, group, BR_NPW, &c);
+    rc = cfg_for(a, g.K, g.M, group, BR_W4A8, &c);
     if (rc != RAD_OK) return rc;
     multi_user_point(a, g.M, g.N, g.K, &c);
 

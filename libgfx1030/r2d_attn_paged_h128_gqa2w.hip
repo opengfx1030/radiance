@@ -28,10 +28,10 @@ using std::max;
 
 // ---- prefill ---------------------------------------------------------------------------------
 // The windowless h128 prefill option set (r2d_attn_paged_gqa8.hip, G8_P_OPT_128: no O_KWIDE, which
-// is a head_dim 256 fetch, K prefetch 4) with WIN on. At gqa 2 a block covers NWARPS * 16 / 2 = 192
+// is a head_dim 256 fetch, K prefetch 4) with WIN on. At gqa 2 a block covers NWARPS * 16 / 2 = 128
 // query positions. window <= 0 would give full attention, but the rows never send one here.
-#define P_NWARPS 24
-#define P_TILE   48
+#define P_NWARPS 16
+#define P_TILE   32
 #define P_OPT    3430923
 
 template <int KVP, int XOPT = 0>

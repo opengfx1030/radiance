@@ -18,8 +18,8 @@ using std::max;
 #define B_BLOCK_SIZE  16
 
 // ---- prefill ---------------------------------------------------------------------------------
-#define P_NWARPS 24
-#define P_TILE   48
+#define P_NWARPS 16
+#define P_TILE   32
 #define P_OPT    3430923
 
 template <int KVP, int XOPT = 0>

@@ -171,7 +171,7 @@ void r2d_attn_ps_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restr
     if (seq < 0) return;
     const int s0 = cu[seq], slen = cu[seq + 1] - s0;
     if (slen <= 0 || q0 >= slen) return;
-    const int qlast = min(q0 + BQ, slen) - 1;
+    const int qlast = (int)min((int64_t)q0 + BQ, (int64_t)slen) - 1;
     const int P = used ? used[seq] : 0;
     // Own keys: beside the queries, or (`cuk`, attn_cross) a run of their own; a query sees key j
     // of its run, counted from the run's start, when j <= its own row with `causal`.
@@ -675,7 +675,9 @@ static int r2d_attn_ps_launch(const void* q, const void* k, const void* k8, cons
 {
     constexpr int BQ = NQB * 16;
     // At most total / BQ full blocks plus one partial block per sequence.
-    dim3 grid((max_q + BQ - 1) / BQ + num_seqs, n_head_kv, 1);
+    const int64_t gx = ((int64_t)max_q + BQ - 1) / BQ + num_seqs;
+    if (gx <= 0 || gx > 0x7fffffffLL) return -2;
+    dim3 grid((unsigned)gx, n_head_kv, 1);
     hipLaunchKernelGGL((r2d_attn_ps_kernel<HD, GQA, NQB, TILE, I8, PV8>), grid,
                        dim3(NQB * GQA * 32), 0, s,
                        (const uint16_t*)q, (const uint16_t*)k, (const int8_t*)k8, ks,
@@ -699,8 +701,9 @@ static int r2d_attn_ps(const void* q, const void* k, const void* k8, const float
                         const int* cuk = nullptr, const int* modes = nullptr,
                         const float* biases = nullptr)
 {
-    if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
+    if (n_head <= 0 || n_head_kv <= 0 || n_head_kv > 65535 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
+    if (((uintptr_t)q & 15) || (k && ((uintptr_t)k & 15)) || ((uintptr_t)v & 15)) return -3;
     if (k8 && ((k8_ld & 15) || ((uintptr_t)k8 & 15) || !ks)) return -3;
     if (num_seqs <= 0 || max_q <= 0) return 0;
     const int gqa = n_head / n_head_kv;
@@ -884,8 +887,11 @@ static int dense_h128(const RadArgs* a, RadStream s, bool reference_bias) {
         return R2D_NO(RAD_E_STRIDE);
     if (hk != hv || ho != nh || hk * gqa != nh) return R2D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R2D_NO(RAD_E_SHAPE);
-    if (reference_bias && (total <= 0 || total > 2147483647LL ||
-                           cu->shape[0] - 1 > 2147483647LL / 3))
+    if (total <= 0 || total > 2147483647LL || hk > 65535 ||
+        cu->shape[0] - 1 > 2147483647LL || q_ld > 2147483647LL ||
+        k_ld > 2147483647LL || v_ld > 2147483647LL || o_ld > 2147483647LL)
+        return R2D_NO(RAD_E_SHAPE);
+    if (reference_bias && cu->shape[0] - 1 > 2147483647LL / 3)
         return R2D_NO(RAD_E_SHAPE);
     const int num_seqs = (int)(cu->shape[0] - 1);
     const RadTensor* modes = reference_bias ? r2d_opt(a, 5) : nullptr;

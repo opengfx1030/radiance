@@ -105,7 +105,7 @@ HOOKS = """
 extern \"C\" const char* %s(void) { return \"%s\"; }
 """
 
-CMAKE_MARK = """# R2D_UNITS is generated: libr2d/gen_stubs.py writes the list below from the r2d_*.hip files
+CMAKE_MARK = """# R2D_UNITS is generated: libgfx1030/gen_stubs.py writes the list below from the r2d_*.hip files
 # present (each "unit|extra flags", mirroring libr4d's R4D_UNITS), so add a unit by adding its
 # .hip, not by editing the list. Every unit compiles -ffp-contract=off (rad_hipify): the
 # quantised all-reduce requires it, for the reason libr4d/CMakeLists.txt gives."""
@@ -222,9 +222,9 @@ def defined_in(path, names, under):
     return found
 
 
-def implemented(units, host):
+def implemented(units, host, extra_names=()):
     """The entry names a compiled source defines."""
-    names = set(declarations())
+    names = set(declarations()) | set(extra_names)
     srcs = [os.path.join(HERE, u + ".hip") for u in units]
     srcs += [os.path.join(HERE, h) for h in host if h != "r2d_stubs.cpp"]
     done = set()
@@ -312,12 +312,12 @@ def generate(verbose=False):
     flags, host = cmake_lists()
     hips, units_keep, bodies_pure = bodies(set(decl))
     units = sorted(f[:-4] for f in hips if f not in bodies_pure)
-    done = implemented(units, host)
     existing = existing_stubs()
+    done = implemented(units, host, existing)
 
     # The stub set: every declared entry with no definition, plus every line already here whose
     # symbol no header declares (kept so a hook a unit calls cannot vanish).
-    undeclared = {n: ("void", "r2d_plugin.h") for n in existing if n not in decl}
+    undeclared = {n: ("void", "r2d_plugin.h") for n in existing if n not in decl and n not in done}
     want = {n: decl[n] for n in decl if n not in done}
     want.update(undeclared)
     params = decl_param_text()

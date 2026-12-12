@@ -40,6 +40,7 @@
 
 namespace {
 
+#if R2D_HSIMD_LEVEL >= 1
 /* `n` bytes from L1 scratch to a destination the host never reads back (a pinned staging ring or a
  * pool slot the card reads), with streaming stores where both are aligned: an ordinary store first
  * reads each destination line in, which during a restore is DRAM traffic beside the drive's DMA.
@@ -57,7 +58,7 @@ inline bool stream_copy(uint8_t* d, const uint8_t* s, int64_t n) {
             _mm256_stream_si256((__m256i*)(d + i), _mm256_load_si256((const __m256i*)(s + i)));
         return true;
     }
-#elif R2D_HSIMD_LEVEL >= 1
+#else
     if ((((uintptr_t)d | (uintptr_t)s | (uintptr_t)n) & 15) == 0) {
         for (int64_t i = 0; i < n; i += 16)
             _mm_stream_si128((__m128i*)(d + i), _mm_load_si128((const __m128i*)(s + i)));
@@ -70,12 +71,9 @@ inline bool stream_copy(uint8_t* d, const uint8_t* s, int64_t n) {
 
 /* Orders the streaming stores before whatever publishes the bytes. */
 inline void stream_fence(bool streamed) {
-#if R2D_HSIMD_LEVEL >= 1
     if (streamed) _mm_sfence();
-#else
-    (void)streamed;
-#endif
 }
+#endif
 
 /* ---- the MoE w4 nibble shuffle ------------------------------------------------------------- */
 
@@ -396,6 +394,7 @@ void pack(const Lanes& L, const uint8_t* t, int n, int B, uint8_t* out) {
 
 /* ---- the w2a8 tile --------------------------------------------------------------------------- */
 
+#if R2D_HSIMD_LEVEL == 0
 /* Dword d of half lh gathers four bytes of the unit's 32: bytes 8d + lh + {0, 2, 4, 6}, which
  * are codes 4 lh .. 4 lh + 3 of columns 16 (2d + h) + 8b for (b, h) = (0, 0), (1, 0), (0, 1),
  * (1, 1), a 4 x 4 matrix of 2-bit fields with group s = b + 2h in byte s. The stored dword has
@@ -408,7 +407,6 @@ inline uint32_t w2_transpose(uint32_t x) {
     return x ^ t ^ (t << 12);
 }
 
-#if R2D_HSIMD_LEVEL == 0
 void w2_row(const uint8_t* s, int64_t kpb, uint8_t* o) {
     for (int64_t kb = 0; kb < kpb; ++kb, s += 32, o += 512)
         for (int lh = 0; lh < 2; ++lh)

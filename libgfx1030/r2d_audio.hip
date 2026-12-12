@@ -13,12 +13,9 @@
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_common.h"
-#include "r2d_f32_tile.h"
 #include "r2d_gdn_wmma.h"
-#include "rad_philox.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 
 namespace {

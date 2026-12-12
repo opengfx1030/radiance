@@ -10101,7 +10101,7 @@ void conv_t1d_cases(const Plugin& pl) {
     struct C { int64_t cin, cout, s, k, pad; };   /* pad -1: absent */
     for (const C& c : { C{ 16, 32, 2, 4, -1 }, C{ 16, 32, 8, 16, -1 }, C{ 16, 32, 5, 10, 0 },
                         C{ 16, 128, 3, 6, 0 }, C{ 16, 32, 2, 2, 0 }, C{ 16, 32, 2, 2, -1 },
-                        C{ 16, 32, 4, 8, 1 } }) {
+                        C{ 16, 32, 4, 8, 1 }, C{ 16, 20, 2, 4, -1 }, C{ 16, 132, 2, 4, 0 } }) {
         const std::vector<int32_t> cu = { 0, 5, 12 };
         const int64_t R = 12, O = R * c.s;
         std::vector<float> x = randv((size_t)(R * c.cin), 1.0f);
@@ -33360,7 +33360,7 @@ static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, cons
        "rc " + std::to_string(a.rc_launch) + "/" + std::to_string(b.rc_launch));
 
     /* What each rank sent, rebuilt on the host rather than read from the device. */
-    auto sent = [numel](int rank, int64_t i) -> uint32_t {
+    auto sent = [](int rank, int64_t i) -> uint32_t {
         if ((i & 1) == 0) return (uint32_t)(rank * 124160 + (int)i + 1);
         uint32_t u; const float v = (float)(rank + 1) * 0.5f + (float)(i - 1);
         std::memcpy(&u, &v, 4);
@@ -37017,10 +37017,16 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_window_h128_gqa4_bf16kv", 128, 4, 17, "bf16",     0, 300);
     attn_numeric_case(pl, "attn_window_h128_gqa4_bf16kv", 128, 4, 64, "bf16",     256, 700);
     attn_numeric_case(pl, "attn_window_h128_gqa4_fp8kv",  128, 4, 64, "fp8_e4m3", 256, 700);
-    attn_numeric_case(pl, "attn_window_h64_gqa7_bf16kv",  64,  7, 1,  "bf16",     65, 256);
-    attn_numeric_case(pl, "attn_window_h64_gqa7_bf16kv",  64,  7, 16, "bf16",     0,  128);
-    attn_numeric_case(pl, "attn_window_h64_gqa7_i8kv",    64,  7, 1,  "i8",       65, 256);
-    attn_numeric_case(pl, "attn_window_h64_gqa7_i8kv",    64,  7, 16, "i8",       0,  128);
+    attn_numeric_case(pl, "attn_window_h64_gqa7_bf16kv",  64,  7, 1,   "bf16",     65, 256);
+    attn_numeric_case(pl, "attn_window_h64_gqa7_bf16kv",  64,  7, 16,  "bf16",     0,  128);
+    attn_numeric_case(pl, "attn_window_h64_gqa7_bf16kv",  64,  7, 100, "bf16",     65, 256);
+    attn_numeric_case(pl, "attn_window_h64_gqa7_i8kv",    64,  7, 1,   "i8",       65, 256);
+    attn_numeric_case(pl, "attn_window_h64_gqa7_i8kv",    64,  7, 16,  "i8",       0,  128);
+    attn_numeric_case(pl, "attn_window_h64_gqa7_i8kv",    64,  7, 100, "i8",       65, 256);
+    attn_numeric_case(pl, "attn_qrow_h64_gqa7_bf16kv",    64,  7, 16,  "bf16",     0,  256, 16, 2048);
+    attn_numeric_case(pl, "attn_qrow_h64_gqa7_bf16kv",    64,  7, 100, "bf16",     65, 256);
+    attn_numeric_case(pl, "attn_qrow_h64_gqa7_i8kv",      64,  7, 16,  "i8",       0,  256, 16, 2048);
+    attn_numeric_case(pl, "attn_qrow_h64_gqa7_i8kv",      64,  7, 100, "i8",       65, 256);
     /* The h256/gqa2 prefill numeric check with ctx 2048 > window 1024, so the window applies: for
      * query row 0, pos = 2048-64 = 1984 and the visible keys are [961..1984], so wlo0 = 961 and
      * tstart = 961/48 = 20. This exercises the window mask and the below-window tile skip (tiles
@@ -37073,6 +37079,8 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h128_gqa2w_bf16kv", 128, 2, 64, "bf16",     1024, 2048);
     attn_numeric_case(pl, "attn_decode_h128_gqa2w_fp8kv",   128, 2,  1, "fp8_e4m3", 1024, 2048);
     attn_numeric_case(pl, "attn_decode_h128_gqa2w_bf16kv",  128, 2,  8, "bf16",     1024, 2048);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 64, "bf16",     1024, 2048);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa8w_i8",     128, 8, 64, "i8",       1024, 2048);
     attn_numeric_case(pl, "attn_prefill_h128_gqa2_bf16kv", 128, 2, 64, "bf16",     0, 256);
     attn_numeric_case(pl, "attn_decode_h128_gqa2_fp8kv",   128, 2,  1, "fp8_e4m3", 0, 256);
     attn_numeric_case(pl, "attn_decode_h128_gqa2_bf16kv",  128, 2,  1, "bf16",     0, 256);
@@ -40172,12 +40180,13 @@ static void device_phase(const Plugin& pl) {
         bf16_tiled_identity(pl, 1000, 2560, 2560);    /* the PLE value projection: one slice */
         bf16_tiled_identity(pl, 333, 1040, 2560);     /* ragged M and N, two slices */
         bf16_tiled_identity(pl, 77, 128, 64);         /* one slice per k step, the band's floor */
-        bf16_tiled_identity(pl, 65600, 128, 64);      /* M > 65536 chunked launch across both rows */
+        bf16_tiled_identity(pl, 65600, 128, 64);      /* M > 65536 past old row-table cap */
         bf16_gemm_numeric(pl, "gemm_bf16_nt_tiled", 300, 1040, 2560);
     }
     if (sel("gemm_bf16_nt_m64")) {
-        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 65600, 24, 64); /* skinny-N M > 65536 chunked */
-        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 65600, 8, 64);  /* ultra-skinny-N M > 65536 */
+        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 65600, 24, 64);     /* skinny-N M > 65536 past old row-table cap */
+        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 65600, 8, 64);      /* ultra-skinny-N M > 65536 past old row-table cap */
+        bf16_gemm_numeric(pl, "gemm_bf16_nt_m64", 1050000, 16, 16);  /* multi-chunk launch (chunk = 1048560 < M) */
     }
 
     /* Every collective has a host twin (r2d_rows.cpp): the same kernel with its mailbox in pinned

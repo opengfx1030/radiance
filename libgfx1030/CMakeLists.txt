@@ -1,11 +1,11 @@
-# libr2d serves the gfx103x family (RDNA2: Navi 21/22/23/24, Radeon Pro V620 / RX 6000),
+# libgfx1030 serves the gfx103x family (RDNA2: Navi 21/22/23/24, Radeon Pro V620 / RX 6000),
 # declared here and nowhere else. Its kernels rely on wave32, replicated-half 16x16x16 matrix
 # fragments emulated via DPP16 (`v_dot4c_i32_i8_dpp`, `v_dot2c_f32_f16_dpp`, `v_fmac_f32_dpp`),
 # software E4M3 conversions, `s_waitcnt_vscnt` store waits, and `hipDeviceMallocUncached` P2P
 # scratch/flags. RAD_GPU_TARGETS must name a gfx103x part (or gfx10-3-generic).
 #
 # Built in radiance's tree, or standalone against an installed radiance
-# (`cmake -S libr2d -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`, naming the HIP compiler as for
+# (`cmake -S libgfx1030 -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`, naming the HIP compiler as for
 # the tree); see cmake/RadAddPlugin.cmake.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
@@ -17,11 +17,11 @@ endif()
 rad_plugin_gpu_targets(R2D_GPU_TARGETS "^gfx103" "^gfx10-3-generic")
 if(NOT R2D_GPU_TARGETS)
   message(STATUS
-    "libr2d: gfx103x (RDNA2) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libgfx1030: gfx103x (RDNA2) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
-# R2D_UNITS is generated: libr2d/gen_stubs.py writes the list below from the r2d_*.hip files
+# R2D_UNITS is generated: libgfx1030/gen_stubs.py writes the list below from the r2d_*.hip files
 # present (each "unit|extra flags", mirroring libr4d's R4D_UNITS), so add a unit by adding its
 # .hip, not by editing the list. Every unit compiles -ffp-contract=off (rad_hipify): the
 # quantised all-reduce requires it, for the reason libr4d/CMakeLists.txt gives.
@@ -141,7 +141,7 @@ foreach(u ${R2D_UNITS})
   endif()
   set(src "${CMAKE_CURRENT_SOURCE_DIR}/${unit}.hip")
   if(NOT EXISTS "${src}")
-    message(FATAL_ERROR "libr2d unit ${unit}.hip is missing from ${CMAKE_CURRENT_SOURCE_DIR}")
+    message(FATAL_ERROR "libgfx1030 unit ${unit}.hip is missing from ${CMAKE_CURRENT_SOURCE_DIR}")
   endif()
   if(extra)
     set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "${extra}")

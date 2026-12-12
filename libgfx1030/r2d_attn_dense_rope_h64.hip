@@ -126,7 +126,7 @@ extern "C" int r2d_rad_attn_dense_rope_h64(const RadArgs* a, RadStream stream) {
     const char* mode = r2d_gets(a, "mode");
     if (!mode || (std::strcmp(mode, "gptj") && std::strcmp(mode, "neox")))
         return R2D_NO(RAD_E_UNSUPPORTED);
-    if (hd != kHd || nh < 1 || rot < 2 || (rot & 1) || rot > hd || msl < 1 || msl > kSeg)
+    if (hd != kHd || nh < 1 || nh > 65535 || rot < 2 || (rot & 1) || rot > hd || msl < 1 || msl > kSeg)
         return R2D_NO(RAD_E_SHAPE);
     long long tq = 0, hq = 0, ldq = 0, tk = 0, hk = 0, ldk = 0, tv = 0, hv = 0, ldv = 0;
     long long to = 0, ho = 0, ldo = 0;

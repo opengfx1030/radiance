@@ -22,11 +22,8 @@
 #include "r2d_emit.h"
 #include "r2d_common.h"
 #include "r2d_gdn_wmma.h"
-#include "rad_philox.h"
 
-#include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
 namespace {

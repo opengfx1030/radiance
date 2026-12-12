@@ -230,11 +230,15 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
   dim3 block(WV * SK * WAVE32);
   size_t smem = (size_t)WV * SK * 256 * sizeof(float);
   hipStream_t st = (hipStream_t)stream;
-  const bool small_wg = WV * SK * WAVE32 <= 256;
+  const int nthreads = WV * SK * WAVE32;
 #define LAUNCH_NT(MT, NT) hipLaunchKernelGGL((chain ? r2d_r4dchain_gemm_bf16_nt_m64<MT, NT> \
                                                     : r2d_gemm_bf16_nt_m64_kernel<MT, NT>),  \
                                              grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK)
-#define LAUNCH(MT) do { if (small_wg) LAUNCH_NT(MT, 256); else LAUNCH_NT(MT, 1024); } while (0)
+#define LAUNCH(MT) do { \
+  if (nthreads <= 256) LAUNCH_NT(MT, 256); \
+  else if (nthreads <= 512) LAUNCH_NT(MT, 512); \
+  else LAUNCH_NT(MT, 1024); \
+} while (0)
   auto Wp = (const unsigned short*)w;
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0);
@@ -249,6 +253,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
       case 4: LAUNCH(4); break;
       default: throw std::runtime_error("r4d gemm_bf16_nt_m64: MB unsupported");
     }
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("r4d gemm_bf16_nt_m64: kernel launch failed");
   }
 #undef LAUNCH
 #undef LAUNCH_NT

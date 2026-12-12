@@ -321,39 +321,6 @@ extern "C" int r2d_fuse_gated_quant_fp8(const RadParam* p, int n_p, uint64_t pre
 }
 
 /* ==========================================================================================
- * swiglu_clamped_quant_fp8 -- GLM's clipped SwiGLU and the fp8 quantiser in one pass.
- * (kernel: libr2d/r2d_glm.hip, swiglu_clamped_quant_kernel)
- *
- * Operands: [0] gate_up  [1] q  [2] scale  [3] out_bf16?
- *
- * Each element is `swiglu_clamped_bf16`'s expression, rounded to bf16 once, and the codes are
- * quant_act_fp8's over that rounded value, so the chain is the two rows with the product between.
- */
-extern "C" int r2d_fuse_swiglu_clamped_quant_fp8(const RadParam* p, int n_p, uint64_t present,
-                                                 int step, RadFuseStep* out) {
-
-    if (!out) return RAD_E_INVAL;
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-    if (!fp8_geometry_ok(p, n_p, M, n)) return RAD_E_UNSUPPORTED;
-    const int16_t mid = RAD_FUSE_HAS(present, 3) ? (int16_t)3 : RAD_FUSE_TMP(0);
-
-    switch (step) {
-    case 0: {
-        Step s(out, "swiglu_clamped");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "limit").mirror(p, n_p, "dtype");
-        return s.wire({ 0, mid });                  /* gate_up, y */
-    }
-    case 1: {
-        Step s(out, "quant_act_fp8");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ mid, 1, 2 });               /* x, q, scale */
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-
-/* ==========================================================================================
  * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
  * (kernel: libr2d/r2d_glm.hip, router_sigmoid_scatter_kernel)
  *
@@ -679,42 +646,6 @@ extern "C" int r2d_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam* p, i
          .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
         /* k_out, v, slot_mapping, kv_cache, res, host */
         return s.wire({ 7, 9, 10, 11, 12, 13 });
-    }
-    default:
-        return RAD_E_NOTFOUND;
-    }
-}
-
-/* ==========================================================================================
- * qkv_norm_rope_kv_store -- qkv_norm_rope, then kv_store of its finished k and v.
- * (rows: qkv_norm_rope_kv_store_fp8 and _bf16; kernel: libr2d/r2d_qkv_norm_rope.hip,
- * qkv_norm_rope_kernel under KV)
- *
- * Operands: [0] q  [1] k  [2] v  [3] positions  [4] q_w  [5] k_w  [6] slot_mapping  [7] kv_cache
- *
- * No temporaries: the prologue rewrites q, k and v in place and the store reads k and v as the
- * prologue left them, which is what the kernel stores. */
-extern "C" int r2d_fuse_qkv_norm_rope_kv_store(const RadParam* p, int n_p, uint64_t present,
-                                               int step, RadFuseStep* out) {
-    (void)present;
-    if (!out) return RAD_E_INVAL;
-    switch (step) {
-    case 0: {
-        Step s(out, "qkv_norm_rope");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
-         .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "theta").mirror(p, n_p, "eps")
-         .mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "mode").mirror_opt(p, n_p, "rotary_dim")
-         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "v_from_k")
-         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm");
-        return s.wire({ 0, 1, 2, 3, 4, 5 });
-    }
-    case 1: {
-        Step s(out, "kv_store");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
-         .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
-         .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k, v, slot_mapping, kv_cache */
-        return s.wire({ 1, 2, 6, 7 });
     }
     default:
         return RAD_E_NOTFOUND;
