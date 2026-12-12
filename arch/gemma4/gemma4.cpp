@@ -2575,6 +2575,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (has_assistant(meta)) {
         out->draft_depth = kHeadDepth;
         out->draft_depth_fixed = 0;
+        /* Chained launches while the head drafts: on a V620 the 26B-A4B's MTP 3 step went from
+         * 19.18 to 18.25 ms (lcpp3 prose 146.5 -> 153.9 tok/s, the same accepted tokens). */
+        out->chain_pays = RAD_CHAIN_SPEC;
     }
     (void)dflash_probe(meta, out);
     if (Gemma4Vision::present(meta)) {

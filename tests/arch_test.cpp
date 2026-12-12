@@ -8197,6 +8197,22 @@ TEST(gemma4_probe_names_the_dflash_blocks_depth) {
     CHECK_EQ(r.draft_depth, 0);
 }
 
+/* With Google's assistant head the step chains its launches while the head drafts (RAD_CHAIN_SPEC):
+ * on the V620 the 26B-A4B's MTP 3 step went from 19.18 to 18.25 ms on a chat prompt. A model
+ * with no drafter keeps them unchained. */
+TEST(gemma4_probe_chains_launches_with_the_assistant_head) {
+    RadModelMeta with = gemma4_draft_meta();
+    RadArchProbe p{};
+    CHECK_OK(gemma4::probe(&with, &p));
+    CHECK(p.draft_depth > 0);
+    CHECK_EQ(p.chain_pays, RAD_CHAIN_SPEC);
+
+    RadModelMeta plain = gemma4_moe_meta();
+    RadArchProbe r{};
+    CHECK_OK(gemma4::probe(&plain, &r));
+    CHECK_EQ(r.chain_pays, RAD_CHAIN_NONE);
+}
+
 /* ================== gemma4 + Google's assistant MTP head: the drafter the dense family serves ================== */
 
 namespace {
