@@ -187,6 +187,11 @@ private:
 
 int rad_reference_ops(const Program& p, std::vector<std::string>* out);
 
+/* Ops that resolve to no kernel in any domain, so nothing can read the weights they take
+ * (rad-convert's refusal). A probe declined at declare (RAD_OP_OPT) or for LoRA is not counted:
+ * it is never handed out, so never issued, and the engine falls back to the ops beside it. */
+size_t rad_unresolved_ops(const Program& p);
+
 /* Report and refuse, or report and continue when `allow`. `what` names the caller ("serve",
  * "the container's layout") so the message states the consequence. */
 int rad_gate_reference_kernels(const Program& p, bool allow, const char* what);
