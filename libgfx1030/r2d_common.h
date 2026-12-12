@@ -49,8 +49,7 @@ typedef float    v2f __attribute__((ext_vector_type(2)));   // what cvt_pk_f32_f
 /* A 16-byte staging register as a native vector. HIP's uint4 is a class template wrapping a
  * union, and an array of them carried across a K loop (the next tile's chunks) is kept in scratch
  * by LLVM 22 and 24, adding a scratch store and load per chunk; an ext_vector_type array is
- * promoted to registers. Loaded and stored whole only. r2d_dflash_conv_body.h declares the same
- * type for a source also compiled without this header. */
+ * promoted to registers. Loaded and stored whole only. */
 typedef unsigned int r2d_u32x4 __attribute__((ext_vector_type(4)));
 
 // exp2 with the hardware transcendental.

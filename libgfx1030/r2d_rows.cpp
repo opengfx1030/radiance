@@ -1567,11 +1567,6 @@ static const RadConstraint cHadQuantI8gWide[] = {
 static const RadConstraint cGateQuantFp8[] = {
     C_DIV("n", 4), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
-/* libr2d's cSampleChain. The kernel has no geometry constraint (the radix passes run over a
- * float's 256 byte buckets), but a row with no predicate would match a query that named nothing. */
-static const RadConstraint cSampleChain[] = {
-    C_GE("n_vocab", 1),
-};
 
 /* `n DIV 16`: a k step of the fragment order is sixteen bytes of one row. The row is staged in LDS
  * as bf16 for the cross-thread fragment store; `n <= 30720` is the shims' 60 KiB bound, stated
@@ -6822,8 +6817,6 @@ extern "C" int rad_kernel_concurrent(int i) {
     if (k->family && std::strcmp(k->family, "ar") == 0) return 0;
     static const char* const kStateful[] = {
         "hc_", "mtp_enter", "ar_", "gemm_w4a8_tiled", "gemm_w8a8_tiled", "lora_",
-        /* The residency map's epoch, hand, heat counters and counters live across launches. */
-        "kv_resolve",
         /* Each model-local entry validates metadata before its dependent data launch
          * (r2d_nemotron_bf16.hip), as libr4d's. */
         "embed_attn_",
@@ -6848,8 +6841,7 @@ extern "C" int rad_kernel_chain(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
     static const char* const kChained[] = {
-        "gemm_w4a8_nt_m64", "gelu_mul_quant_i8", "gelu_mul_quant_i8g", "qkv_norm_rope_bf16",
-        "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
+        "gemm_w4a8_nt_m64",
         /* the split-KV decode and its merge (r2d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
@@ -6869,7 +6861,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_qrow_tree_h512_gqa2_i8kv", "attn_qrow_tree_h512_gqa2_bf16kv",
         "attn_qrow_tree_h512_gqa4_i8kv", "attn_qrow_tree_h512_gqa4_bf16kv",
         "attn_qrow_tree_h512_gqa8_i8kv", "attn_qrow_tree_h512_gqa8_bf16kv",
-        "quant_act_i8", "quant_act_i8g",
+        "quant_act_i8g",
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
@@ -6881,7 +6873,7 @@ extern "C" int rad_kernel_chain(int i) {
          * against 76.5 ms). */
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
-        "gemm_bf16_nt_m16", "gemm_bf16_nt_m64", "dflash_conv_t2_g16_bf16",
+        "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
         "attn_dense_rope_h64_bf16", "attn_window_small_h64_gqa7_bf16kv",
         "attn_window_h64_gqa7_bf16kv", "attn_window_h64_gqa7_i8kv",
         "token_map_i32", "ds41_rope_rows_bf16",
@@ -6893,12 +6885,8 @@ extern "C" int rad_kernel_chain(int i) {
          * logits_gemm_i8 and ar_oneshot_2rank_exact have no r4dchain kernel form yet) */
         "embed_lookup_bf16", "gather_rows_bf16",
         "logit_softcap_bf16", "logit_softcap_f32",
-        /* the vocab-parallel sampler's candidate chain (temperature, top-k, the gathered sets'
-         * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
-         * selector */
-        "sample_temp_f32", "sample_topk_f32", "sample_merge_topk_f32", "sample_pick_f32",
+        /* the vocab-parallel sampler's all-gather, and DFlash2's draft head, row top-k and merge */
         "ar_gather_4rank", "gemm_w8a8_nt_m64", "rowtopk_bf16", "rowtopk_merge",
-        "dflash_select_bf16", "dflash_tree_bf16",
         /* the weight read beside a collective (its blocks add before reading, r2d_prefetch.hip) */
         "prefetch",
         /* Flash-Next's decode pass: the connection's fused read, the fused router and the
@@ -6916,10 +6904,10 @@ extern "C" int rad_kernel_chain(int i) {
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
         "moe_gemm_i8a8", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
-        /* the sparse-attention layers' selection: the pages' work list and tail store, the block
-         * keys, the WMMA score, the per-query select (its split forms stay plain), and the
-         * norm-rope-gate producers in front of the selection and of the attention */
-        "qsa_work_bf16", "qsa_tail_store_bf16", "qsa_block_key_bf16", "qsa_score_bf16",
+        /* the sparse-attention layers' selection: the fused work/block-key/tail-store, the WMMA
+         * score, the per-query select (its split forms stay plain), and the norm-rope-gate
+         * producers in front of the selection and of the attention */
+        "qsa_score_bf16",
         "qsa_work_bkey_tail_bf16",
         "qsa_select_i32", "qk_norm_rope_gate",
         "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store_bf16",
@@ -6941,14 +6929,13 @@ extern "C" int rad_kernel_chain(int i) {
         /* a layer's plain experts beside a quantised table: their bf16 routed GEMM with its run
          * map and the gated product between the pair, up to a decode step's routed slots */
         "moe_gemm_bf16", "silu_mul_bf16",
-        /* the pass's single launches at decode heights: the n-gram ids, the connection's entry,
-         * the rotary table, the n-gram block's gate, convolution and sum */
-        "ngram_ids_i32", "ngram_hint_i32", "hc_enter_bf16", "rope_table_f32",
-        "ple_conv_bf16",
+        /* the pass's single launches at decode heights: the connection's entry, the rotary table,
+         * the n-gram block's gate and sum */
+        "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
-        /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
-         * norm and rotation, and its decode attention and merge at two query heads a KV head */
-        "gelu_mul_bf16", "kv_store_bf16", "qkv_norm_rope_h128_bf16", "attn_decode_h128_gqa2_bf16kv",
+        /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, and its decode
+         * attention and merge at two query heads a KV head */
+        "gelu_mul_bf16", "kv_store_bf16", "attn_decode_h128_gqa2_bf16kv",
         "attn_decode_h128_gqa2_i8",
         /* the draft head's pass: its entry, the two-bit vocabulary GEMM (the quantiser with the
          * group sums it reads is quant_act_i8's other form) and the candidates' rescoring */
@@ -6961,7 +6948,7 @@ extern "C" int rad_kernel_chain(int i) {
          * chained forms: LFM2 and LFM3 issue them, and with them chained the 3B LFM2's
          * step was 1% slower (11.31 to 11.44 ms on one R9700), the long bf16 GEMMs between them
          * losing more to the kernels launched ahead than the launch gaps returned. */
-        "rope_bf16", "sigmoid_bf16",
+        "sigmoid_bf16",
         "attn_decode_h256_gqa4_i8", "attn_decode_h256_gqa4_bf16kv",
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",

@@ -265,6 +265,7 @@ int launch_window_small(const RadArgs* a, RadStream stream) {
         if (bt->stride[bt->rank - 1] != 1) return R2D_NO(RAD_E_STRIDE);
         max_blocks = bt->shape[bt->rank - 1];
         bt_rs = bt->stride[bt->rank - 2];
+        if (max_blocks <= 0 || max_blocks > (1 << 26)) return R2D_NO(RAD_E_SHAPE);
         if (rad_tensor_numel(bt) / max_blocks < n_seq) return R2D_NO(RAD_E_SHAPE);
     } else {
         max_blocks = rad_tensor_numel(bt) / n_seq;

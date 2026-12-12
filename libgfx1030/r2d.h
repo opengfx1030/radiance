@@ -862,43 +862,9 @@ int  r2d_ar_rmsnorm_quant_i8_4rank(long peer_scratch0, long peer_scratch1, long 
                                    long gate, long gate_ctr, long tail_ctr, int tail_nbt,
                                    int chain, int sp);
 
-// ---- sampling ----------------------------------------------------------------------------------
-//
-// One workgroup a position: temperature, softmax, top_k, top_p, min_p, renormalise and the draw,
-// in vLLM's order (reordering changes which tokens survive). Three outputs for a greedy-draft
-// speculative verify: a draw, a draw with the proposed token removed and the rest renormalised,
-// and the proposal's filtered probability, which is the rejection-sampling accept probability.
-struct R2dSpecDraw {
-    unsigned int  tok;        // a draw from the filtered distribution
-    unsigned int  tok_excl;   // a draw with `query` removed and the remainder renormalised
-    float         p_query;    // filtered probability of `query` -- the accept probability
-};
 // ---------------------------------------------------------------------------- the quantisers
 //
-// These take the plugin ABI's arguments: `int r2d_rad_<name>(const RadArgs*, RadStream)`, declared
-// in libr2d/r2d_plugin.h because the row table is the only caller and that header is host-only.
-// The entry point named under each note is the symbol. See libr2d/r2d_args.h for why this is
-// libr2d's only calling convention.
-
-// Per-row symmetric int8 quantisation of a bf16 activation, in the A-fragment byte order. The
-// optional fourth operand asks for the per-row per-group sum of the int8 codes an asymmetric
-// weight grid needs -- [K/group][Mpad] float, group-major; see r2d_gemm_w4a8_asym_nt_m64.
-//   r2d_rad_quant_act_i8
-// Block Hadamard of width `had` along K, then the same per-row int8 quantisation. `had` must be a
-// power of two dividing K; a rotation block cannot cross a tensor-parallel shard, so it must
-// divide the per-rank K (5120 / 3072 / 8704 here, which rules 1024 out).
-//   r2d_rad_had_quant_act_i8
-// The residual add, the RMS norm, the same block Hadamard and int8 quantiser in one pass.
-// `residual` and `out_bf16` may be null: pass a residual for vLLM's fused_add_rms_norm form, and
-// out_bf16 only on layers with a bf16 consumer of the post-norm tensor (a GDN block's in_proj_a /
-// in_proj_b, which stay bf16 and read it unrotated).
-// `wadd` is added to every gain element in fp32 after the bf16 load: GemmaRMSNorm (Qwen3.5,
-// Qwen3-Next, Gemma) stores a zero-centred gamma and uses `1 + w`, and forming that in bf16 costs
-// 0.3% per channel. Pass 0.0f for a plain RMS norm.
-//   r2d_rad_rmsnorm_had_quant_i8
-// The same norm with the preceding all-reduce folded in, as in r2d_ar_rmsnorm_quant_fp8: IPC
-// arguments, double-buffered scratch, per-block flags and device-resident sequence counters
-// are r2d_ar_oneshot_2rank_exact's; `nblocks` is clamped to M because a block owns whole rows.
+// `r2d_ar_ln_*`: the all-reduce + norm + Hadamard + int8 quantiser helpers.
 void r2d_ar_ln_wire_dims(int* stage_bits, int* chunk_elems, int* chunk_bytes,
                          int* scale_bytes);
 // The fewest blocks at which [M, K] fits the kernel's LDS at this width and wire (`nthreads` 0
@@ -911,27 +877,15 @@ void r2d_ar_ln_had_quant_i8(long peer_scratch, long my_scratch, long peer_flags,
                             int M, int K, int had, float eps, float wadd,
                             long stream, int nblocks, int nthreads, int drain, int acq,
                             int wire = 0);
-// An elementwise gated product, then the same Hadamard and int8 quantiser. Mode 0 is silu(a)*b
-// (down_proj's input, vLLM's silu_and_mul); mode 1 is sigmoid(a)*b (o_proj's input, since
-// Qwen3_5Attention computes attn_output * sigmoid(gate)). Strides are in elements and may be 0 for
-// a tight K-pitch; pass 2*K for vLLM's fused gate_up layout where `b` is `a + K`.
-//   r2d_rad_gated_had_quant_i8
 // The gated-attention QKV preamble: split [q|gate] per head, QK RMS norm, partial NeoX RoPE and
 // the gate copy, in one pass. The norm output is rounded to bf16 before the rotation, because the
-// unfused reference stores it and reads it back. `wadd` is the GemmaRMSNorm `1 +` (see
-// r2d_rmsnorm_had_quant_i8). Pitches are in elements.
+// unfused reference stores it and reads it back.
 //   r2d_rad_qk_norm_rope_gate
 // Fills the cos/sin table the fused kernel above reads, at each position's own row of an
 // [max_ctx, rot] plane: `rot` values a row, cos for the first rot/2 and sin for the second. One
 // launch a step serves every layer. The arithmetic matches r2d_model_bf16.hip's rope_kernel line
 // for line, so the fusion is bit-identical to the unfused norm + rope pair.
 //   r2d_rad_rope_table
-// The GDN block's gated RMS norm (x * rsqrt(mean_head(x^2)+eps) * w * silu(z) over 128-wide heads),
-// then the same Hadamard and int8 quantiser over the flattened row: out_proj's input on the
-// linear-attention layers. `wgain` is 128 floats; strides are in elements and may be 0.
-// `zgrp`/`zblk` let Z be the interleaved qkvz projection instead of a compacted gate: element i of
-// the flattened row is at (i / zblk) * zgrp + (i % zblk). Pass 0 for a contiguous gate.
-//   r2d_rad_gdn_gated_norm_hq_i8
 
 // ---- the small bf16 model ops (r2d_model_bf16.hip) ---------------------------------------------
 //
@@ -1008,27 +962,5 @@ int r2d_kv_store_bf16(long k, long v, long slot, long kv, int M, int head_dim, i
 int r2d_kv_store_fp8(long k, long v, long slot, long kv, int M, int head_dim, int kv_heads,
                      int block_size, int n_blocks, int k_ld, int v_ld,
                      float k_scale, float v_scale, long stream);
-
-// ---- the decomposed sampler chain (r2d_sample_stages_f32.hip) -----------------------------------
-//
-// docs/OPS.md's eleven ops, one entry point each, beside r2d_sample_chain_f32's fused form. The
-// fused one suits a fixed order and a speculative verify; these let an engine compose the chain
-// per request and add the stages the fused one lacks: penalties, DRY, a grammar bitmask,
-// locally-typical, XTC.
-//
-// `params` is an array of abi/rad_sample.h's RadSampleParams, one row per sampled position; the
-// header is included, not restated. Logits are f32. A dropped candidate is index -1, value
-// -infinity, and the buffers never shrink.
-//
-// The entry points are r2d_rad_sample_{temp,mask,penalties,dry,argmax,topk,topp,minp,typical,xtc,
-// pick,merge_topk}, declared in libr2d/r2d_plugin.h with the plugin ABI's signature. The flattened
-// `(long lg, long params, int M, ...)` launch forms are private to r2d_sample_stages_f32.hip.
-//
-// Exact top-k: a radix select over the monotone logit key, a second over the token id to break a
-// tie at the threshold by the lower id, then a descending bitonic sort of the survivors, which
-// every later stage assumes. The optional `pairs` plane is the vocab-parallel path: (u32 global
-// id, f32 logit) pairs with vocab_off added, what the all-gather moves and the merge reads. The
-// merge re-applies the row's top_k: each rank kept k, so the merged set holds up to
-// world_size * k and nothing downstream narrows again (at k = 1 it would no longer be an argmax).
 
 }

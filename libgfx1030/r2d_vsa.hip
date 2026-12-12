@@ -506,7 +506,6 @@ void vsa_attn_kernel(
     constexpr int KP     = TILE * DG / NTHR;    // 16-byte K units a thread, and V units
     constexpr int VP     = KP;
     constexpr int VP8    = VP / 2;              // the same at E4M3: 16 dims of 8 keys a unit
-    constexpr int MT     = TILE / 16;
     constexpr float GROW = D::GROW;
 
     // The int8 key tile is r2d_attn_ps_kernel's: HD bytes a row padded by 8, so a fragment read's

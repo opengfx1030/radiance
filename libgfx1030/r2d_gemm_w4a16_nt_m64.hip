@@ -124,9 +124,11 @@ __device__ __forceinline__ v8f mmah(v16h a, v16h b, v8f c) {
   return r2d_wmma_f16(a, b, c);
 }
 
+#define R2D_W4A16_BOUNDS(NPW) ((NPW) >= 4 ? 512 : 1024)
+
 // MT = row tiles per block, as in the bf16 kernel.
 template <int MT, int NPW, bool NT>
-__global__ __launch_bounds__(1024) void r2d_gemm_w4a16_nt_m64_kernel(
+__global__ __launch_bounds__(R2D_W4A16_BOUNDS(NPW)) void r2d_gemm_w4a16_nt_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned* __restrict__ Wq,
     const unsigned* __restrict__ Wsz, __hip_bfloat16* __restrict__ C,
     int M, int K, int N, int WV, int SK) {
@@ -256,7 +258,8 @@ void r2d_gemm_w4a16_nt_m64(long a, long wq, long wsz, long c, int M, int K, int 
   if (N % 16) throw std::runtime_error("r4d gemm_w4a16_nt_m64: N must be a multiple of 16");
   if (K % (SK * R2D_GEMM_W4_GROUP))
     throw std::runtime_error("r4d gemm_w4a16_nt_m64: K must be divisible by SK*128");
-  if (WV * SK * WAVE32 > 1024) throw std::runtime_error("r4d gemm_w4a16_nt_m64: threads/block > 1024");
+  if (WV * SK * WAVE32 > R2D_W4A16_BOUNDS(NPW))
+    throw std::runtime_error("r4d gemm_w4a16_nt_m64: WV*SK*32 exceeds this tile's launch bound");
   if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w4a16_nt_m64: MB must be 1..4");
   if (NPW != 1 && NPW != 4) throw std::runtime_error("r4d gemm_w4a16_nt_m64: NPW must be 1 or 4");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;

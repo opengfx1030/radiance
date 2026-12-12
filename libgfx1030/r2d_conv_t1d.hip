@@ -25,17 +25,6 @@ namespace {
 // layer and does not, so the units that need it define it locally (r2d_audio.hip does the same).
 __device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 
-constexpr int kC1T = 256;
-
-__device__ __forceinline__ void st8(uint16_t* p, const float* f) {
-    uint4 u;
-    u.x = (uint32_t)f32_to_bf16(f[0]) | ((uint32_t)f32_to_bf16(f[1]) << 16);
-    u.y = (uint32_t)f32_to_bf16(f[2]) | ((uint32_t)f32_to_bf16(f[3]) << 16);
-    u.z = (uint32_t)f32_to_bf16(f[4]) | ((uint32_t)f32_to_bf16(f[5]) << 16);
-    u.w = (uint32_t)f32_to_bf16(f[6]) | ((uint32_t)f32_to_bf16(f[7]) << 16);
-    *(uint4*)p = u;
-}
-
 // The sequence that owns row r: linear, because a vocoder pass has two (a stereo pair).
 __device__ __forceinline__ int seq_of(const int* cu, int n_seq, int r) {
     int s = 0;
@@ -177,7 +166,7 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
             const int q = m - cu[sq] + qoff;
             const int orow = cu[sq] * s + q * s + ph - P;
             uint16_t* dst = y + (size_t)orow * y_ld + cb;
-            if (cb + 16 <= cout && (cout & 7) == 0) {
+            if (cb + 16 <= cout && (((uintptr_t)dst) & 15) == 0) {
                 float f[8];
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) f[e] = acc[j][i][e] + bf2f(bias[cb + accRow(lane, e)]);
@@ -186,7 +175,7 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int co = cb + accRow(lane, e);
-                    if (co < cout) dst[co] = f32_to_bf16(acc[j][i][e] + bf2f(bias[co]));
+                    if (co < cout) dst[accRow(lane, e)] = f32_to_bf16(acc[j][i][e] + bf2f(bias[co]));
                 }
             }
         }

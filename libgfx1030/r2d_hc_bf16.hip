@@ -77,34 +77,6 @@ constexpr int kWave    = 32;
 constexpr int kThreads = 256;
 constexpr int kWaves   = kThreads / kWave;
 constexpr int kHcMax   = 8;      // streams; the reference refuses hc <= 1 and nothing needs > 8
-constexpr int kDownTAMax = 64;   // columns of W_down a workgroup owns, at most
-constexpr int kUpRows  = 64;     // rows of W_up a workgroup owns
-constexpr int kWantWG  = 64;     // workgroups worth launching, when the CU count cannot be read
-
-/* Returns WGPs, not CUs: `hipDeviceProp_t::multiProcessorCount` reports WGPs on RDNA, two CUs
- * each (the R9700 has 64 CUs in 32 WGPs). Left as is on purpose: it is a floor on workgroups worth
- * launching, and here grids of 40, 80 and 160 perform the same. Halving `ta` only doubles redundant
- * work, since each workgroup re-reads all of `h` and the norm weight (60 KiB here) before its own
- * W_down columns (4.8 MB of re-read at ta=4, 2.4 MB at ta=8). A kernel short of blocks should
- * double the number at its own call site. */
-static inline int want_wg() {
-    static const int v = [] {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return kWantWG;
-        hipDeviceProp_t pr{};
-        if (hipGetDeviceProperties(&pr, dev) != hipSuccess) return kWantWG;
-        return pr.multiProcessorCount > 0 ? pr.multiProcessorCount : kWantWG;
-    }();
-    return v;
-}
-
-constexpr int kUpTB    = 128;    // CHANNELS a workgroup owns -- and one fp8 scale group
-constexpr int kFp8Grp  = 128;
-constexpr int kDotU    = 4;      // 512-byte loads a wave keeps in flight over a long weight row
-
-__device__ __forceinline__ float sigmoidf_(float v) { return 1.0f / (1.0f + __expf(-v)); }
-__device__ __forceinline__ float siluf_(float v)    { return v * sigmoidf_(v); }
-__device__ __forceinline__ float nbf(float v)       { return bf2f(f2bf(v)); }
 
 /* bf16 in whole registers. gfx12's compiler holds a 16-bit value in a register half: shorts written
  * through a union cost a half move each before the pack, and a lone d16 load leaves the other half
@@ -114,147 +86,10 @@ __device__ __forceinline__ float nbf(float v)       { return bf2f(f2bf(v)); }
 __device__ __forceinline__ uint4 f2bf8(const float (&f)[8]) {
     return make_uint4(f2bf2(f[0], f[1]), f2bf2(f[2], f[3]), f2bf2(f[4], f[5]), f2bf2(f[6], f[7]));
 }
-__device__ __forceinline__ void bf8_f(uint4 v, float (&f)[8]) {
-    f[0] = bf16w_lo(v.x); f[1] = bf16w_hi(v.x); f[2] = bf16w_lo(v.y); f[3] = bf16w_hi(v.y);
-    f[4] = bf16w_lo(v.z); f[5] = bf16w_hi(v.z); f[6] = bf16w_lo(v.w); f[7] = bf16w_hi(v.w);
-}
 __device__ __forceinline__ void bf8_f(r2d_u32x4 v, float (&f)[8]) {
     f[0] = bf16w_lo(v.x); f[1] = bf16w_hi(v.x); f[2] = bf16w_lo(v.y); f[3] = bf16w_hi(v.y);
     f[4] = bf16w_lo(v.z); f[5] = bf16w_hi(v.z); f[6] = bf16w_lo(v.w); f[7] = bf16w_hi(v.w);
 }
-/* Read through a global pointer; through a generic one the load is still flat_load_d16_b16. */
-typedef __attribute__((address_space(1))) const unsigned short* hc_gu16;
-__device__ __forceinline__ uint32_t bfw(const unsigned short* p) { return *(hc_gu16)p; }
-__device__ __forceinline__ float    bfw_f(uint32_t w)            { return __uint_as_float(w << 16); }
-
-/* ---- E4M3 mixing matrices (r2d_hc_fp8.h) ------------------------------------------------
- *
- * Every kernel reading mix_down or mix_up has an F8 form, selected by the stored dtype: a row is
- * its codes then its f32 group scales, `ld` bytes apart. Per-row kernels multiply codes in f32 and
- * scale each group's partial sum; tiled kernels decode into their bf16 staging tile with the scale
- * applied and keep the bf16 WMMA. The bf16 form compiles from the same text with F8 false. */
-
-/* Eight E4M3 codes, two dwords of them, to f32 in order (software E4M3 unpack on RDNA2). */
-__device__ __forceinline__ void e4m3x8(uint32_t lo, uint32_t hi, float* f) {
-    const v2f a = r2d_fp8::e4m3_pk<false>(lo);
-    const v2f b = r2d_fp8::e4m3_pk<true>(lo);
-    const v2f c = r2d_fp8::e4m3_pk<false>(hi);
-    const v2f d = r2d_fp8::e4m3_pk<true>(hi);
-    f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
-    f[4] = c.x; f[5] = c.y; f[6] = d.x; f[7] = d.y;
-}
-
-/* Eight bf16 of a uint4 to f32, in order. */
-__device__ __forceinline__ void bf16x8(const uint4& v, float* f) {
-    const uint32_t w[4] = { v.x, v.y, v.z, v.w };
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        f[2 * i]     = __uint_as_float(w[i] << 16);
-        f[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
-    }
-}
-
-/* Eight codes of an E4M3 row, decoded and scaled into the bf16 a tiled kernel stages. */
-__device__ __forceinline__ uint4 e4m3x8_bf16(const unsigned char* __restrict__ codes, float sc) {
-    const uint2 c = *(const uint2*)codes;
-    float f[8];
-    e4m3x8(c.x, c.y, f);
-#pragma unroll
-    for (int e = 0; e < 8; ++e) f[e] *= sc;
-    return f2bf8(f);
-}
-
-/* A wave's dot of the natural-order LDS vector with one E4M3 row of mix_down. A lane takes sixteen
- * consecutive codes of every 512-element step (one 16-byte load, so a wave requests 512 bytes like
- * the bf16 dots). The sixteen share one 128-group, whose scale multiplies the lane's partial sum
- * for the step. kU steps are loaded before the first is summed. K is a multiple of 512. */
-constexpr long kHc8Step = kWave * 16;
-
-__device__ __forceinline__ float hc8_dot16(const unsigned short* __restrict__ sv, uint4 c) {
-    float wf[16], nf[16];
-    e4m3x8(c.x, c.y, wf);
-    e4m3x8(c.z, c.w, wf + 8);
-    bf16x8(*(const uint4*)sv, nf);
-    bf16x8(*(const uint4*)(sv + 8), nf + 8);
-    float p = 0.0f;
-#pragma unroll
-    for (int t = 0; t < 16; ++t) p = fmaf(wf[t], nf[t], p);
-    return p;
-}
-
-template <int kU>
-__device__ __forceinline__ float hc8_dot_down(const unsigned short* __restrict__ sv,
-                                              const unsigned char* __restrict__ wr, long K,
-                                              int lane) {
-    const float* __restrict__ sr = (const float*)(wr + K);
-    float acc = 0.0f;
-    long  j = 0;
-    for (; j + kHc8Step * kU <= K; j += kHc8Step * kU) {
-        uint4 c[kU];
-        float s[kU];
-#pragma unroll
-        for (int u = 0; u < kU; ++u) {
-            const long e = j + (long)u * kHc8Step + lane * 16;
-            c[u] = *(const uint4*)(wr + e);
-            s[u] = sr[e / r2d_hc8::kDownGroup];
-        }
-#pragma unroll
-        for (int u = 0; u < kU; ++u) {
-            const long e = j + (long)u * kHc8Step + lane * 16;
-            acc = fmaf(hc8_dot16(sv + e, c[u]), s[u], acc);
-        }
-    }
-    for (; j < K; j += kHc8Step) {
-        const long e = j + lane * 16;
-        acc = fmaf(hc8_dot16(sv + e, *(const uint4*)(wr + e)), sr[e / r2d_hc8::kDownGroup], acc);
-    }
-    return acc;
-}
-
-/* One thread's quarter of an E4M3 row of mix_up against RG rows of `d` in LDS. The quarter is the
- * row's scale group (r2d_hc8::up_group), so its partial sums are complete before scaling, and four
- * threads' sums make the row. All of a quarter's sixteen-code loads issue before the first is used
- * (five at lowrank 320); kUpMaxQ bounds lowrank at 512. */
-constexpr int kUpMaxQ = 8;
-template <int RG>
-__device__ __forceinline__ void hc8_dot_up(const float* __restrict__ sd, long lr,
-                                           const unsigned char* __restrict__ wr, int q4,
-                                           float* acc) {
-    const long G = lr / 4, k0 = (long)q4 * G;
-    const int  nq = (int)(G / 16);
-    uint4 c[kUpMaxQ];
-#pragma unroll
-    for (int i = 0; i < kUpMaxQ; ++i)
-        if (i < nq) c[i] = *(const uint4*)(wr + k0 + 16 * i);
-#pragma unroll
-    for (int r = 0; r < RG; ++r) acc[r] = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kUpMaxQ; ++i) {
-        if (i >= nq) break;
-        float wf[16];
-        e4m3x8(c[i].x, c[i].y, wf);
-        e4m3x8(c[i].z, c[i].w, wf + 8);
-#pragma unroll
-        for (int r = 0; r < RG; ++r) {
-            const float* dr = sd + (long)r * lr + k0 + 16 * i;
-#pragma unroll
-            for (int t = 0; t < 16; ++t) acc[r] = fmaf(wf[t], dr[t], acc[r]);
-        }
-    }
-    const float sc = ((const float*)(wr + lr))[q4];
-#pragma unroll
-    for (int r = 0; r < RG; ++r) {
-        float a = acc[r] * sc;
-        a += __shfl_xor(a, 1);
-        a += __shfl_xor(a, 2);
-        acc[r] = a;
-    }
-}
-
-/* On the VALU, not the LDS crossbar (r2d_common.h). The norm prologue reduces `hc + 1`
- * accumulators back to back with a runtime `hc`, so the exchanges form one long dependency chain.
- * Bit-identical: same lanes, same order. */
-__device__ __forceinline__ float wave_sum(float v) { return r2d_wave_sum(v); }
 
 /* ============================================================== hc_enter
  *
@@ -415,7 +250,7 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
-/* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
+// A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
 
 /* hc_read, its scratch sizing and mtp_enter are the rest of libr4d's r4d_hc_bf16.hip:
  * the split-K down product, the tiled up product, the fused mix/quantise finisher and the
@@ -437,6 +272,7 @@ static int hc_common(const RadArgs* a, const RadTensor* h, long long* rows, long
     const long long HN = *n * *hc;
     *hrow = r2d_rows_pitch(h, HN, rows);
     if (*hrow < 0 || *rows <= 0) return R2D_NO(RAD_E_STRIDE);
+    if (*rows > 65535) return R2D_NO(RAD_E_SHAPE);
     return RAD_OK;
 }
 

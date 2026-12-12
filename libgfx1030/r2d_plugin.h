@@ -772,11 +772,6 @@ R2D_HOOKS(w2a8)
 R2D_HOOKS(moe_w4)
 R2D_HOOKS(moe_w4_mod4)
 #undef R2D_HOOKS
-/* The IQR embedding table's hooks and gather (r2d_iqr_layout.cpp, r2d_iqr_embed.hip). */
-int r2d_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
-                             const RadTensor*, int, RadLayout*);
-int r2d_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
-                               const RadTensor*, int, void*, int64_t);
 int r2d_rad_layout_fp8_rowmajor(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);
 int r2d_rad_layout_embed_q(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -839,20 +834,6 @@ int r2d_rad_relayout_convt_phase(const RadParam*, int, int, const RadEncoding*, 
                                  const RadTensor*, int, void*, int64_t);
 int r2d_rad_unrelayout_convt_phase(const RadParam*, int, int, const RadEncoding*, const int*,
                                    const void*, int64_t, const RadTensor*, int);
-/* The f32 rows' weights: conv1d's stored as bf16's, conv_t1d's [s][cout][ceil(k/s)][cin] with the
- * taps past k zero (r2d_layout.cpp). */
-int r2d_rad_layout_conv1d_tap_f32(const RadParam*, int, int, const RadEncoding*, const int*,
-                                  const RadTensor*, int, RadLayout*);
-int r2d_rad_relayout_conv1d_tap_f32(const RadParam*, int, int, const RadEncoding*, const int*,
-                                    const RadTensor*, int, void*, int64_t);
-int r2d_rad_unrelayout_conv1d_tap_f32(const RadParam*, int, int, const RadEncoding*, const int*,
-                                      const void*, int64_t, const RadTensor*, int);
-int r2d_rad_layout_convt_phase_f32(const RadParam*, int, int, const RadEncoding*, const int*,
-                                   const RadTensor*, int, RadLayout*);
-int r2d_rad_relayout_convt_phase_f32(const RadParam*, int, int, const RadEncoding*, const int*,
-                                     const RadTensor*, int, void*, int64_t);
-int r2d_rad_unrelayout_convt_phase_f32(const RadParam*, int, int, const RadEncoding*, const int*,
-                                       const void*, int64_t, const RadTensor*, int);
 int r2d_rad_layout_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                          const RadTensor*, int, RadLayout*);
 int r2d_rad_relayout_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -901,7 +882,6 @@ int     r2d_rad_attn_rel_h128_bf16kv(const RadArgs*, RadStream);
 int     r2d_rad_attn_rel_h128_i8kv  (const RadArgs*, RadStream);
 int64_t r2d_rad_attn_rel_scratch    (const RadArgs*);
 int r2d_shape_attn_paged_rel (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_attn_res_mix   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_rad_fp8_f32scale(const RadArgs*, RadStream);
 int r2d_rad_moe_fp8_f32scale(const RadArgs*, RadStream);
 int r2d_layout_fp8_f32scale(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -955,15 +935,7 @@ int r2d_shape_scatter_rows_u8(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_cast           (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_enter       (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_mhc_pre(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_mhc_pre_partial(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_mhc_pre_finish(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_kda_update(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_ssd_update(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_router_sigmoid_group_topk(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_moe_mxfp4(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_mhc_post(const RadParam*, int, int, RadOpdDesc*);
-int r2d_shape_mhc_contract(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
@@ -972,8 +944,6 @@ int r2d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_scatter_rows_bf16(const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_layernorm      (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_grid_embed     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_bias   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_unary          (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_fill           (const RadParam*, int, int operand, RadOpdDesc*);
@@ -983,25 +953,12 @@ int r2d_shape_kv_store       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_kv_store_streamed (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_logits_gemm    (const RadParam*, int, int operand, RadOpdDesc*);
 
-int r2d_shape_sample_penalties (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_dry       (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_temp      (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_mask      (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_topk      (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_argmax    (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_logprobs  (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_narrow    (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_pick      (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_sample_chain     (const RadParam*, int, int operand, RadOpdDesc*);
-
 int r2d_shape_attn_paged        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_attn_paged_sink   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_mla_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_attn_paged_gate_quant(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qk_norm_rope_gate (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qk_norm_rope_gate_kv_store(const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_qkv_norm_rope     (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_qkv_norm_rope_kv_store(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_add_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, int operand,
                                                   RadOpdDesc*);
@@ -1020,7 +977,6 @@ int r2d_shape_gemm_nt        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q_bias (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q_gated(const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_dequant_w4     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_row_topk       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_router_topk    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_router_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
@@ -1034,35 +990,19 @@ int r2d_shape_moe_gather     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_scale          (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_row_topk_merge (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_pair_argmax    (const RadParam*, int, int operand, RadOpdDesc*);
 
-int r2d_shape_quant_act_i8       (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_had_quant_act_i8   (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_rmsnorm_had_quant_i8(const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_gated_had_quant_i8 (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_gdn_gated_norm_had_quant_i8(const RadParam*, int, int operand,
-                                          RadOpdDesc*);
 int r2d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gated_had_quant_i8g   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gate_quant_fp8     (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_gram_accum         (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_qsa_block_key      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qsa_score          (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qsa_select         (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_kv_resolve         (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_qsa_tail_store     (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_qsa_work           (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qsa_work_bkey_tail (const RadParam*, int, int operand, RadOpdDesc*);
 
-int r2d_shape_dflash_conv        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_dflash_conv_add_rmsnorm  (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_dflash_select  (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_dflash_markov  (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_dflash_markov_f32(const RadParam*, int, int operand, RadOpdDesc*);
 
 /* -- declared fusions (r2d_fuse.cpp, pure host) --
  *
@@ -1079,14 +1019,12 @@ int r2d_shape_dflash_markov_f32(const RadParam*, int, int operand, RadOpdDesc*);
  * Pure host code, like r2d_rows.cpp, r2d_layout.cpp and r2d_shapes.cpp. */
 int r2d_fuse_rmsnorm_quant_fp8   (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_gated_quant_fp8     (const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r2d_fuse_swiglu_clamped_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_router_sigmoid_topk_scatter(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_gate_quant_fp8      (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_gemm_nt_q_gated     (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_gemm_nt_q_gated_mx  (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_gdn_conv_recurrent_update(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_qk_norm_rope_gate_kv_store(const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r2d_fuse_qkv_norm_rope_kv_store(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_add_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r2d_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam*, int, uint64_t, int,
                                                  RadFuseStep*);
@@ -1099,22 +1037,10 @@ int r2d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadF
  * Nemotron / embed_attn seam (r2d_nemotron_bf16.hip). */
 int r2d_rad_embed_attn(const RadArgs*, RadStream);
 int64_t r2d_nemotron_scratch(const RadArgs*);
-/* LiLiCorr's correlator (r2d_lili.hip). */
-int     r2d_shape_lili_cand      (const RadParam*, int, int operand, RadOpdDesc*);
-int     r2d_shape_lili_attn      (const RadParam*, int, int operand, RadOpdDesc*);
-int     r2d_shape_lili_factor    (const RadParam*, int, int operand, RadOpdDesc*);
-int     r2d_shape_lili_walk      (const RadParam*, int, int operand, RadOpdDesc*);
-/* The audio tokenizer's f32 encoder rows (r2d_audio.hip, r2d_gemm_f32_nt_bias.hip). */
-int     r2d_shape_vq_euclidean        (const RadParam*, int, int, RadOpdDesc*);
 /* The video encoder's tiling (r2d_video.hip) and the upscaler's conditioning noise. */
 /* ple_conv's bias form, the short-row op names, the segment pools. */
 int r2d_rad_rmsnorm_rows    (const RadArgs*, RadStream);
 int r2d_rad_rope_rows       (const RadArgs*, RadStream);
-/* The vision towers' position embeddings and window order (r2d_vit_norm_embed.hip,
- * r2d_vit_muse.hip). */
-int r2d_shape_grid_embed_cpe (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_grid_embed_pad (const RadParam*, int, int operand, RadOpdDesc*);
-int r2d_shape_window_order   (const RadParam*, int, int operand, RadOpdDesc*);
 
 int     r2d_rad_attn_dense_rope_h64   (const RadArgs*, RadStream);
 int     r2d_rad_attn_window_small_h64_gqa7_bf16(const RadArgs*, RadStream);

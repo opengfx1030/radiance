@@ -249,7 +249,6 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     constexpr int F16   = (OPT & O_F16)   ? 1 : 0;
     constexpr int MSKIP = (OPT & O_MSKIP) ? 1 : 0;
     constexpr int FOLDQ = (OPT & O_FOLDQ) ? 1 : 0;
-    constexpr int CTG   = (OPT & O_CONTIG) ? 1 : 0;
     constexpr int PF    = 1 << ((OPT >> 10) & 3);
     constexpr int SGB   = (OPT & O_SGB) ? 1 : 0;
     constexpr int QK8   = ((OPT & O_QK8) && !KVP) ? 1 : 0;

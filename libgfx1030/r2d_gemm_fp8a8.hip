@@ -528,6 +528,7 @@ static int fp8_launch_bw(const uint8_t* A, const float* As, const uint8_t* W, co
  * (8192 x 2048 is 99 us at 16 waves, 113 at 8). Taller tiles keep 16: the narrower block spilled
  * more there and lost up to 25% (1024 x 5120 at M 64). */
 enum { kFp8MinBlocks = 16 };
+static int g_fp8_pin_mw = 0;
 template <int MT, int TEMPORAL, int NT = 1>
 static int fp8_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                       const uint16_t* Bias, __hip_bfloat16* C, int M, int K, int N,
@@ -539,6 +540,8 @@ static int fp8_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     while (MT == 1 && bw > 4 && bw / 2 >= SK &&
            ((N / 16 + (bw / SK) * NT - 1) / ((bw / SK) * NT)) * mtiles < kFp8MinBlocks)
         bw /= 2;
+    if ((g_fp8_pin_mw == 4 || g_fp8_pin_mw == 8 || g_fp8_pin_mw == 16) && g_fp8_pin_mw >= SK)
+        bw = g_fp8_pin_mw;
 #define FBW(V) return fp8_launch_bw<MT, TEMPORAL, NT, V>(A, As, W, Ws, Bias, C, M, K, N, a_ld, \
                                                           sa_ld, w_ld, sw_ld, c_ld, SK, stream, Adq)
     switch (bw) { case 4: FBW(4); case 8: FBW(8); default: FBW(16); }
@@ -610,6 +613,7 @@ static int fp8_tiled_body(long a, long ascale, long wq, long ws, long c, int M, 
 #define R2D_FP8_TILED_MIN_M 16
 static int fp8_tiled_min_m(void) { return R2D_FP8_TILED_MIN_M; }
 static bool fp8_takes_tiled(int M, int K, int N, int w_ld, int sk_want) {
+    if (g_fp8_pin_mw != 0) return false;
     if (M <= fp8_tiled_min_m() || (N % 128) || (K % 128) || (w_ld > 0 && w_ld != K)) return false;
     return (sk_want > 0 ? sk_want : fp8_sk(M, K, N)) == 1;
 }
@@ -652,7 +656,6 @@ long r2d_gemm_fp8a8_nt_m16_scratch(int M, int K, int N) {
 
 int r2d_gemm_fp8a8_nt_m16_max_m(void) { return R2D_GEMM_FP8_MAX_M; }
 
-static int g_fp8_pin_mw = 0;
 void r2d_gemm_fp8a8_pin_mw(int mw) { g_fp8_pin_mw = mw; }
 
 /* The token-tile pin (halo.h): only instantiated counts are accepted, anything else
@@ -1915,7 +1918,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_fp8a8_gated_kernel(
         for (int e = 0; e < 8; ++e) {
             const float gv = (float)(__hip_bfloat16)accg[t][e];
             const float uv = (float)(__hip_bfloat16)accu[t][e];
-            const uint16_t hb = f32_to_bf16(gv / (1.0f + expf(-gv)) * uv);
+            const uint16_t hb = f32_to_bf16(gv / (1.0f + __expf(-gv)) * uv);
             h[e] = hb;
             v[e] = bf16_to_f32(hb);
         }

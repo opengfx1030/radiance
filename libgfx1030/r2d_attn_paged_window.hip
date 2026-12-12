@@ -630,7 +630,6 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
  */
 constexpr int kWThreads = 512;
 constexpr int kWWaves = kWThreads / 32;
-constexpr int kDQ = 128;            /* dims of a wave's slice of the head */
 constexpr int kWmmaMinQ = 64;       /* a launch whose longest query is shorter stays scalar */
 
 template <int HD> struct WGeo {
@@ -687,7 +686,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     constexpr int NVI = 8 * NCH;                  /* V items a tile: (key pair, chunk) */
     constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
     constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
-    constexpr int NKS = kDQ / 16;                 /* 16-wide dim runs a wave walks */
+    constexpr int NKS = G::DQ / 16;                 /* 16-wide dim runs a wave walks */
     static_assert(R % GQA == 0 && NS * G::RG == kWWaves, "rows must split over heads and waves");
     static_assert(KS % 16 == 0 && VS % 16 == 0, "16-byte LDS rows");
 
@@ -749,7 +748,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     WQ::frag qf[NKS];
     {
         const uint16_t* qp = A.q + (long long)(tok0 + (rval ? p : 0)) * A.q_rs +
-                             (long long)(kh * GQA + g) * A.q_hs + sl * kDQ;
+                             (long long)(kh * GQA + g) * A.q_hs + sl * G::DQ;
 #pragma unroll
         for (int kc = 0; kc < NKS; ++kc) {
             const uint4 u0 = rval ? *(const uint4*)(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
@@ -898,7 +897,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         {
             /* One accumulator: a second hides the chain latency but costs 12 VGPRs, and the extra
              * waves hide latency better than the shorter chain does. */
-            const unsigned char* ka = kb + n * KS + sl * kDQ * 2;
+            const unsigned char* ka = kb + n * KS + sl * G::DQ * 2;
 #pragma unroll
             for (int kc = 0; kc < NKS; ++kc) {
                 const uint4 u0 = *(const uint4*)(ka + kc * 32);
@@ -1011,7 +1010,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         const WP::frag pf = WP::mk(pw16);
 
         /* ---- O^T += V^T * P^T in f16: A = V^T rows (dim n of the chunk), the sixteen keys */
-        const unsigned char* va = vb + (sl * kDQ + n) * VS;
+        const unsigned char* va = vb + (sl * G::DQ + n) * VS;
         if constexpr (KV8) {
             /* x * 1 = x, so a wave whose rows all kept their max skips the rescale. With an fp8
              * cache that is ~4% at head_dim 512; with bf16 the split loop measured ~10% slower,
@@ -1047,7 +1046,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     if (rval) {
         const float inv = lt2 > 0.0f ? vds / lt2 : 0.0f;
         uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs +
-                       sl * kDQ;
+                       sl * G::DQ;
 #pragma unroll
         for (int mc = 0; mc < NKS; ++mc)
 #pragma unroll
@@ -1284,6 +1283,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
         if (bt->stride[bt->rank - 1] != 1) return R2D_NO(RAD_E_STRIDE);
         max_blocks = bt->shape[bt->rank - 1];
         bt_rs = bt->stride[bt->rank - 2];
+        if (max_blocks <= 0 || max_blocks > (1 << 26)) return R2D_NO(RAD_E_SHAPE);
         if (r2d_numel(bt) / max_blocks < n_seq) return R2D_NO(RAD_E_SHAPE);
     } else {
         max_blocks = r2d_numel(bt) / n_seq;

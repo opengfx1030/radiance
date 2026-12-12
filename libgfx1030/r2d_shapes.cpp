@@ -73,8 +73,6 @@
 #include <algorithm>
 #include "r2d_plugin.h"
 
-#include "rad_sample.h"
-
 namespace {
 
 /* ==================================================================== building a description
@@ -174,37 +172,6 @@ uint32_t dt_par(const RadParam* p, int n_p, const char* key) {
 uint32_t dt_act(const RadParam* p, int n_p, const char* key) {
     const uint32_t dt = dt_par(p, n_p, key);
     return dt == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : dt;
-}
-
-/* ==================================================================== the sampler's params row
- *
- * `params` is an array of RadSampleParams viewed through a 32-bit dtype, one row per sampled
- * position (abi/rad_sample.h). The extent is exact: 96 bytes per row, as r2d_sample_stages_f32.hip's
- * `params_ok` checks. The content is a struct, and no ABI fill domain describes "a plausible
- * request".
- *
- * It is described as f32, matching ref_shapes.cpp (both implementations receive the same bytes,
- * so the two files must agree). The struct is eleven floats and nine int32s. As f32 normals the
- * float fields (temp, top_p, min_p, typical_p, the penalties, the XTC values) land in plausible
- * ranges, so some rows make their stage do work and the rest are the identity, as in a real batch.
- *
- * Limits: the integer fields are bit patterns of normals, so `hist_off`, `hist_len` and `mask_row`
- * are huge. Every stage clamps them, which keeps this safe but weak:
- *
- *     sample_penalties   ho is clamped to hmax, hl to hmax - ho, and `hl <= 0` returns
- *     sample_dry         the same clamp, then `hl <= allowed` returns
- *     sample_mask        `mask_row >= mask_rows` returns before a word of the plane is read
- *
- * So a pass on those three checks the plumbing, not the arithmetic. `flags` is a bit pattern too,
- * so about half the rows carry RAD_SP_GREEDY, which every candidate stage treats as having no
- * candidates; the comparison covers the other half. A word-typed or all-zero draw would be worse:
- * denormal or NaN floats with `1 / temp` infinite, or every stage the identity.
- *
- * Word-typed operands here are never u32: tools/opshapes.cpp's `rad_widen` and `rad_narrow` have
- * no RAD_U32 case, so a u32 operand is filled and compared as zeroes, a vacuous pass. i32 is the
- * same four bytes. */
-RadOpdDesc opd_sample_params(int64_t M) {
-    return opd((uint32_t)RAD_F32, M, (int64_t)(sizeof(RadSampleParams) / 4));
 }
 
 }  /* namespace */
@@ -358,48 +325,6 @@ extern "C" int r2d_shape_add_rmsnorm(const RadParam* p, int n_p, int operand, Ra
     R2D_PICK(l);
 }
 
-/* ---- the vision tower's (r2d_vit_bf16.hip). Every optional operand is passed: the norm's bias and
- * the GEMM's residual are the same code with a branch taken, so this covers both forms. */
-extern "C" int r2d_shape_layernorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, n), opd(D, n), opd(D, n), opd(D, M, n) };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_grid_embed(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), side = pi(p, n_p, "side");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    /* Coordinates drawn over the table's side, so some rows fall past their grid's last row and
-     * exercise the clamped taps as well as the interior ones. */
-    const RadOpdDesc l[] = { opd(D, M, n), opd(D, side * side, n), opd_idx(4, M, side) };
-    R2D_PICK(l);
-}
-
-/* grid_embed's operands plus the prefix rows (RADIO's class and register tokens). */
-extern "C" int r2d_shape_grid_embed_cpe(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), side = pi(p, n_p, "side");
-    const int64_t npre = rad_param_geti(p, n_p, "n_prefix", 1);
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, n), opd(D, side * side, n), opd_idx(4, M, side),
-                             opd(D, npre > 0 ? npre : 1, n) };
-    R2D_PICK(l);
-}
-
-/* grid_embed_pad's: the same operands and drawing as grid_embed's. */
-extern "C" int r2d_shape_grid_embed_pad(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), side = pi(p, n_p, "side");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, n), opd(D, side * side, n), opd_idx(4, M, side) };
-    R2D_PICK(l);
-}
-
-/* window_order declines: its `crd` rows, segment grids and `cu` boundaries must describe whole
- * raster grids, and an index draw cannot; the emu and unit tests build them by hand. */
-extern "C" int r2d_shape_window_order(const RadParam*, int, int, RadOpdDesc*) {
-    return RAD_E_UNSUPPORTED;
-}
-
 extern "C" int r2d_shape_gemm_nt_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
     const uint32_t D = dt_act(p, n_p, "dtype");
@@ -427,88 +352,6 @@ extern "C" int r2d_shape_moe_mxfp4(const RadParam* p, int n_p, int operand, RadO
                              opd((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
                              s1,
                              opd((uint32_t)RAD_BF16, M * top, nn) };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_kda_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const char* form = rad_param_gets(p, n_p, "state_form", "");
-    if (!std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
-    const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads");
-    const int64_t K = pi(p, n_p, "head_k"), V = pi(p, n_p, "head_v");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const char* mode = rad_param_gets(p, n_p, "mode", "");
-    const int64_t history = !std::strcmp(mode, "verify") ? M : 1;
-    const RadOpdDesc l[] = {
-        opd(D, M, H, K), opd(D, M, H, K), opd(D, M, H, V), opd(D, M, H, K), opd(D, M, H),
-        opd((uint32_t)RAD_F32, H), opd((uint32_t)RAD_F32, H * K),
-        opd((uint32_t)RAD_F32, history + 1, H, V, K),
-        opd_idx(1, history, history + 1, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
-        opd_idx(1, 0, 0, 1), opd_idx(1, 0, 0, 1), opd(D, M, H, V),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_ssd_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const char* form = rad_param_gets(p, n_p, "state_form", "");
-    if (!std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
-    const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads"), P = pi(p, n_p, "head_dim");
-    const int64_t N = pi(p, n_p, "d_state"), G = pi(p, n_p, "groups");
-    if (G < 1 || H % G) return RAD_E_UNSUPPORTED;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const char* mode = rad_param_gets(p, n_p, "mode", "");
-    const int64_t history = !std::strcmp(mode, "verify") ? M : 1;
-    const RadOpdDesc l[] = {
-        opd(D, M, H, P), opd(D, M, G, N), opd(D, M, G, N), opd(D, M, H),
-        opd((uint32_t)RAD_F32, H), opd((uint32_t)RAD_F32, H), opd((uint32_t)RAD_F32, H),
-        opd((uint32_t)RAD_F32, history + 1, H, P, N),
-        opd_idx(1, history, history + 1, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
-        opd_idx(1, 0, 0, 1), opd_idx(1, 0, 0, 1), opd(D, M, H, P),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_mhc_pre(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, hc * n), opd((uint32_t)RAD_F32, hc * (hc + 2), hc * n),
-        opd((uint32_t)RAD_F32, 3), opd((uint32_t)RAD_F32, hc * (hc + 2)), opd(D, M, n),
-        opd((uint32_t)RAD_F32, M, hc), opd((uint32_t)RAD_F32, M, hc * hc) };
-    R2D_PICK(l);
-}
-/* The partial matrix: per chunk the hc*(hc+2) coefficient partials and the sum of squares, padded to
- * a multiple of four floats (docs/OPS.md). */
-static int64_t mhc_part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
-extern "C" int r2d_shape_mhc_pre_partial(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
-    const int64_t chunks = pi(p, n_p, "chunks");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, hc * n), opd((uint32_t)RAD_F32, hc * (hc + 2), hc * n),
-        opd((uint32_t)RAD_F32, M, chunks * mhc_part_stride(hc)) };
-    R2D_PICK(l);
-}
-extern "C" int r2d_shape_mhc_pre_finish(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
-    const int64_t chunk = pi(p, n_p, "chunk");
-    const int64_t chunks = chunk > 0 ? hc * n / chunk : 0;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd((uint32_t)RAD_F32, M, chunks * mhc_part_stride(hc)),
-        opd(D, M, hc * n), opd((uint32_t)RAD_F32, 3), opd((uint32_t)RAD_F32, hc * (hc + 2)),
-        opd(D, M, n), opd((uint32_t)RAD_F32, M, hc), opd((uint32_t)RAD_F32, M, hc * hc) };
-    R2D_PICK(l);
-}
-extern "C" int r2d_shape_mhc_post(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, hc * n), opd((uint32_t)RAD_F32, M, hc),
-        opd((uint32_t)RAD_F32, M, hc * hc), opd(D, M, hc * n) };
-    R2D_PICK(l);
-}
-extern "C" int r2d_shape_mhc_contract(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, hc * n), opd(D, M, n) };
     R2D_PICK(l);
 }
 
@@ -671,13 +514,6 @@ extern "C" int r2d_shape_unary(const RadParam* p, int n_p, int operand,
     R2D_PICK(l);
 }
 
-extern "C" int r2d_shape_vq_euclidean(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), bins = pi(p, n_p, "bins");
-    if (M <= 0 || n <= 0 || bins <= 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {opd(RAD_F32, M, n), opd(RAD_F32, bins, n), opd(RAD_I32, 1, M)};
-    R2D_PICK(l);
-}
-
 extern "C" int r2d_shape_silu_mul(const RadParam* p, int n_p, int operand,
                                   RadOpdDesc* out) {
 
@@ -698,18 +534,6 @@ extern "C" int r2d_shape_router_sigmoid_topk(const RadParam* p, int n_p, int ope
     R2D_PICK(l);
 }
 
-extern "C" int r2d_shape_router_sigmoid_group_topk(const RadParam* p, int n_p, int operand,
-                                                   RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
-    const int64_t ng = pi(p, n_p, "n_group"), kg = pi(p, n_p, "topk_group");
-    if (ne <= 0 || ne > 512 || k <= 0 || ng <= 0 || ng > 32 || ne % ng || ne / ng < 2 || kg <= 0 ||
-        kg > ng || k > kg * (ne / ng))
-        return RAD_E_UNSUPPORTED;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, M, ne), opd((uint32_t)RAD_F32, ne), opd_idx(M, k, ne),
-                             opd(D, M, k) };
-    R2D_PICK(l);
-}
 extern "C" int r2d_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p, int operand,
                                                      RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
@@ -726,22 +550,6 @@ extern "C" int r2d_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p,
                              opd((uint32_t)RAD_I32, nl),
                              opd((uint32_t)RAD_BF16, M, 1),
                              opd((uint32_t)RAD_I32, M * k) };
-    R2D_PICK(l);
-}
-extern "C" int r2d_shape_dsa_pool(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), ratio = pi(p, n_p, "ratio");
-    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M * ratio, 2 * n),
-                             opd((uint32_t)RAD_F32, ratio, n),
-                             opd((uint32_t)RAD_F8E4M3, M, n),
-                             opd((uint32_t)RAD_F32, M, 1),
-                             opd_none(),
-                             opd_none() };
-    R2D_PICK(l);
-}
-extern "C" int r2d_shape_dsa_query(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, n), opd((uint32_t)RAD_F8E4M3, M, n),
-                             opd((uint32_t)RAD_F32, M, 1) };
     R2D_PICK(l);
 }
 extern "C" int r2d_shape_mla_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -910,192 +718,6 @@ extern "C" int r2d_shape_logits_gemm(const RadParam* p, int n_p, int operand,
 }
 
 /* ==========================================================================================
- * The decomposed sampler chain (shims in r2d_sample_stages_f32.hip). `sample_merge_topk` is declined (below).
- * See opd_sample_params on the limits: `sample_penalties`, `sample_dry` and `sample_mask` take
- * their early-out branch, so a pass on those three checks the plumbing only.
- * ========================================================================================= */
-
-/* logits + params, and one auxiliary plane that differs per stage. */
-extern "C" int r2d_shape_sample_penalties(const RadParam* p, int n_p, int operand,
-                                          RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    /* `history` is [M, max_hist], and the shim takes max_hist from the buffer (numel / M); no
-     * parameter names it, since a deployment sizes it by its longest live sequence. 64 is a
-     * plausible window; the kernel clamps `hist_off` and `hist_len` to it. */
-    const int64_t hist = 64;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        opd_sample_params(M),
-        /* Token ids, drawn from the vocabulary. */
-        opd_idx(M, hist, nv),
-    };
-    R2D_PICK(l);
-}
-
-/* sample_dry: the penalties' three operands, and the optional breaker plane, not passed (absent
- * means no token is exempt; the params row takes the early out before either plane is read). As
- * ref describes it. */
-extern "C" int r2d_shape_sample_dry(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    const int64_t hist = 64;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        opd_sample_params(M),
-        opd_idx(M, hist, nv),
-        opd_none(),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_sample_temp(const RadParam* p, int n_p, int operand,
-                                     RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    const RadOpdDesc l[] = { opd((uint32_t)RAD_F32, M, nv), opd_sample_params(M) };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_sample_mask(const RadParam* p, int n_p, int operand,
-                                     RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    if (nv <= 0) return RAD_E_UNSUPPORTED;
-    /* The plane is [rows, ceil(n_vocab/32)], shorter than M in a real batch (unconstrained
-     * sequences have `mask_row` -1). One row per position is the fully constrained case. */
-    const int64_t words = (nv + 31) / 32;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        opd_sample_params(M),
-        /* A set bit means allowed: word w bit b covers token 32w + b; a cleared bit sets
-         * -infinity. i32, not u32 (see opd_sample_params). Unreached with this params row, whose
-         * `mask_row` is out of range. */
-        opd((uint32_t)RAD_I32, M, words),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_sample_topk(const RadParam* p, int n_p, int operand,
-                                     RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    /* The candidate width is the buffer's, the deployment bound every later stage reads. No
-     * parameter carries it on this op (`n_cand` is the narrowing stages' key), so 64 is used,
-     * well inside the 4096 the LDS bitonic sort covers. */
-    const int64_t n_cand = 64;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        opd_sample_params(M),
-        opd((uint32_t)RAD_I32, M, n_cand),
-        opd((uint32_t)RAD_F32, M, n_cand),   /* cand_val: logits, not probabilities */
-        /* `pairs`, the vocab-parallel output: (u32 global id, f32 logit) with a hole marker for an
-         * unfilled slot. As an output it needs no fill, and comparing it checks the packing; with
-         * `vocab_off` zero on one rank the ids are local. As ref describes it. */
-        opd((uint32_t)RAD_I32, M, 2 * n_cand),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_sample_argmax(const RadParam* p, int n_p, int operand,
-                                       RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        opd_sample_params(M),
-        opd((uint32_t)RAD_I32, M),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_sample_logprobs(const RadParam* p, int n_p, int operand,
-                                         RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    const int64_t k  = pi(p, n_p, "k");
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        opd_sample_params(M),
-        opd((uint32_t)RAD_F32, M, 2 + 2 * k),
-    };
-    R2D_PICK(l);
-}
-
-/* top_p, min_p, typical and xtc: the same three operands, narrowed in place. */
-extern "C" int r2d_shape_sample_narrow(const RadParam* p, int n_p, int operand,
-                                       RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nc = pi(p, n_p, "n_cand");
-    const RadOpdDesc l[] = {
-        /* Every drawn id is >= 0, so every candidate arrives live (an empty set would be
-         * vacuous). The range is the candidate width: these kernels only reorder and drop ids,
-         * and `n_vocab` is not a parameter here. Stated explicitly because operand 0 has no
-         * previous operand for the ABI default. */
-        opd_idx(M, nc, nc),
-        opd((uint32_t)RAD_F32, M, nc),
-        opd_sample_params(M),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_sample_pick(const RadParam* p, int n_p, int operand,
-                                     RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nc = pi(p, n_p, "n_cand");
-    const RadOpdDesc l[] = {
-        opd_idx(M, nc, nc),                  /* see the narrowing stages on the range */
-        opd((uint32_t)RAD_F32, M, nc),
-        opd_sample_params(M),                /* the draw's seed and position live here */
-        opd((uint32_t)RAD_I32, M),
-    };
-    R2D_PICK(l);
-}
-
-/* `sample_merge_topk` is declined, as in ref. `gathered` is world_size * n_cand (u32 global token
- * id, f32 logit) pairs in one word-typed buffer (i32 or u32 in both plugins: one buffer, one
- * dtype). The logit lane is read by bit pattern, and an integer draw makes every logit a denormal;
- * a device that flushes denormals then orders candidates differently from a host that does not.
- * r2d_selftest's two-rank all-gather row checks exactly that. `world_size` is not a parameter
- * either, so the gathered width is unknown.
- *
- * `row_topk_merge` has the same shape and is described, because its plane is f32: the value is a
- * real float and the id is the bit pattern. */
-
-/* The fused sampler (r2d_sample_chain_f32.hip): a separate op, not a composition of the stages above. Its
- * three outputs are what a rejection-sampling verify needs from one pass. */
-extern "C" int r2d_shape_sample_chain(const RadParam* p, int n_p, int operand,
-                                      RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t nv = pi(p, n_p, "n_vocab");
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, nv),
-        /* The drafted token per position, drawn from the vocabulary. Passed because without it
-         * the kernel skips `p_query`, the accept probability. */
-        opd_idx(M, 0, nv),
-        /* Two uniforms per position (draw and exclusive draw), in (0, 1): the inverse-CDF walk
-         * falls through to its last live candidate above the mass, so normals would only test
-         * that fallback. */
-        in_unit(opd((uint32_t)RAD_F32, 2 * M)),
-        /* [M] x R2dSpecDraw = {u32 tok, u32 tok_excl, f32 p_query}: three dwords per position.
-         * The shim checks only numel >= M (structs, not words), so [M] would let the kernel write
-         * past the buffer. i32, not u32 (see opd_sample_params). */
-        opd((uint32_t)RAD_I32, M, 3),
-    };
-    R2D_PICK(l);
-}
-
-/* ==========================================================================================
  * Attention (shims in the r2d_attn_*.hip units).
  * ========================================================================================= */
 
@@ -1161,23 +783,6 @@ extern "C" int r2d_shape_attn_paged_rel(const RadParam* p, int n_p, int operand,
         opd(Q, q_len, nh, dr),
         opd((uint32_t)RAD_F32, dr, ext),
         opd((uint32_t)RAD_F32, q_len, nh),
-    };
-    R2D_PICK(l);
-}
-
-/* attn_res_mix, as libref describes it. The states are dense here; a caller's pitched buffer is
- * a view of the same operand. No states at depth 0. (libr4d's, as shared.) */
-extern "C" int r2d_shape_attn_res_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-    const int64_t nS = pi(p, n_p, "n_state"), nQ = pi(p, n_p, "n_query");
-    if (M <= 0 || n <= 0 || nS < 0 || nQ <= 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        nS > 0 ? opd((uint32_t)RAD_BF16, nS, M, n) : opd_none(),   /* states */
-        opd((uint32_t)RAD_BF16, M, n),                             /* cur */
-        opd((uint32_t)RAD_BF16, M, n),                             /* addend */
-        opd((uint32_t)RAD_F32, nQ, n),                             /* query */
-        opd((uint32_t)RAD_F32, nQ, n),                             /* w */
-        opd((uint32_t)RAD_BF16, nQ, M, n),                         /* y */
     };
     R2D_PICK(l);
 }
@@ -1275,48 +880,6 @@ extern "C" int r2d_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, 
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_none(), opd_none(),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
-        opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
-    };
-    R2D_PICK(l);
-}
-
-/* qkv_norm_rope -- separate q [M, n_head * head_dim], k and v [M, n_head_kv * head_dim] (dense
- * here; the shim also takes each as a slice of a wider row), the positions, and the q and k gains,
- * f32 as every architecture plugin declares them (shim in r2d_qkv_norm_rope.hip). As for `rope`,
- * a position is not a lookup: the kernel takes sincos of position x frequency, so it is drawn over
- * a context's range, where the angles a decode step sees are, not over the band's rows. */
-extern "C" int r2d_shape_qkv_norm_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M   = pi(p, n_p, "M");
-    const int64_t hd  = pi(p, n_p, "head_dim");
-    const int64_t nq  = pi(p, n_p, "n_head");
-    const int64_t nkv = pi(p, n_p, "n_head_kv");
-    const RadOpdDesc l[] = {
-        /* at n_head 0 the kernel reads no q; it is passed as k's buffer, so drawn like k */
-        opd((uint32_t)RAD_BF16, M, (nq ? nq : nkv) * hd),
-        opd((uint32_t)RAD_BF16, M, nkv * hd),
-        opd((uint32_t)RAD_BF16, M, nkv * hd),
-        opd_idx(M, 0, 32768),
-        opd((uint32_t)RAD_F32, hd),
-        opd((uint32_t)RAD_F32, hd),
-    };
-    R2D_PICK(l);
-}
-
-/* qkv_norm_rope_kv_store -- qkv_norm_rope's six, then kv_store's slot mapping (unique slots, as
- * the engine hands them) and its paged cache, sized as kv_store's description sizes it. */
-extern "C" int r2d_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand,
-                                                RadOpdDesc* out) {
-    if (operand < 6) return r2d_shape_qkv_norm_rope(p, n_p, operand, out);
-    const int64_t M   = pi(p, n_p, "M");
-    const int64_t hd  = pi(p, n_p, "head_dim");
-    const int64_t kvh = pi(p, n_p, "n_head_kv");
-    const int64_t bs  = pi(p, n_p, "block_size");
-    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    if (M <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
-    const int64_t nb = (M + bs - 1) / bs + 2;
-    const RadOpdDesc l[] = {
-        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
         opd(KV, nb, kvh, bs, 2 * hd),
     };
@@ -1580,31 +1143,6 @@ extern "C" int r2d_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand
         opd((uint32_t)RAD_F8E4M3, M, nout),
         opd((uint32_t)RAD_F32, M, (nout + g - 1) / g),
         opd((uint32_t)RAD_BF16, M, nout),
-    };
-    R2D_PICK(l);
-}
-
-/* dequant_w4 -- the packed 4-bit weight back to row-major bf16 (shim in r2d_dequant_w4_bf16.hip).
- *
- * The one packed weight a public dtype sizes exactly: RAD_I4 is four bits per element, so [N, K]
- * is the N*K/2 bytes r2d_rad_layout_w4 declares. The scale plane is one (f16 scale,
- * f16 -(1024+zero)) dword per (row, group), tile-major [N/16][K/group][16], read at
- * [(t * ng + k/group) * 16 + r].
- *
- * Neither stream's content is expressible (bit layouts, not numbers), so the extents are exact for
- * timing but a correctness comparison here means nothing. */
-extern "C" int r2d_shape_dequant_w4(const RadParam* p, int n_p, int operand,
-                                    RadOpdDesc* out) {
-
-    const int64_t N = pi(p, n_p, "N");
-    const int64_t K = pi(p, n_p, "K");
-    const int64_t g = pi(p, n_p, "group", R2D_W4_GROUP);
-    if (N <= 0 || K <= 0 || g <= 0 || N % R2D_NTILE || K % g) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_I4, N, K),
-        /* i32, not u32: a u32 operand is filled with zeroes (see opd_sample_params). */
-        opd((uint32_t)RAD_I32, N / R2D_NTILE, (K / g) * R2D_NTILE),
-        opd((uint32_t)RAD_BF16, N, K),
     };
     R2D_PICK(l);
 }
@@ -1903,164 +1441,6 @@ extern "C" int r2d_shape_row_topk_merge(const RadParam* p, int n_p, int operand,
     R2D_PICK(l);
 }
 
-/* pair_argmax (r2d_pair_argmax_f32.hip): row_topk_merge at R = 1 over `n` gathered pairs, with
- * the same f32 plane and fill reading, and one id and one value out per row. */
-extern "C" int r2d_shape_pair_argmax(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
-    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F32, M, n, 2),
-        opd((uint32_t)RAD_I32, M),
-        opd((uint32_t)RAD_F32, M),
-    };
-    R2D_PICK(l);
-}
-
-/* LiLiCorr's ops, described as libref describes them; lili_cand declines (its stats rows are no
- * draw; avx_check_hand.cpp and tests/r2d_emu build them). */
-extern "C" int r2d_shape_lili_cand(const RadParam*, int, int, RadOpdDesc*) {
-    return RAD_E_UNSUPPORTED;
-}
-
-extern "C" int r2d_shape_lili_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), S = pi(p, n_p, "steps"), k = pi(p, n_p, "k");
-    const int64_t nh = pi(p, n_p, "n_head"), hd = pi(p, n_p, "head_dim");
-    if (M <= 0 || S <= 0 || k <= 0 || nh <= 0 || hd <= 0) return RAD_E_UNSUPPORTED;
-    const int64_t rows = (M + S * k - 1) / (S * k) * (S * k);
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_BF16, rows, 3 * nh * hd),
-        opd((uint32_t)RAD_F32, nh, 2 * S + 1),
-        opd((uint32_t)RAD_F32, nh),
-        opd((uint32_t)RAD_BF16, rows, nh * hd),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_lili_factor(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), L = pi(p, n_p, "L"), n = pi(p, n_p, "n");
-    if (M <= 0 || L <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
-    const int64_t rows = (M + L - 1) / L * L;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_BF16, rows, n),
-        opd((uint32_t)RAD_BF16, rows / L, n),
-        opd((uint32_t)RAD_BF16, rows, 3 * n),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_lili_walk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), S = pi(p, n_p, "steps"), k = pi(p, n_p, "k");
-    const int64_t n = pi(p, n_p, "n");
-    if (M <= 0 || S <= 0 || k <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_BF16, M * S * k, 2 * n),
-        opd((uint32_t)RAD_BF16, M, n),
-        opd_idx(M * S, k, 1000),
-        opd((uint32_t)RAD_I32, M, S),
-        opd((uint32_t)RAD_F32, M, S, k, k),
-    };
-    R2D_PICK(l);
-}
-
-/* ==========================================================================================
- * Quantisation, the norms and the fusions (shims beside their kernels).
- *
- * Two families, separated by the scale. The int8 side carries one f32 scale per row; its `group`
- * is the rotation width of the rotated forms (the block Walsh-Hadamard makes one scale viable) and
- * the width of quant_act_i8's code sums, never a scale grid. The fp8 side is not rotated and
- * carries an f32 scale per (row, 128 columns), the block the checkpoint's weight scales use.
- * ========================================================================================= */
-
-extern "C" int r2d_shape_quant_act_i8(const RadParam* p, int n_p, int operand,
-                                      RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const int64_t g = pi(p, n_p, "group");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd((uint32_t)RAD_I8, M, n),
-        opd((uint32_t)RAD_F32, M, 1),
-        /* The `_asum` form's group-major sums: whole 16-row tiles, as the asymmetric GEMMs read
-         * them. */
-        g > 0 && n % g == 0 ? opd((uint32_t)RAD_F32, n / g, (M + 15) / 16 * 16) : opd_none(),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_had_quant_act_i8(const RadParam* p, int n_p, int operand,
-                                          RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd((uint32_t)RAD_I8, M, n),
-        opd((uint32_t)RAD_F32, M, 1),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_rmsnorm_had_quant_i8(const RadParam* p, int n_p, int operand,
-                                              RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd(D, M, n),                       /* residual, the fused_add_rms_norm form */
-        opd((uint32_t)RAD_BF16, n),         /* bf16 gain; see r2d_shape_ar_ln_had_quant_i8 */
-        opd((uint32_t)RAD_I8, M, n),
-        opd((uint32_t)RAD_F32, M, 1),       /* one scale per row */
-        opd(D, M, n),                       /* out_bf16, unrotated, for a bf16 consumer */
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_gated_had_quant_i8(const RadParam* p, int n_p, int operand,
-                                            RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        /* The packed gate_up form: `b` absent means one [M, 2n] tensor with `b` at `a + n`, vLLM's
-         * layout and what the MLP produces. The two-buffer form differs only in pitch. */
-        opd(D, M, 2 * n),
-        opd_none(),
-        opd((uint32_t)RAD_I8, M, n),
-        opd((uint32_t)RAD_F32, M, 1),       /* one scale per row */
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_gdn_gated_norm_had_quant_i8(const RadParam* p, int n_p, int operand,
-                                                     RadOpdDesc* out) {
-
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t n  = pi(p, n_p, "n");
-    const int64_t hd = pi(p, n_p, "head_dim");
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    /* The RMS is per head while the rotation and the int8 scale are per token (so no unfused
-     * equivalent exists), and the gain is head_dim floats, not n; the shim checks this.
-     *
-     * `zgrp` / `zblk` describe an interleaved qkvz projection, element i of the flattened row at
-     * (i / zblk) * zgrp + (i % zblk). Only the contiguous gate is described; the interleaved one
-     * is a column view of a plane whose width no parameter carries. */
-    if (pi(p, n_p, "zgrp", 0) != 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd(D, M, n),
-        opd((uint32_t)RAD_F32, hd),
-        opd((uint32_t)RAD_I8, M, n),
-        opd((uint32_t)RAD_F32, M, 1),       /* one scale per row */
-    };
-    R2D_PICK(l);
-}
-
 /* ---- the fp8 side. `group` is the scale grid here, 128 from the checkpoint. ---- */
 
 extern "C" int r2d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand,
@@ -2075,36 +1455,6 @@ extern "C" int r2d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand,
         opd(D, M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
-    };
-    R2D_PICK(l);
-}
-
-/* The QSA work list. `M` is the token count and `work` the block bound: two different extents,
- * hence two parameters. */
-extern "C" int r2d_shape_qsa_work(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const int64_t r = pi(p, n_p, "ratio", 4);
-    const int64_t g = pi(p, n_p, "ring", r);
-    const int64_t s = pi(p, n_p, "seqs", 1);
-    const int64_t W = pi(p, n_p, "work", 1);
-    if (n <= 0 || r <= 0 || g < r || s <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd_idx(M, 1, M * r),          /* positions */
-        opd_idx(s + 1, 1, M + 1),      /* cu_seqlens; a drawn one is not ascending, see below */
-        /* The tail state as the group binds it: [slots, heads, ring, n], heads 1. One slot per
-         * sequence, the narrowest case in which `sidx` means something. */
-        opd(D, s, 1, g, n),
-        opd_idx(s, 1, s),              /* the state row; one column, values inside the pool */
-        opd_idx(s, W, W),              /* the block-key block table */
-        opd_none(),                    /* rope: the one-component form (every text model) */
-        opd(D, W * r, n),
-        opd((uint32_t)RAD_I32, W),
-        opd((uint32_t)RAD_I32, W),
-        opd((uint32_t)RAD_I32, s),
     };
     R2D_PICK(l);
 }
@@ -2140,29 +1490,6 @@ extern "C" int r2d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int oper
     R2D_PICK(list);
 }
 
-/* The QSA tail store. `cu` is `seqs + 1` long; the shim takes the count from the operand at run
- * time, so `seqs` here only sizes the buffer. */
-extern "C" int r2d_shape_qsa_tail_store(const RadParam* p, int n_p, int operand,
-                                        RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const int64_t r = pi(p, n_p, "ratio", 4);
-    const int64_t g = pi(p, n_p, "ring", r);
-    const int64_t s = pi(p, n_p, "seqs", 1);
-    if (n <= 0 || r <= 0 || g < r || s <= 0) return RAD_E_UNSUPPORTED;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M, n),
-        opd_idx(M, 1, M * r),          /* positions; bounded by what the tail can index */
-        opd_idx(s + 1, 1, M + 1),      /* cu_seqlens should ascend; a drawn one does not, so a
-                                        * synthesised case tests the scan, not the copy */
-        opd(D, s, 1, g, n),            /* the tail state: [slots, heads, ring, n], heads 1 */
-        opd_idx(s, 1, s),              /* the state row; one column, values inside the pool */
-    };
-    R2D_PICK(l);
-}
-
 /* The QSA selection. `sel` is `topk + 1` wide: the extra slot is the partial page, without which
  * the newest tokens would be dropped. */
 extern "C" int r2d_shape_qsa_select(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -2187,29 +1514,6 @@ extern "C" int r2d_shape_qsa_select(const RadParam* p, int n_p, int operand, Rad
     R2D_PICK(l);
 }
 
-/* The residency map and the two byte planes: `sel` is block ids, -1 past `nsel`. A described map
- * is all-resident (no draw expresses -1), so a cold call never misses; the service-shaped cases
- * are built by hand in tests/ref_test.cpp and this plugin's selftest. */
-extern "C" int r2d_shape_kv_resolve(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M"), blocks = pi(p, n_p, "blocks");
-    const int64_t slots = pi(p, n_p, "slots"), pitch = pi(p, n_p, "sel_pitch");
-    const int64_t bbytes = pi(p, n_p, "block_bytes");
-    if (M <= 0 || blocks <= 0 || slots <= 0 || pitch <= 0 || bbytes <= 0)
-        return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd_idx(M, pitch, blocks),              /* sel -- one block id an entry */
-        opd_idx(M, 0, pitch + 1),               /* nsel -- 0 .. sel_pitch */
-        opd_idx(blocks, 0, slots, 0),           /* res -- an all-resident map, no -2 */
-        opd_idx(slots, 0, blocks, 0),           /* slot_block -- the reverse map */
-        opd_idx(slots, 2, 2, 0),                /* slot_state -- cold: epoch 0, no reference */
-        opd_idx(16, 0, 2, 0),                   /* ctl -- cold: epoch 0, hand 0 */
-        opd((uint32_t)RAD_U8, blocks, bbytes),  /* host -- the layer's mirror, a block a row */
-        opd((uint32_t)RAD_U8, slots, bbytes),   /* kv_cache -- the layer's ring, a block a row */
-    };
-    R2D_PICK(l);
-}
-
 /* The QSA block score. The block-key store's height is the KV pool's page count, which the
  * runtime decides, so `blocks` gives the widest a table entry can address: a bound, not the plan.
  * Table entries are page ids. */
@@ -2230,51 +1534,6 @@ extern "C" int r2d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadO
         opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
         opd_idx(s, 1, nb + 1),         /* complete blocks per sequence, at most nb */
         opd((uint32_t)RAD_F32, M, nb),
-    };
-    R2D_PICK(l);
-}
-
-/* The QSA compressed key. `M` counts blocks, and the key input is `ratio` times taller. */
-extern "C" int r2d_shape_qsa_block_key(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const int64_t r = pi(p, n_p, "ratio", 4);
-    if (n <= 0 || r <= 0) return RAD_E_UNSUPPORTED;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M * r, n),
-        opd((uint32_t)RAD_F32, n),
-        opd_idx(M, 1, M),          /* page ids; a synthesised one addresses the store below */
-        opd_idx(M, 1, M * r),      /* each block's first-token position */
-        opd(D, M, n),
-    };
-    R2D_PICK(l);
-}
-
-/* H += X^T X. The accumulator is [n][n] (K on both axes), not [M][n] as elsewhere; a row-shaped
- * `h` is refused. */
-extern "C" int r2d_shape_gram_accum(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t n = pi(p, n_p, "n");
-    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
-    /* dtype bf16 is a plain activation with no scale operand; fp8a8 is E4M3 codes and a dequant
-     * scale per (row, group). */
-    const char* dt = rad_param_gets(p, n_p, "dtype", nullptr);
-    if (dt && !std::strcmp(dt, "bf16")) {
-        const RadOpdDesc l[] = {
-            opd((uint32_t)RAD_BF16, M, n),
-            opd_none(),
-            opd((uint32_t)RAD_F32, n, n),
-        };
-        R2D_PICK(l);
-    }
-    if (g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd((uint32_t)RAD_F8E4M3, M, n),
-        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
-        opd((uint32_t)RAD_F32, n, n),
     };
     R2D_PICK(l);
 }
@@ -2378,34 +1637,6 @@ extern "C" int r2d_shape_gate_quant_fp8(const RadParam* p, int n_p, int operand,
     R2D_PICK(l);
 }
 
-/* ==========================================================================================
- * DFlash2 (shims in r2d_dflash_conv_t2_g16_bf16.hip and r2d_dflash_select_bf16.hip). Neither op has an unfused equivalent or a ref implementation.
- * ========================================================================================= */
-
-extern "C" int r2d_shape_dflash_conv(const RadParam* p, int n_p, int operand,
-                                     RadOpdDesc* out) {
-
-    const int64_t T    = pi(p, n_p, "T");
-    const int64_t H    = pi(p, n_p, "hidden_size");
-    const int64_t taps = pi(p, n_p, "taps");
-    const int64_t NG   = pi(p, n_p, "NG");
-    const int64_t grp  = pi(p, n_p, "group_size");
-    const uint32_t D   = dt_act(p, n_p, "dtype");
-    /* The entry point's conditions: NG is H/group and a thread owns eight channels. */
-    if (H <= 0 || grp <= 0 || NG <= 0 || taps <= 0) return RAD_E_UNSUPPORTED;
-    if (H % (grp * 8) || NG != H / grp) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd(D, T, H),
-        /* delta is a slice of the [T, 2, taps, NG] kernel projection, row pitch 2*taps*NG; a
-         * packed pitch would silently read the other side's coefficients. Declared at the
-         * projection's rank so the shape carries the pitch. */
-        opd(D, T, 2, taps, NG),
-        opd(D, taps, H),                    /* base_kernel: a weight, contiguous [taps, H] */
-        opd(D, T, H),                       /* out; must not alias x */
-    };
-    R2D_PICK(l);
-}
-
 /* Fused DFlash2 prepare conv + 128-wide FWHT + i8g quantisation:
  * x [T, H], delta [T, taps*NG], base [taps, H], q [T, H] i8, scale [T, H/group] f32. */
 extern "C" int r2d_shape_dflash_conv_had_quant_i8g(const RadParam* p, int n_p, int operand,
@@ -2447,69 +1678,6 @@ extern "C" int r2d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int
         opd(D, T, H),
     };
     R2D_PICK(list);
-}
-
-extern "C" int r2d_shape_dflash_select(const RadParam* p, int n_p, int operand,
-                                       RadOpdDesc* out) {
-
-    const int64_t M     = pi(p, n_p, "M");
-    const int64_t steps = pi(p, n_p, "steps");
-    const int64_t K     = pi(p, n_p, "top_k");
-    const int64_t R     = pi(p, n_p, "rank");
-    const int64_t V     = pi(p, n_p, "n_vocab");
-    const int64_t astr  = pi(p, n_p, "anchor_stride", 1);
-    const uint32_t D    = dt_act(p, n_p, "dtype");
-    if (M <= 0 || astr < 1) return RAD_E_UNSUPPORTED;
-    /* The three input planes are read at row s*steps+l, so each holds M*steps rows; a short one
-     * would read another sequence's candidates. */
-    const int64_t rows = M * steps;
-    const RadOpdDesc l[] = {
-        /* Candidate token ids, used as gather rows: the walk reads pred[id] and succ[id] from two
-         * [n_vocab, rank] codebooks (operands 4 and 5), so the range is n_vocab, not the ABI
-         * default. */
-        opd_idx(rows, K, V),
-        opd((uint32_t)RAD_F32, rows, K),
-        opd(D, rows, R),
-        /* `anchor` is usually the step's token_ids, `block` ids per sequence with the anchor
-         * first, hence the stride. Gathered like the candidates, so the same range. The buffer
-         * holds (M-1)*stride + 1. */
-        opd_idx((M - 1) * astr + 1, 0, V),
-        opd(D, V, R),
-        opd(D, V, R),
-        opd((uint32_t)RAD_I32, M, steps),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_dflash_markov(const RadParam* p, int n_p, int operand,
-                                         RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M");
-    const int64_t steps = pi(p, n_p, "steps");
-    const int64_t R = pi(p, n_p, "rank");
-    const int64_t V = pi(p, n_p, "n_vocab");
-    const int64_t astr = pi(p, n_p, "anchor_stride", 1);
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || astr < 1)
-        return RAD_E_UNSUPPORTED;
-    const int64_t tiles = (V + 63) / 64;
-    const int64_t rows = M * steps;
-    const RadOpdDesc l[] = {
-        opd(D, rows, V),
-        opd_idx((M - 1) * astr + 1, 0, V),
-        opd(D, V, R),
-        opd(D, V, R),
-        opd((uint32_t)RAD_F32, M, tiles),
-        opd_idx(M, tiles, V),
-        opd_idx(M, steps, V),
-    };
-    R2D_PICK(l);
-}
-
-extern "C" int r2d_shape_dflash_markov_f32(const RadParam* p, int n_p, int operand,
-                                             RadOpdDesc* out) {
-    const int rc = r2d_shape_dflash_markov(p, n_p, operand, out);
-    if (rc == RAD_OK && operand == 0) out->dtype = RAD_F32;
-    return rc;
 }
 
 extern "C" int r2d_shape_token_map(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

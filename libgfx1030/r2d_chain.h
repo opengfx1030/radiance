@@ -61,6 +61,7 @@ struct R2dChainScope {
 /* The host SIMT emulator (tests/r2d_emu) compiles some of these sources as C++: no engine record
  * ever reaches a launch there, so a chained form is its plain form. */
 __device__ __forceinline__ void r2d_chain_wait() {}
+__device__ __forceinline__ void r2d_chain_wait_vec() {}
 __device__ __forceinline__ void r2d_chain_done() {}
 #else
 

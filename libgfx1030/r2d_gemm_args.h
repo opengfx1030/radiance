@@ -73,13 +73,14 @@ static inline int gemm_caught(const char* who, const char* what) {
  * Where a build flag can disable a kernel's bound, the tight rule is named anyway: over-constraining
  * loses a little parallelism, under-constraining fails to launch.
  */
-enum BoundRule { BR_FLAT = 0, BR_W2A8, BR_NPW, BR_MBNPW };
+enum BoundRule { BR_FLAT = 0, BR_W2A8, BR_NPW, BR_MBNPW, BR_W4A8 };
 
 static inline int block_bound(BoundRule r, int mb, int npw) {
     switch (r) {
         case BR_W2A8:  return (mb >= 4) ? 256 : (((mb >= 2) || (npw >= 4)) ? 512 : 1024);
         case BR_NPW:   return (npw >= 8) ? 256 : ((npw >= 4) ? 512 : 1024);
         case BR_MBNPW: return (mb * npw >= 8) ? 256 : ((mb * npw >= 4) ? 512 : 1024);
+        case BR_W4A8:  return (npw >= 8) ? 256 : (((npw >= 4) || (mb * npw >= 8)) ? 512 : 1024);
         default:       return 1024;
     }
 }
@@ -163,7 +164,9 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
         out->npw = 4;
         sk_pin   = 8;
     }
-    const int bound = block_bound(br, out->mb, out->npw);
+    int bound = block_bound(br, out->mb, out->npw);
+    const int lds_bound = out->npw >= 8 ? 256 : (out->npw >= 4 ? 512 : 1024);
+    bound = bound < lds_bound ? bound : lds_bound;
     if (sk_pin && (out->wv * sk_pin * 32 > bound ||
                    (unit > 0 && (K % ((long long)sk_pin * unit)))))
         sk_pin = 0;

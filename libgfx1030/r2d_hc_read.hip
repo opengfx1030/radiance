@@ -331,7 +331,6 @@ int hc_gemm_launch(const unsigned short* A, const unsigned short* W, __hip_bfloa
 constexpr int kHcfMaxHc   = 4;     /* the scale table's row stride */
 constexpr int kHcfDecRows = 64;    /* the decode form's row bound */
 constexpr int kHcfDecS    = 16;    /* its K slices */
-constexpr int kHcfUpLr    = 320;   /* lowrank bound: a quarter row of W_up, and W_down's k tile, fit LDS */
 
 __device__ __forceinline__ void hcf_codes16(uint4 r, uint32_t* d) { r2d_hcf::codes16(r, d); }
 __device__ __forceinline__ v16hf hcf_frag(const uint32_t* d) { return r2d_hcf::frag(d); }
@@ -1006,33 +1005,6 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
                     ((ired[(0 * 64 + tid) * kHcfMaxHc + cc] + ired[(1 * 64 + tid) * kHcfMaxHc + cc])
                      + ired[(2 * 64 + tid) * kHcfMaxHc + cc]) + ired[(3 * 64 + tid) * kHcfMaxHc + cc];
     }
-}
-
-/* ---- the prefill plane: a mixing matrix decoded once a call to scaled f16 -----------------
- * out[r][k] = f16(e4m3(code) * scale[k / G]), the row's E4M3 rows as stored. At prefill every
- * block reads each weight many times, so decoding it once beats decoding it at every fragment;
- * f16 keeps eleven bits of the product (the general path's planes kept bf16's eight). */
-__global__ __launch_bounds__(256) void hcf_plane_kernel(const uint8_t* __restrict__ src, long ld,
-                                                        uint16_t* __restrict__ dst, int rows,
-                                                        int K, int G) {
-    const long idx = (long)blockIdx.x * 256 + threadIdx.x;
-    if (idx >= (long)rows * (K / 16)) return;
-    const long r = idx / (K / 16);
-    const int k0 = (int)(idx - r * (K / 16)) * 16;
-    const uint8_t* row = src + r * ld;
-    const float s = ((const float*)(row + K))[k0 / G] * 256.0f;
-    uint32_t d[8];
-    r2d_hcf::codes16(*(const uint4*)(row + k0), d);
-    uint32_t o[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-        const h2 v = __builtin_bit_cast(h2, d[i]);
-        o[i] = __builtin_bit_cast(uint32_t, (h2){ (_Float16)((float)v[0] * s), (_Float16)((float)v[1] * s) });
-    }
-    uint4* out = (uint4*)(dst + r * K + k0);
-    out[0] = make_uint4(o[0], o[1], o[2], o[3]);
-    out[1] = make_uint4(o[4], o[5], o[6], o[7]);
 }
 
 __global__ __launch_bounds__(256) void hcf_plane_pair_kernel(
