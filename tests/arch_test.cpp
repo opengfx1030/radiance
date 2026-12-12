@@ -7443,6 +7443,39 @@ TEST(a_gemma4_moe_trunk_declares_both_arms_and_the_joins) {
     check_ops_and_weights(b);
 }
 
+/* The head reads the tied table, unless the container (or a recipe) holds a quantised copy as
+ * output.weight: then logits_gemm reads that int8 copy and the embedding keeps the bf16 table. */
+TEST(gemma4_head_reads_a_quantised_output_copy_only_when_one_exists) {
+    for (int quant = 0; quant < 2; ++quant) {
+        RadBuilder b;
+        RadModelMeta meta = gemma4_moe_meta();
+        if (quant) {
+            /* first match wins on a substring: the trunk's attn_output keeps a trunk form */
+            b.encs = { { "attn_output", fwht_enc(RAD_I8) },
+                       { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+        }
+        declare_ok(gemma4::declare, b, meta);
+        const RecOp* lg = find_op(b, "logits_gemm", 0);
+        const RecOp* el = find_op(b, "embed_lookup", 0);
+        REQUIRE(lg != nullptr && el != nullptr);
+        REQUIRE_EQ(lg->w.size(), (size_t)1);
+        const RecWeight& hw = b.weights[(size_t)lg->w[0] - 1];
+        const RecWeight& ew = b.weights[(size_t)el->w[0] - 1];
+        CHECK_EQ(ew.name, std::string("token_embd.weight"));
+        CHECK_EQ(ew.d.dtype, (uint32_t)RAD_BF16);
+        if (quant) {
+            CHECK_EQ(hw.name, std::string("output.weight"));
+            CHECK_EQ(hw.d.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(hw.d.shard, RAD_SHARD_ROW);
+        } else {
+            CHECK_EQ(hw.name, std::string("token_embd.weight"));
+            CHECK(find_w(b, "output.weight") == nullptr);   /* no second copy of the table */
+            check_ops_and_weights(b);
+        }
+        CHECK(find_map(b, "output.weight") != nullptr);
+    }
+}
+
 /* The sliding group is a window group at the width the attention op reads, the full layers'
  * group is RAD_KV_FULL (arch/gemma4/gemma4.cpp, the KV groups). */
 TEST(gemma4_moe_kv_groups_are_window_and_full_and_the_window_rides_the_op) {
@@ -15156,10 +15189,10 @@ struct ArchCases {
             nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
-            gemma4::step, 0, {}, 0x27673eff244740fcull);
+            gemma4::step, 0, {}, 0x7a5ee3ff9babc7f7ull);
         add("gemma4 + DFlash", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 15); return gemma4::declare(b, &g4df, &c); },
-            gemma4::step, 15, {}, 0xfef485d33cd45ca6ull);
+            gemma4::step, 15, {}, 0x20c58856ae395ed5ull);
         add("embgemma2", [this](RadBuilder* b) {
                 auto c = eg2_ctx(); return embgemma2::declare(b, eg2.meta(), &c); },
             embgemma2::step, 0, {}, 0xac72c705bc97d2b3ull);
