@@ -1,6 +1,7 @@
 /* engine_mm.cpp -- the encoder driver (spec §11).
  *
- * The scheduler holds back a request whose media is not encoded (Scheduler::media_ready) and hands
+ * The scheduler holds back a request whose media its prefill reads is not encoded (an item inside
+ * the prefix-cache hit it resumes past is never asked for; Scheduler::media_ready) and hands
  * its items here. They are encoded between steps, never inside one: a pass runs with no step in
  * flight, is read back, and the item is marked done, so admission finds its rows in host memory and
  * the batch builder copies them in with the chunk that reaches them. The step path never waits on

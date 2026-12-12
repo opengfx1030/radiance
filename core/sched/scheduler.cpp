@@ -73,12 +73,10 @@ void Scheduler::score_waiting() {
         const Request& r = *s.req;
         const int64_t len = s.seq_len();
         int64_t done = r.n_computed, off = 0;
-        /* Media keys are read off encoded items: one still waiting for the encoder scores as
-         * cold until it is rescored. */
-        const bool encoded = !r.media ||
-            std::all_of(r.media->items.begin(), r.media->items.end(),
-                        [](const mm::Placed& p) { return p.item->encoded; });
-        if (cfg_.prefix_cache && pc_ && r.n_computed == 0 && encoded) {
+        /* Media keys are the items' content keys (mm::Item::key_hi/key_lo), taken from the
+         * patches before the encoder runs, so a request still waiting for the encoder scores by
+         * its real hit; that hit is also what spares it the encodes (media_ready). */
+        if (cfg_.prefix_cache && pc_ && r.n_computed == 0) {
             const CacheHit h = pc_->probe(r, &off);
             int64_t hit = h.n_attn_tokens;
             /* As admit_one adopts it: the linear layers replay from the last checkpoint. */
@@ -761,6 +759,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_cut = false;
+    s.media_from = -1;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -2093,6 +2092,8 @@ Scheduler::PreemptResult Scheduler::preempt_back() {
     r.n_accepted = 0;
     r.state = ReqState::Preempted;
     s.preempted_us = mono_us();
+    /* The recompute's hit is looked up anew, and so is the media it reaches (media_ready). */
+    s.media_from = -1;
     server::sink_preempted(r.sink);
     s.drafter_reset();
     /* Also clear the request's own window. The sampler stages 1 + Request::n_draft rows
@@ -2405,6 +2406,26 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 room_wait_ = true;
                 return kAdmitWait;
             }
+        }
+    }
+
+    /* The media this prefill reaches must be encoded before a chunk reads it. media_ready asked
+     * the encoder only for the items at or past the resume point the cache promised then; a hit
+     * that came out shorter -- evicted since, cut to a snapshot further down, dropped by the room
+     * gate or a failed adopt, a restore cut short -- reaches items it skipped. The admission is
+     * given back as a refusal gives it back (no block stays pinned for a request that does not
+     * run; the restored chain is held) and those items are queued: the next attempt looks the hit
+     * up again. Each give-back queues an item that then stays encoded, so this ends. */
+    if (r.media && (int64_t)r.n_computed < s.media_from) {
+        const int64_t promised = s.media_from;
+        s.media_from = r.n_computed;
+        if (!media_ready(s)) {
+            RAD_DEBUG("admit %llu: the prefix hit resumes at %lld, below the %lld it promised; it "
+                      "waits for the media it now reaches", (unsigned long long)r.id,
+                      (long long)r.n_computed, (long long)promised);
+            if (r.n_computed > 0 || s.ckpt_src >= 0) undo_hit(s);
+            if (cfg_.prefix_cache) pc_->hold(r);
+            return kAdmitWait;
         }
     }
 
@@ -3563,18 +3584,78 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
+/* Whether item `p` lies wholly below `from`, where the prefill resumes: every token of its
+ * expansion is in the reused prefix and no chunk reads its rows. */
+static bool media_below(const mm::Placed& p, int64_t from) {
+    return from > 0 && (int64_t)p.tok + (int64_t)p.item->expand.size() <= from;
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
+    std::vector<mm::Placed>& items = s.req->media->items;
+    /* A prefix hit over a picture skips its encoder as well as its prefill: the cache keys media
+     * by content keys taken from the patches before the encoder runs (mm::Item::key_hi), so the
+     * hit is known now. Asked once a wait, not every step: the lookup hashes the whole prompt.
+     * Each HTTP request builds its items anew, so without this an agent's every turn encoded
+     * every picture in its history again. */
+    if (s.media_from < 0) {
+        if (std::all_of(items.begin(), items.end(),
+                        [](const mm::Placed& p) { return p.item->encoded; }))
+            return true;
+        s.media_from = media_resume(s);
+        if (s.media_from > 0)
+            RAD_DEBUG("sched: request %llu resumes at %lld past its prefix hit; %lld of its %zu "
+                      "media items lie below it and are not encoded",
+                      (unsigned long long)s.req->id, (long long)s.media_from,
+                      (long long)std::count_if(items.begin(), items.end(),
+                                               [&](const mm::Placed& p) {
+                                                   return !p.item->encoded &&
+                                                          media_below(p, s.media_from);
+                                               }),
+                      items.size());
+    }
     bool ready = true;
-    for (mm::Placed& p : s.req->media->items) {
+    for (mm::Placed& p : items) {
         mm::Item& it = *p.item;
-        if (it.encoded) continue;
+        if (it.encoded || media_below(p, s.media_from)) continue;
         ready = false;
-        if (!it.queued) {
+        /* An item another request shares (n > 1, a scoring trunk) was marked cancelled when that
+         * request closed, and dropped from the queue; this request still reads it. The walk runs
+         * on the thread that runs the encoder, so no pass holds it now. */
+        const bool dropped = it.cancelled.load(std::memory_order_acquire);
+        if (!it.queued || dropped) {
+            it.cancelled.store(false, std::memory_order_release);
+            if (std::find(enc_want_.begin(), enc_want_.end(), p.item) == enc_want_.end())
+                enc_want_.push_back(p.item);
             it.queued = true;
-            enc_want_.push_back(p.item);
         }
     }
     return ready;
+}
+
+int64_t Scheduler::media_resume(const SchedReq& s) const {
+    const Request& r = *s.req;
+    /* A hit kept from an earlier attempt is where admission resumes (admit_one). */
+    if (r.n_computed > 0) return r.n_computed;
+    /* An embedding input is never resumed from the cache for its media: it reads all of it. */
+    if (!cfg_.prefix_cache || !pc_ || r.embed) return 0;
+    /* admit_one's cuts in its order, on what it would adopt: the drafter refill's cap, the linear
+     * state's snapshot, one token left for the logits, the exact-resume grid, a linear model
+     * without a snapshot, a windowed trunk group no window snapshot covers. The restore that runs
+     * first at admission can only lengthen the hit, and eviction before it is caught there. */
+    HitCap cap;
+    const bool capped = refill_cap(r, &cap);
+    const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
+    int64_t reuse = h.n_attn_tokens;
+    if (geo_.checkpoints() && h.n_linear_tokens < reuse) reuse = h.n_linear_tokens;
+    reuse = std::clamp<int64_t>(reuse, 0, std::max<int64_t>((int64_t)r.prompt.size() - 1, 0));
+    if (geo_.exact && reuse > 0 &&
+        !(geo_.checkpoints() && h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens))
+        reuse = geo_.grid_floor(reuse);
+    if (reuse > 0 && has_linear_state_ && h.checkpoint_slot < 0) reuse = 0;
+    const bool win_hit = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
+                         h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
+    if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) reuse = 0;
+    return reuse;
 }
 
 bool Scheduler::has_decoding_locked() const {
