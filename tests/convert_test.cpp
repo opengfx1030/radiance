@@ -501,6 +501,62 @@ TEST(a_weight_no_rule_matches_is_the_checkpoints_bytes) {
     }
 }
 
+/* Gemma 4 ties its head to the embedding. A recipe rule on output.weight (the 26B-A4B recipes'
+ * line) writes a quantised copy of the table under that name, which gemma4 declares as the head,
+ * while token_embd, which the embedding reads one row a token, stays the checkpoint's bf16. */
+TEST(a_gemma4_head_rule_writes_an_int8_copy_and_keeps_the_embedding_bf16) {
+    tiny::TempDir d("convert_g4head");
+    REQUIRE(d.ok());
+    const std::string ck = d / "ck", out = d / "g4.rad", recipe = d / "head.recipe";
+    tiny::Gemma4 s;
+    s.layers = 2;
+    s.hidden = 256;
+    s.vocab = 384;
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(tiny::write_gemma4(ck, s));
+    /* The shipped recipes' own line, so a typo in it fails here. */
+    std::string head_rule;
+    for (const char* r : { "/gemma4-26b-a4b-df-i8.recipe", "/gemma4-26b-a4b-iq8r-v4-i8e.recipe" }) {
+        std::istringstream rules(tiny::read_text(std::string(RAD_E2E_RECIPES) + r));
+        std::string got;
+        for (std::string line; std::getline(rules, line);)
+            if (line.starts_with("output.weight ")) got = line;
+        REQUIRE(!got.empty());
+        if (head_rule.empty()) head_rule = got;
+        CHECK_EQ(got, head_rule);
+    }
+    REQUIRE(tiny::write_text(recipe, head_rule + "\n"));
+    std::string log;
+    const int st = convert(ck, { "-o", out, "--recipe", recipe, "--kernels", "libref" }, &log);
+    if (st != 0) fprintf(stderr, "%s\n", log.c_str());
+    REQUIRE_EQ(st, 0);
+    std::map<std::string, tiny::Tensor> src;
+    for (tiny::Tensor& t : tiny::read_safetensors(ck + "/model.safetensors"))
+        src[t.name] = std::move(t);
+    RadFile f;
+    REQUIRE_EQ(f.open(out.c_str()), RAD_OK);
+    const RadFileEntry* head = f.find("output.weight");
+    const RadFileEntry* emb = f.find("token_embd.weight");
+    REQUIRE(head != nullptr && emb != nullptr);
+    CHECK_EQ(enc_name(f.encoding(*head)), std::string("i8*bf16[1x128]"));
+    CHECK_EQ(std::string(f.str(head->quantizer)), std::string("rtn"));
+    CHECK_EQ(enc_name(f.encoding(*emb)), std::string("bf16"));
+    const tiny::Tensor& t = src.at("model.language_model.embed_tokens.weight");
+    CHECK(entry_bytes(f, *emb) == std::string(t.bytes.begin(), t.bytes.end()));
+    /* No quantisation descriptor, so the container selects gemma4 (gemma4_bf16 takes the
+     * compressed-tensors ones). */
+    CHECK_EQ(std::string(f.str(f.header().quant)), std::string(""));
+
+    /* Without the rule nothing but the tied table is written: no second 1.4 GiB copy. */
+    const std::string plain = d / "plain.rad";
+    std::string log2;
+    REQUIRE_EQ(convert(ck, { "-o", plain, "--kernels", "libref" }, &log2), 0);
+    RadFile g;
+    REQUIRE_EQ(g.open(plain.c_str()), RAD_OK);
+    CHECK(g.find("output.weight") == nullptr);
+    CHECK(g.find("token_embd.weight") != nullptr);
+}
+
 /* The header names the architecture and the recipe, the metadata carries config.json's
  * dimensions under RadModelMeta's names, and the provenance names the checkpoint without the
  * absolute path of the machine that converted it. */
