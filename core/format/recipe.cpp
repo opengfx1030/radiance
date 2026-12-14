@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <system_error>
 
 namespace rad {
 
@@ -61,6 +63,31 @@ bool expand(const std::string& in, std::string* out, std::string* why) {
         i = braced ? e : e - 1;
     }
     return true;
+}
+
+/* The codebook files a recipe names (tcq_lut=, vq=) are read from the working directory, as they
+ * always were; when one is not there, from the recipe file's real directory (symlinks resolved) and
+ * then each directory above it, so a shipped recipe (data/recipes/, naming data/codebooks/...)
+ * converts from any directory. Returns that path, or "" to open the value as written: an absolute
+ * or empty value, one the working directory has, a rule from no file (--quant, the built-in ones)
+ * and a name found nowhere, so the quantiser's refusal still names what the recipe said. calib= (a
+ * directory) stays relative to the working directory: the shipped recipes give it as an absolute
+ * $CALIB or $EXPCALIB, so there is nothing beside the recipe to find. */
+std::string recipe_file_beside(const std::string& v, const std::string& origin) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(v);
+    if (v.empty() || p.is_absolute() || fs::exists(p, ec)) return "";
+    if (!fs::is_regular_file(origin, ec)) return "";
+    fs::path d = fs::weakly_canonical(fs::absolute(origin, ec), ec).parent_path();
+    if (ec) return "";
+    for (; !d.empty(); d = d.parent_path()) {
+        std::error_code miss; /* a missing candidate sets it: try the next one up */
+        const fs::path c = d / p;
+        if (fs::is_regular_file(c, miss)) return c.string();   /* the path checked, unchanged */
+        if (d == d.root_path()) break;
+    }
+    return "";
 }
 
 bool add_option(RecipeRule* r, const std::string& kv, std::string* why) {
@@ -218,6 +245,15 @@ int Recipe::add_text(const std::string& text, const std::string& origin, std::st
                 return RAD_E_FORMAT;
             }
         }
+        for (const auto& [k, v] : r.options)
+            if (k == "tcq_lut" || k == "vq") {
+                std::string beside = recipe_file_beside(v, origin);
+                if (beside.empty()) continue;
+                /* The header records only the spelling: say which file it opened. */
+                RAD_INFO("%s: %s=%s is not in the working directory; found beside the recipe: %s",
+                         where.c_str(), k.c_str(), v.c_str(), beside.c_str());
+                r.found.emplace_back(k, std::move(beside));
+            }
         rules_.push_back(std::move(r));
     }
     return RAD_OK;
@@ -297,6 +333,14 @@ int64_t Recipe::set_ranks_from_traffic(const std::vector<RadFileProfile>& traffi
     return (int64_t)ids.size();
 }
 
+const std::string* RecipeRule::open_path(const std::string& key) const {
+    for (const auto& [k, v] : found)
+        if (k == key) return &v;
+    for (const auto& [k, v] : options)
+        if (k == key) return &v;
+    return nullptr;
+}
+
 const RecipeRule* Recipe::match(const std::string& name) const {
     for (const RecipeRule& r : rules_) {
         if (is_rank_pattern(r.pattern)) {
@@ -357,7 +401,7 @@ int CompiledRule::build(const RecipeRule& r, const Registry& reg, std::string* w
             params.push_back(RAD_F64(nullptr, x));
         } else {
             keys.push_back(k);
-            vals.push_back(v);
+            vals.push_back(*r.open_path(k));    /* a codebook found beside the recipe */
             params.push_back(RAD_STR(nullptr, nullptr));
         }
     }

@@ -36,6 +36,14 @@ struct RecipeRule {
     std::string pattern, quantizer;
     std::vector<std::pair<std::string, std::string>> options;   /* in the order written */
     std::string origin;                                         /* "file:12" or "--quant" */
+    /* Where a file option (tcq_lut=, vq=) is opened when it is not in the working directory but
+     * beside the recipe file (Recipe::add_text). Only the quantiser sees these (CompiledRule): the
+     * options keep the recipe's spelling, so the container header, --reuse and the resume
+     * fingerprint do not depend on where rad-convert ran; add_text logs each path it finds. */
+    std::vector<std::pair<std::string, std::string>> found;
+
+    /* The path the quantiser opens for option `key`: the found one, else the value as written. */
+    const std::string* open_path(const std::string& key) const;
 
     /* The options as one canonical string (`key=value`, comma-separated, sorted by key), as a
      * container entry records and --reuse compares them. */

@@ -1641,6 +1641,48 @@ TEST(the_op_sentinel_is_not_counted_as_a_reference_fallback) {
     CHECK_OK(rad_gate_reference_kernels(p, false, "serve"));
 }
 
+/* rad-convert refuses a container when an op resolves to no kernel in any band or domain. A probe
+ * the arch declared optional (RAD_OP_OPT) and the build declined is never issued -- the engine
+ * falls back to the ops beside it -- so it must not count: Qwen3.8-27B's fused
+ * attn_paged_gate_had_quant probes, which gfx1030 does not serve, were refused as 17 dead ops. */
+TEST(a_declined_optional_probe_is_not_an_unresolved_op) {
+    Program p = with_ops({ op_on("rmsnorm", "libr4d"),
+                           op_on("attn_paged_gate_had_quant", nullptr) });
+    CHECK_EQ(rad_unresolved_ops(p), (size_t)1);     /* a required op with no kernel still counts */
+    p.ops[2].optional_declined = true;
+    CHECK_EQ(rad_unresolved_ops(p), (size_t)0);
+    p.ops[2].optional_declined = false;
+    p.ops[2].lora_declined = true;
+    CHECK_EQ(rad_unresolved_ops(p), (size_t)0);
+    Program q = with_ops({ op_on("gemm", nullptr), op_on("rmsnorm", nullptr) });
+    q.ops[2].optional_declined = true;
+    CHECK_EQ(rad_unresolved_ops(q), (size_t)1);     /* only the declined one is excused */
+    /* The rule is per op, not per band (startup.h): an op whose first M range resolves and whose
+     * second resolves in no domain does not count; one with no band resolved, or none at all,
+     * does. */
+    Program h = with_ops({ op_on("gemm", "libr4d") });
+    h.ops[1].bands.emplace_back();                  /* band 2: no kernel in either domain */
+    CHECK_EQ(rad_unresolved_ops(h), (size_t)0);
+    h.ops[1].bands[0].dom[RAD_DOMAIN_DEVICE].row = nullptr;
+    std::vector<std::string> names;
+    CHECK_EQ(rad_unresolved_ops(h, &names), (size_t)1);
+    REQUIRE_EQ(names.size(), (size_t)1);
+    CHECK_EQ(names[0], std::string("gemm"));
+    h.ops[1].bands[1].dom[RAD_DOMAIN_HOST].row = &row_from("libref");   /* the host covers one */
+    CHECK_EQ(rad_unresolved_ops(h), (size_t)0);
+    h.ops[1].bands.clear();
+    CHECK_EQ(rad_unresolved_ops(h), (size_t)1);
+    /* Two instances of one op count twice and are named once. */
+    Program two = with_ops({ op_on("attn", nullptr), op_on("attn", nullptr) });
+    names.clear();
+    CHECK_EQ(rad_unresolved_ops(two, &names), (size_t)2);
+    REQUIRE_EQ(names.size(), (size_t)1);
+    CHECK_EQ(names[0], std::string("attn"));
+    Program e;
+    e.ops.emplace_back();                           /* the sentinel is not an op */
+    CHECK_EQ(rad_unresolved_ops(e), (size_t)0);
+}
+
 TEST(an_op_only_the_reference_serves_refuses_the_serve) {
     Program p = with_ops({ op_on("rmsnorm", "libr4d"),
                            op_on("gemm", kRef) });
@@ -2883,6 +2925,37 @@ TEST(optional_op_declines_host_only_match_on_device_backend) {
         CHECK(!b.program().ops[h].optional_declined);
         CHECK_OK(b.finish());
     }
+}
+
+/* rad_unresolved_ops through a real declare, as rad-convert calls it on the Program the builder
+ * returns. radtest_base's t_skinny resolves at M <= 64 and M >= 4096 with nothing between. Over M
+ * 65..4095 it resolves in no band and counts; probed optionally there it is declined and does not.
+ * Over M 1..8192 it has a hole in the middle and, by the per-op rule (startup.h), does not count:
+ * it is a hole serve may refuse at its own limits, not an op nothing can run. */
+TEST(rad_unresolved_ops_counts_a_real_declares_dead_ops_not_its_declined_probes) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    rad_weight w = decl_w(b, "w");
+    const RadParam whole[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16") };
+    const RadParam gap[]   = { RAD_RANGE("M", 65, 4095), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16") };
+    CHECK_EQ(b.decl_op("t_skinny", gap, 4, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+    REQUIRE_EQ(b.program().ops.size(), (size_t)2);
+    CHECK(b.program().ops[1].optional_declined);
+    std::vector<std::string> names;
+    CHECK_EQ(rad_unresolved_ops(b.program(), &names), (size_t)0);   /* the probe is excused */
+    CHECK(names.empty());
+    CHECK_EQ(b.decl_op("t_skinny", whole, 4, &w, 1, /*optional=*/false), RAD_NULL_HANDLE);
+    REQUIRE_EQ(b.program().ops.size(), (size_t)3);
+    REQUIRE(b.program().ops[2].bands.size() >= 3);
+    CHECK(b.program().ops[2].bands[0].dom[RAD_DOMAIN_DEVICE]);       /* M <= 64 is covered */
+    CHECK(!b.program().ops[2].bands[1].dom[RAD_DOMAIN_DEVICE]);      /* the hole */
+    CHECK_EQ(rad_unresolved_ops(b.program(), &names), (size_t)0);   /* per op: some band runs */
+    CHECK_EQ(b.decl_op("t_skinny", gap, 4, &w, 1, /*optional=*/false), RAD_NULL_HANDLE);
+    CHECK_EQ(rad_unresolved_ops(b.program(), &names), (size_t)1);   /* no band runs: counted */
+    REQUIRE_EQ(names.size(), (size_t)1);
+    CHECK_EQ(names[0], std::string("t_skinny"));
 }
 
 RAD_TEST_MAIN()

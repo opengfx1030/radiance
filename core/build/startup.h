@@ -187,6 +187,16 @@ private:
 
 int rad_reference_ops(const Program& p, std::vector<std::string>* out);
 
+/* Ops that resolve to no kernel in any band (M range) or domain, so nothing has checked the
+ * weights they take: rad-convert's and --add-vision's refusal. The rule is per op, not per band,
+ * and deliberately laxer than Builder::op_resolved (every band) and serve's holes: a container is
+ * not tied to one run's limits (serve's --max-num-batched-tokens), so it refuses only ops no step
+ * at any limit could run, and leaves a hole in some bands to serve's own check at the run's
+ * limits, which may refuse it there. A probe declined at declare (RAD_OP_OPT) or
+ * for LoRA is not counted: it is never handed out, so never issued, and the engine falls back to
+ * the ops beside it. Appends each counted op's name to `names` when given, once per name. */
+size_t rad_unresolved_ops(const Program& p, std::vector<std::string>* names = nullptr);
+
 /* Report and refuse, or report and continue when `allow`. `what` names the caller ("serve",
  * "the container's layout") so the message states the consequence. */
 int rad_gate_reference_kernels(const Program& p, bool allow, const char* what);

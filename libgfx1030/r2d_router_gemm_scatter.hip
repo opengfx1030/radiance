@@ -492,6 +492,31 @@ static int rg_m16_sk(long long K, long long N, int wv, int sk) {
     return got;
 }
 
+/* The m16 phase's columns a block (libhalo's rule, halo_router_gemm_scatter.hip): 16 above 8
+ * rows (mt > 8); up to 8, nw / SK and at least one (one item a wave when SK divides NW), times
+ * four when NW is a multiple of SK and at least 32 whole blocks of four times that remain; never
+ * more than the experts. The output does not depend on it (an item's arithmetic and the ascending
+ * split sum are fixed), so the rows below pin each branch and the 32-block boundary at build
+ * time. */
+static constexpr long long rg_m16_cpb(uint32_t mt, uint32_t nw, long long skr, long long n_expert) {
+    if (mt > 8) return 16;
+    long long cpb = (long long)nw / skr > 1 ? (long long)nw / skr : 1;
+    if ((nw % (uint32_t)skr) == 0u && n_expert >= 4 * cpb && (n_expert / (4 * cpb)) >= 32)
+        cpb *= 4;
+    return cpb > n_expert ? n_expert : cpb;
+}
+static_assert(rg_m16_cpb(1, 8, 4, 512) == 8,  "served router: 2 columns, x4 (64 blocks)");
+static_assert(rg_m16_cpb(8, 8, 4, 512) == 8,  "8 rows still take the rule");
+static_assert(rg_m16_cpb(16, 16, 4, 512) == 16, "9-16 rows keep 16 columns a block");
+static_assert(rg_m16_cpb(1, 8, 8, 256) == 4,  "Qwen4's router: 1 column, x4 (64 blocks)");
+static_assert(rg_m16_cpb(1, 8, 16, 128) == 1, "Gemma 4's router: NW not a multiple of SK");
+static_assert(rg_m16_cpb(1, 8, 4, 256) == 8,  "exactly 32 whole blocks after x4: taken");
+static_assert(rg_m16_cpb(1, 8, 4, 255) == 2,  "31 whole blocks after x4 (32 launched): refused");
+static_assert(rg_m16_cpb(1, 8, 8, 128) == 4,  "exactly 32 whole blocks after x4: taken");
+static_assert(rg_m16_cpb(1, 8, 8, 124) == 1,  "31 blocks after x4: the floor refuses it");
+static_assert(rg_m16_cpb(1, 8, 8, 64) == 1,   "64 experts at SK 8: the floor refuses the x4");
+static_assert(rg_m16_cpb(1, 8, 2, 2) == 2,    "never more columns than experts");
+
 /* Operands: a, b (the router), gate_b? -> logits, expert_ids, expert_w, sorted_tok,
  * expert_offset, expert_count, gate?. The two optional ones come together or not at all. The
  * replaced shims' checks are all made here, plus the row bound. */
@@ -590,15 +615,26 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     /* The wave count follows router_topk_scatter's rule (a wave per row, up to 32); the GEMM takes
      * as many 16-column tiles per block as fill those waves at its split. In the m16 phase a wave
      * owns a column and its split, and a block takes as many columns as give each wave one item
-     * (two at the served 512 x 2560, SK 4, eight waves), as r2d_gemm_bf16_nt_m16 runs a column a
-     * block, rather than a 16-column tile (33 blocks, eight items a wave in turn): cold, 18.5,
-     * 19.4 and 22.2 us at M = 1, 4 and 8 against 20.1, 21.2 and 24.9. At 16 rows every block
-     * would re-read sixteen A rows for its two columns (34.5 against 28.3 us), so wider rows keep
-     * the tile. */
+     * (nw / SK, two at the served 512 x 2560, SK 4, eight waves, which rg_m16_cpb's x4 makes
+     * eight), rather than a 16-column tile (33 blocks, eight items a wave in turn). libhalo's
+     * figures for the two columns (its 40-CU part, cold): 18.5, 19.4 and 22.2 us at M = 1, 4 and
+     * 8 against 20.1, 21.2 and 24.9; at 16 rows every block would re-read sixteen A rows for its
+     * two columns (34.5 against 28.3 us), so wider rows keep the tile. */
     const uint32_t nw = m16 ? r2d_routertopk::scatter_waves((uint32_t)M) : 8u;
     long long tpb = m16 ? 1 : std::max(1LL, (long long)nw / cr.sk);
     if (tpb > ntiles) tpb = ntiles;
-    long long cpb = 16;
+    /* libhalo's rule (halo_router_gemm_scatter.hip), lost in the port, which kept a fixed 16: up
+     * to 8 rows (mt <= 8; 9-16 rows keep 16 columns a block, as libhalo's guard does) a block
+     * takes nw / SK columns (at least one), and four times that when NW is a multiple of SK and at
+     * least 32 blocks remain, which cuts the blocks' arrival-counter atomics 4x (rg_m16_cpb). On
+     * the V620 the fixed 16 left Gemma 4's router (128 x 2816, SK 16) eight blocks of 32 items a
+     * wave in turn: kernel median 30.8 -> 20.9 us; Qwen4's (256 x 2048): 13.7 -> 9.8 us (unchained
+     * rocprofv3, 128-token decode). The 32-block floor
+     * holds on the V620's 36 WGPs too: Qwen4's x4 gives 64 blocks, which still reach every WGP,
+     * and beat the 256 blocks without it (9.7 vs 13.8 us), counter contention costing more than
+     * the extra blocks give. An item's arithmetic and the ascending split sum are unchanged, so no
+     * byte moves. */
+    const long long cpb = m16 ? rg_m16_cpb(mt, nw, skr, n_expert) : 16;
     const long long nrb = m16 ? (n_expert + cpb - 1) / cpb : (ntiles + tpb - 1) / tpb;
     size_t lds = (size_t)(tpb * cr.sk) * 256 * sizeof(float);
     if (wg) lds = std::max(lds, (size_t)cg.sk * 256 * sizeof(float));

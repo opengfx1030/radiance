@@ -12,6 +12,7 @@
 #include "format/recipe.h"
 
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -354,6 +355,40 @@ TEST(a_rule_compiles_its_options_by_the_quantisers_types) {
     CompiledRule h;
     CHECK_EQ(h.build(rules[7], reg(), &why), RAD_E_NOTFOUND);
     CHECK(has(why, "no quantiser 'nope'") && has(why, "rtn"));
+}
+
+/* A codebook found beside the recipe file (not in the working directory) reaches the quantiser
+ * as that path, while the rule's options -- what the container records and --reuse compares --
+ * keep the recipe's spelling. */
+TEST(a_compiled_rule_hands_the_quantiser_the_codebook_found_beside_its_recipe) {
+    NEED_LIBQUANT();
+    namespace fs = std::filesystem;
+    fs::path root = fs::temp_directory_path() / ("rad_quant_lut_" + std::to_string(::getpid()));
+    struct Done {
+        fs::path root, was = fs::current_path();
+        ~Done() { std::error_code ec; fs::current_path(was, ec); fs::remove_all(root, ec); }
+    } done{root};
+    fs::create_directories(root / "data/recipes");
+    root = fs::weakly_canonical(root);                     /* as found: TMPDIR may be a link */
+    fs::create_directories(root / "data/codebooks");
+    fs::create_directories(root / "elsewhere");
+    { std::ofstream(root / "data/codebooks/rad-test-lut.txt") << "1 -1\n"; }
+    const std::string rf = (root / "data/recipes/t.recipe").string();
+    { std::ofstream(rf) << "x\n"; }
+    fs::current_path(root / "elsewhere");
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("a  gptq codes=u2 tcq=1 tcq_lut=data/codebooks/rad-test-lut.txt\n",
+                          rf, &why), RAD_OK);
+    CompiledRule c;
+    REQUIRE_EQ(c.build(r.rules()[0], reg(), &why), RAD_OK);
+    const RadParam* lut = nullptr;
+    for (const RadParam& p : c.params)
+        if (std::string(p.key) == "tcq_lut") lut = &p;
+    REQUIRE(lut != nullptr);
+    CHECK_EQ(std::string(lut->sval), (root / "data/codebooks/rad-test-lut.txt").string());
+    CHECK(has(r.rules()[0].options_text(), "tcq_lut=data/codebooks/rad-test-lut.txt"));
+    CHECK(!has(r.text(), root.string()));
 }
 
 /* Every rule of every shipped recipe names a loaded quantiser and options it takes, and the

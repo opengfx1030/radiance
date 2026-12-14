@@ -239,14 +239,11 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         RAD_ERR("--add-vision: declared encoder does not match the processor metadata");
         return RAD_E_FORMAT;
     }
-    for (size_t i = 1; i < prog.ops.size(); ++i) {
-        const OpInfo& op = prog.ops[i];
-        if (std::none_of(op.bands.begin(), op.bands.end(), [](const Band& b) {
-                return b.dom[RAD_DOMAIN_HOST] || b.dom[RAD_DOMAIN_DEVICE];
-            })) {
-            RAD_ERR("--add-vision: no kernel resolved for '%s'", op.op.c_str());
-            return RAD_E_UNSUPPORTED;
-        }
+    /* rad-convert's rule (rad_unresolved_ops): declined optional probes are never issued. */
+    std::vector<std::string> unresolved;
+    if (rad_unresolved_ops(prog, &unresolved) > 0) {
+        RAD_ERR("--add-vision: no kernel resolved for '%s'", unresolved[0].c_str());
+        return RAD_E_UNSUPPORTED;
     }
 
     std::vector<VisionJob> jobs;
