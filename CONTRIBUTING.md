@@ -52,10 +52,12 @@ Because GitHub-hosted PR runners do not have AMD GPUs attached, **PRs that modif
 
 ## PR & CI Process
 
-Every PR targeting `gfx1030` runs [`PR CI`](.github/workflows/pr-ci.yml) on GitHub-hosted `ubuntu-latest` runners:
+Every PR targeting `gfx1030` or `feat/**` runs [`PR CI`](.github/workflows/pr-ci.yml), and every PR (regardless of target branch) runs [`PR Policy`](.github/workflows/pr-policy.yml) on GitHub-hosted `ubuntu-latest` runners:
 
 | Check | What It Verifies |
 |---|---|
+| **PR Policy** | Base branch (`gfx1030`, never `upstream`; `feat/*` requires `stacked-pr` label), `<area>: <summary>` title, required PR template sections, upstream acknowledgment under `## Upstream / Fork Diff Impact` when files outside `libgfx1030/` change, and GPU verification fields when `libgfx1030/` or `.hip` files change |
+| **AI Template Audit (Advisory)** | Non-blocking GitHub Models semantic check of PR description vs. changed files |
 | **Static & Hygiene** | `vendor_sums.sh`, `artifact_sums.sh`, `dashboard_embed.py check`, `page_rules.sh`, `gpu_kernel_audit.py` (including PR-modified `libgfx1030` files) |
 | **Host Build & Fast Tests** | Host-only build (`-DRAD_WITH_HIP=OFF`) + `ctest -L '^fast$'` |
 | **HIP gfx1030 Build & Audits** | Cross-compile `libgfx1030`, `r2d_selftest`, engine, and plugins inside `rocm-base:10.2.0`, then run `plugin_symbols`, `kernel_schema_sync`, and `kernel_table_selftest` |
@@ -73,7 +75,7 @@ After merging to `gfx1030`, [`RDNA Docker image`](.github/workflows/docker-image
 
 ### Merge Requirements
 
-- All 3 `PR CI` status checks must pass and the branch must be up to date with `gfx1030`.
+- All required checks (`PR Policy` and the 3 `PR CI` checks) must pass and the branch must be up to date with `gfx1030`.
 - At least **1 approving review** from a maintainer/write collaborator (stale approvals are dismissed on new pushes).
 - All review conversations must be resolved.
 - Use concise `<area>: <summary>` commit titles (e.g., `libgfx1030: ...`, `ci: ...`, `core: ...`).

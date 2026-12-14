@@ -29,6 +29,12 @@ blk.*.attn_output.weight             gptq codes=i8 group=128 scale=bf16 transfor
 blk.*.ffn_gate_up.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
 blk.*.ffn_down.weight                gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
 blk.*.ffn_gate_up_exps.*.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+# The head: an int8 copy of the tied table (bf16 scale per row per 128, unrotated), which
+# gemma4 declares as output.weight for logits_gemm_i8 (about 0.75 GiB beside the bf16 table);
+# token_embd stays bf16 for the lookup. Measured on a V620 (4-bit-trunk 26B-A4B file): the
+# head read 3281 -> 1777 us a token. A backend whose logits_gemm does not read this form
+# falls back to the host (libref) or refuses the load.
+output.weight                        rtn codes=i8 group=128 scale=bf16 clamp=sym
 dflash.fc.weight                     rtn codes=i8 group=128 scale=f16 clamp=sym
 dflash.blk.*.attn_q.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
 dflash.blk.*.attn_k.weight           rtn codes=i8 group=128 scale=f16 clamp=sym

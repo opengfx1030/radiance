@@ -1051,18 +1051,11 @@ int main(int argc, char** argv) {
         return n;
     };
 
-    /* Ops resolved in no domain: nothing has checked their weights' planned encoding. Device-only
-     * holes are placement options, not refusals. */
-    auto dead_ops = [](const Program& p) {
-        size_t n = 0;
-        for (size_t i = 1; i < p.ops.size(); ++i) {
-            bool any = false;
-            for (const Band& bd : p.ops[i].bands)
-                for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
-            if (!any) ++n;
-        }
-        return n;
-    };
+    /* Ops resolved in no band and no domain (rad_unresolved_ops, which states why not per band):
+     * nothing has checked their weights' planned encoding. Device-only holes are placement
+     * options, not refusals. Declined optional probes are not counted: the engine never issues
+     * them. */
+    auto dead_ops = [](const Program& p) { return rad_unresolved_ops(p); };
     /* The KV cache width is a serve-time choice the container does not record; only the kernels
      * differ (an int8-cache attention may have no bf16 form). Without --kv-cache-dtype, check
      * against the first width at which every op resolves, else report the one with fewest holes. */
@@ -1090,8 +1083,13 @@ int main(int argc, char** argv) {
         if (dead == 0) break;
     }
     if (dead) {
+        std::vector<std::string> names;
+        rad_unresolved_ops(prog, &names);
+        std::string list;
+        for (const std::string& n : names) list += (list.empty() ? "" : ", ") + n;
         RAD_ERR("%zu op(s) resolved to no kernel in any domain at --kv-cache-dtype %s, so nothing "
-                "can read the weights they take:", dead, width_name(prog.ctx.kv_dtype));
+                "can read the weights they take: %s. The misses:", dead,
+                width_name(prog.ctx.kv_dtype), list.c_str());
         for (const auto& m : prog.misses) RAD_ERR("    %s", m.line().c_str());
         return 1;
     }

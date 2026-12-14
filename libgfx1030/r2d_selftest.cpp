@@ -3696,6 +3696,7 @@ static void router_gemm_fused_case(const Plugin& pl) {
         const char* prot;
         bool gate;
         std::vector<int64_t> Ms;
+        int sk = 0;   /* a pinned split, passed to every launch and to the fused op */
     };
     const std::vector<RgCase> cfgs = {
         /* M = 2 and 3 are here for the arithmetic switch at 16: the fused op runs the m16 row's
@@ -3706,8 +3707,22 @@ static void router_gemm_fused_case(const Plugin& pl) {
         { 512, 2560, 10, 254, 3, "0,17,101,253", true, { 5, 45 } },
         { 512, 2560, 10, 254, 3, nullptr, false, { 13 } },
         { 256, 2048,  8, 256, 0, nullptr, true,  { 4, 33 } },
+        /* Gemma 4's router: 128 experts, K 2816, top 8, no shared gate -- one column a block. */
+        { 128, 2816,  8, 128, 0, nullptr, false, { 1, 4 } },
+        /* Both sides of rg_m16_cpb's floor, which no shape reaches at the default split ladder (at
+         * K a multiple of 256 its split is never a divisor of 8 below 32 blocks; a tuned or pinned
+         * split can), here at a pinned split: columns a block 4 / 1 / 1 for 128 / 124 / 64
+         * experts at SK 8, 8 / 2 for 256 / 255 at SK 4, and 4 with a ragged last block for 130 at
+         * SK 8. The bytes cannot show which side is taken; the static_asserts beside the rule
+         * pin that. These rows prove each geometry is byte-identical. */
+        { 128, 2048,  8, 128, 0, nullptr, false, { 1, 8 }, 8 },
+        { 124, 2048,  8, 124, 0, nullptr, false, { 1, 8 }, 8 },
+        {  64, 2048,  8,  64, 0, nullptr, false, { 4 },    8 },
+        { 256, 2048,  8, 256, 0, nullptr, false, { 1 },    4 },
+        { 255, 2048,  8, 255, 0, nullptr, false, { 1 },    4 },
+        { 130, 2048,  8, 130, 0, nullptr, false, { 1 },    8 },
     };
-    const int64_t maxM = 64, maxNe = 512, maxK = 2560;
+    const int64_t maxM = 64, maxNe = 512, maxK = 2816;
 
     uint64_t rs64 = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { rs64 ^= rs64 << 13; rs64 ^= rs64 >> 7; rs64 ^= rs64 << 17; return rs64; };
@@ -3794,6 +3809,7 @@ static void router_gemm_fused_case(const Plugin& pl) {
                                               T(gl[0].p, RAD_BF16, { M, c.ne }) };
                 std::vector<RadParam> ps = { PI("M", M), PI("N", c.ne), PI("K", c.K),
                                              PS("dtype", "bf16") };
+                if (c.sk) ps.push_back(PI("sk", c.sk));
                 run_case(gr, ts, ps);
             }
             if (c.gate) {
@@ -3802,6 +3818,7 @@ static void router_gemm_fused_case(const Plugin& pl) {
                                               T(gg[0].p, RAD_BF16, { M, 1 }) };
                 std::vector<RadParam> ps = { PI("M", M), PI("N", 1), PI("K", c.K),
                                              PS("dtype", "bf16") };
+                if (c.sk) ps.push_back(PI("sk", c.sk));
                 run_case(gr, ts, ps);
             }
             {
@@ -3835,6 +3852,7 @@ static void router_gemm_fused_case(const Plugin& pl) {
                                              PI("n_local", c.nl), PI("top_k", c.k), PI("norm", 1),
                                              PS("dtype", "bf16"), PI("expert_base", c.base) };
                 if (c.prot) ps.push_back(PS("protect", c.prot));
+                if (c.sk) ps.push_back(PI("sk", c.sk));
                 if (rep == 1) {
                     /* The second launch must not find anything the first one left. */
                     st_memset(gid[1].p, 0xFF, gid[1].bytes);

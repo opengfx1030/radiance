@@ -135,7 +135,7 @@
  *
  *   an fp8 attention or dense arm: under a tenth of the weight bytes (the rotated weight grid
  *   serves both, IQR TRUNK);
- *   an i8 lm_head: token_embd and output.weight stay bf16;
+ *   an i8 embedding: token_embd stays bf16 (the head may be a quantised output.weight copy);
  *   the rotated asymmetric u4/u5 grid (wnh) and the retired forms: the probe refuses them by
  *   name (linear_is_wnh, linear_retired).
  */
@@ -369,6 +369,7 @@ struct Model {
     rad_buf b_hout = 0, b_logits = 0;
 
     rad_weight w_tok = 0, w_onorm = 0;
+    rad_weight w_head = 0;   /* the head's table: w_tok, or a quantised copy (output.weight) */
     rad_op op_embed = 0, op_embed_ar = 0, op_onorm = 0, op_gather = 0, op_logits = 0, op_cap = 0;
     rad_op op_mm = 0;
     Gemma4Vision vis{};
@@ -1056,8 +1057,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- the vocabulary edges: one table, row-sharded with the vocabulary, read as the embedding
-     * by `embed_lookup` and as the head by `logits_gemm`. Gemma ties them; a second copy would be
-     * 1.4 GiB. */
+     * by `embed_lookup` and as the head by `logits_gemm`. Gemma ties them; a second bf16 copy
+     * would be 1.4 GiB, so the only second copy is the int8 head below (about half that). */
     m.tok_src = nm.ckpt("%s.embed_tokens.weight", L);
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), m.tok_src));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", L)));
@@ -1065,6 +1066,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        RAD_SHARD_ROW, grp_model());
     m.w_onorm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {E}, RAD_ACCESS_PER_TOKEN,
                        RAD_SHARD_NONE, grp_model());
+    /* The head reads the tied table unless a recipe quantised a copy of it as output.weight in the
+     * one form logits_gemm reads here besides bf16: int8 codes with a bf16 scale per row per 128,
+     * unrotated (logits_gemm_i8). The embedding reads one row a token and stays bf16; the head
+     * reads the whole table every step; the copy costs about half the bf16 table in memory. Any
+     * other copy is left unread and the head stays on the tied table: a plain one is ignored
+     * (Gemma 4 is tied), and another quantised form (a rotated grid, block fp8, u4, trellis) gets
+     * a note rather than a failed load. Without the entry nothing is declared, so a container
+     * converted without it loads as before. The name map lists a checkpoint's lm_head.weight
+     * before the embedding, as gemma4_bf16's does, for the int8 copy's source. */
+    m.w_head = m.w_tok;
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"), m.tok_src));
+    {
+        RadEncoding he{};
+        if (weight_enc(b, nm.f("output.weight"), &he) && !rad_enc_is(&he, "plain")) {
+            const RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+            if (rad_enc_equal(&he, &i8)) {
+                m.w_head = decl_w(b, nm.f("output.weight"), RAD_I8, {g.n_vocab, E},
+                                  RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+                if (!m.w_head) return RAD_E_INVAL;   /* the builder logs the specific status */
+            } else {
+                rad_note(b, "output.weight is not int8 codes with a bf16 scale per row per 128 "
+                            "(the head's quantised form); the head reads the tied table");
+            }
+        }
+    }
 
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                         RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
@@ -1873,7 +1899,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                      RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
                                      RAD_STR("dtype", "bf16")),
-                          RAD_WEIGHTS(m.w_tok)),
+                          RAD_WEIGHTS(m.w_head)),
                       {m.b_hout}, {m.b_logits});
     /* Final logit softcapping, cap * tanh(x / cap) over the f32 logits (`logit_softcap`, served by
      * libref, libavx and libr4d). Without it greedy decoding is unchanged (the cap is strictly
@@ -2556,7 +2582,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.b_h, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.b_hout, batch->n_out));
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out, brows(m.b_hout, batch->n_out), RAD_W(m.w_tok),
+        RAD_ISSUE_N(c, m.op_logits, batch->n_out, brows(m.b_hout, batch->n_out), RAD_W(m.w_head),
                     brows(m.b_logits, batch->n_out));
         if (m.op_cap)
             RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),

@@ -95,6 +95,24 @@ int rad_reference_ops(const Program& p, std::vector<std::string>* out) {
     return n;
 }
 
+size_t rad_unresolved_ops(const Program& p, std::vector<std::string>* names) {
+    size_t n = 0;
+    for (size_t i = 1; i < p.ops.size(); ++i) {
+        const OpInfo& oi = p.ops[i];
+        /* never handed out, so never issued (rad_builder.cpp) */
+        if (oi.lora_declined || oi.optional_declined) continue;
+        /* Any band (M range) with a kernel in some domain is enough; see startup.h. */
+        bool any = false;
+        for (const Band& b : oi.bands)
+            for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) any = static_cast<bool>(b.dom[d]);
+        if (any) continue;
+        ++n;
+        if (names && std::find(names->begin(), names->end(), oi.op) == names->end())
+            names->push_back(oi.op);
+    }
+    return n;
+}
+
 int rad_gate_reference_kernels(const Program& p, bool allow, const char* what) {
     std::vector<std::string> ops;
     const int n = rad_reference_ops(p, &ops);

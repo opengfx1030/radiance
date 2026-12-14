@@ -1546,9 +1546,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Declared at its codes' dtype, like the assistant head's lm_head: bf16 as shipped, or int8 /
      * block fp8 where a recipe (`--quant output.weight=...`) makes it so, selecting the matching
      * logits_gemm kernel. It is the trunk's largest single read at decode (n_vocab x n_embd per
-     * rank). */
-    m.w_lm  = decl_w(b, nm.f("output.weight"), weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+     * rank). A plain table (bf16 or f32) is declared bf16: logits_gemm_bf16 has no layout hook,
+     * so a plain f32 copy declared at f32 would be read as bf16; at bf16 the builder narrows it on
+     * load (rad_builder.cpp's narrow rule). */
+    RadEncoding lme{};
+    const bool lm_plain = !weight_enc(b, nm.f("output.weight"), &lme) || rad_enc_is(&lme, "plain");
+    const uint32_t lm_dt = lm_plain ? (uint32_t)RAD_BF16
+                                    : weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+    m.w_lm  = decl_w(b, nm.f("output.weight"), lm_dt, {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB,
+                     RAD_SHARD_ROW, grp_model());
 
     /* The embedding is scaled by sqrt(n_embd) at the lookup, not in the table (as in llama.cpp's
      * build_inp_embd and HF's ScaledWordEmbedding), so the plain table stays tied to the head.

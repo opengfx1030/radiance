@@ -4,7 +4,7 @@ on:
   pull_request:
     branches:
       - gfx1030
-      - main
+      - 'feat/**'
   push:
     branches:
       - gfx1030

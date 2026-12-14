@@ -8,11 +8,14 @@
 #include "format/recipe.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <string>
 #include <utility>
+
+#include <unistd.h>
 
 using namespace rad;
 
@@ -1104,6 +1107,129 @@ TEST(set_ranks_from_traffic_skips_negative_expert_indices) {
     REQUIRE(m1 != nullptr && m0 != nullptr);
     CHECK_EQ(m1->quantizer, std::string("iq4_rv4"));
     CHECK_EQ(m0->quantizer, std::string("iq3_rv4"));
+}
+
+namespace {
+
+/* Back to the working directory it was built in, however the test leaves (REQUIRE returns). */
+struct CwdGuard {
+    std::filesystem::path was = std::filesystem::current_path();
+    ~CwdGuard() { std::error_code ec; std::filesystem::current_path(was, ec); }
+};
+
+/* A temporary tree removed on scope exit, after any CwdGuard declared later restores the cwd. */
+struct TempTree {
+    std::filesystem::path root;
+    explicit TempTree(const std::string& tag)
+        : root(std::filesystem::temp_directory_path() / (tag + std::to_string(::getpid()))) {
+        std::filesystem::create_directories(root);
+    }
+    ~TempTree() { std::error_code ec; std::filesystem::remove_all(root, ec); }
+};
+
+std::string option(const RecipeRule* r, const char* key) {
+    for (const auto& o : r->options) if (o.first == key) return o.second;
+    return "";
+}
+std::string opened(const RecipeRule* r, const char* key) {
+    const std::string* p = r->open_path(key);
+    return p ? *p : "";
+}
+
+}  /* namespace */
+
+/* A shipped recipe names its codebook relative to the source tree (tcq_lut=data/codebooks/...),
+ * which opened only when rad-convert ran from the tree's root. The working directory still comes
+ * first; after it, the recipe's real directory and each one above it. The rule keeps the recipe's
+ * spelling, which the container header, --reuse and the resume fingerprint record; only the path
+ * the quantiser opens (open_path) changes, so they do not depend on where rad-convert ran. */
+TEST(a_recipe_finds_a_relative_codebook_beside_it_and_records_its_spelling) {
+    namespace fs = std::filesystem;
+    TempTree t("rad_recipe_lut_");
+    const fs::path root = fs::weakly_canonical(t.root);   /* as found: TMPDIR may be a link */
+    fs::create_directories(root / "data/recipes");
+    fs::create_directories(root / "data/codebooks");
+    fs::create_directories(root / "elsewhere");
+    { std::ofstream(root / "data/codebooks/rad-test-lut.txt") << "1 -1\n"; }
+    { std::ofstream(root / "data/codebooks/rad-test-vq.txt") << "1 -1\n"; }
+    const std::string rf = (root / "data/recipes/t.recipe").string();
+    { std::ofstream(rf) << "x\n"; }
+    const std::string lut = (root / "data/codebooks/rad-test-lut.txt").string();
+    const std::string text = "a.weight gptq tcq_lut=data/codebooks/rad-test-lut.txt\n"
+                             "b.weight gptq tcq_lut=/abs/kept.txt\n"
+                             "c.weight gptq tcq_lut=data/codebooks/rad-test-absent.txt\n"
+                             "d.weight rtn codes=i4 vq=data/codebooks/rad-test-vq.txt\n"
+                             "e.weight gptq calib=data/codebooks\n";
+    CwdGuard g;
+    fs::current_path(root / "elsewhere");
+    std::string why;
+    Recipe r;
+    REQUIRE_EQ(r.add_text(text, rf, &why), RAD_OK);
+    CHECK_EQ(option(r.match("a.weight"), "tcq_lut"),
+             std::string("data/codebooks/rad-test-lut.txt"));          /* recorded as written */
+    CHECK_EQ(opened(r.match("a.weight"), "tcq_lut"), lut);             /* opened beside it */
+    CHECK_EQ(opened(r.match("b.weight"), "tcq_lut"), std::string("/abs/kept.txt"));
+    CHECK_EQ(opened(r.match("c.weight"), "tcq_lut"),
+             std::string("data/codebooks/rad-test-absent.txt"));       /* found nowhere */
+    CHECK_EQ(opened(r.match("d.weight"), "vq"), (root / "data/codebooks/rad-test-vq.txt").string());
+    CHECK_EQ(opened(r.match("e.weight"), "calib"), std::string("data/codebooks")); /* not a file */
+    CHECK(r.match("e.weight")->found.empty());
+
+    /* What is recorded is the same from the tree's root, where the working directory answers. */
+    fs::current_path(root);
+    Recipe w;
+    REQUIRE_EQ(w.add_text(text, rf, &why), RAD_OK);
+    CHECK_EQ(opened(w.match("a.weight"), "tcq_lut"),
+             std::string("data/codebooks/rad-test-lut.txt"));
+    CHECK(w.match("a.weight")->found.empty());
+    CHECK_EQ(w.text(), r.text());
+    CHECK_EQ(w.match("a.weight")->options_text(), r.match("a.weight")->options_text());
+    CHECK_EQ(w.match("d.weight")->options_text(), r.match("d.weight")->options_text());
+}
+
+/* A recipe reached through a symlink searches the real file's tree, not the link's directory. */
+TEST(a_symlinked_recipe_finds_the_codebook_beside_the_real_file) {
+    namespace fs = std::filesystem;
+    TempTree t("rad_recipe_link_");
+    const fs::path& root = t.root;
+    fs::create_directories(root / "repo/data/recipes");
+    fs::create_directories(root / "repo/data/codebooks");
+    fs::create_directories(root / "mine");
+    { std::ofstream(root / "repo/data/codebooks/rad-test-lut.txt") << "1 -1\n"; }
+    { std::ofstream(root / "repo/data/recipes/q.recipe") << "x\n"; }
+    std::error_code ec;
+    fs::create_symlink(root / "repo/data/recipes/q.recipe", root / "mine/q.recipe", ec);
+    if (ec) { SKIP("no symlinks here"); }
+    CwdGuard g;
+    fs::current_path(root);
+    std::string why;
+    Recipe r;
+    REQUIRE_EQ(r.add_text("a.weight gptq tcq_lut=data/codebooks/rad-test-lut.txt\n",
+                          (root / "mine/q.recipe").string(), &why), RAD_OK);
+    CHECK_EQ(opened(r.match("a.weight"), "tcq_lut"),
+             fs::weakly_canonical(root / "repo/data/codebooks/rad-test-lut.txt").string());
+}
+
+/* Rules from no file are never resolved: --quant (add_flag, the route the command line takes) and
+ * add_text with a non-file origin. */
+TEST(a_rule_from_no_file_opens_its_codebook_as_written) {
+    namespace fs = std::filesystem;
+    TempTree t("rad_recipe_flag_");
+    fs::create_directories(t.root / "data/codebooks");
+    { std::ofstream(t.root / "data/codebooks/rad-test-lut.txt") << "1 -1\n"; }
+    CwdGuard g;
+    fs::current_path(t.root / "data");
+    std::string why;
+    Recipe f;
+    REQUIRE_EQ(f.add_flag("a.weight=gptq:tcq_lut=data/codebooks/rad-test-lut.txt", &why), RAD_OK);
+    REQUIRE(f.match("a.weight") != nullptr);
+    CHECK(f.match("a.weight")->found.empty());
+    CHECK_EQ(opened(f.match("a.weight"), "tcq_lut"),
+             std::string("data/codebooks/rad-test-lut.txt"));
+    Recipe q;
+    REQUIRE_EQ(q.add_text("a.weight gptq tcq_lut=data/codebooks/rad-test-lut.txt\n", "--quant",
+                          &why), RAD_OK);
+    CHECK(q.match("a.weight")->found.empty());
 }
 
 RAD_TEST_MAIN()

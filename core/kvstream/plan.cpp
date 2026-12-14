@@ -78,7 +78,7 @@ int64_t kvstream_ceiling_blocks(const Config& cfg, int64_t sel_pitch) {
 KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
     KVStreamOps ops;
     /* Whether a declaration has a kernel in some domain: an op no row matched keeps a placeholder band
-     * with both domains null (Builder::op_resolved asks the same). */
+     * with both domains null. Any band is enough here; Builder::op_resolved asks every band. */
     const auto resolved = [](const OpInfo& o) {
         for (const Band& b : o.bands)
             for (int d = 0; d < RAD_N_DOMAINS; ++d)
