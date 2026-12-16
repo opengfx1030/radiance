@@ -2,6 +2,7 @@
 #include "gen_common.h"
 #include "gen_fwht.h"
 #include "gen_plugin.h"
+#include "gen_chain.h"
 
 namespace gen_join {
 
@@ -303,7 +304,9 @@ __device__ __forceinline__ void deep_sum2(const float* va, const float* vb, int 
 }
 
 /* norm_add_norm_kernel<OPER, ROUTE> at 1024 threads. */
-template <int OPER, int ROUTE>
+/* CH `r4dchain` is the chained form (gen_chain.h): it waits for the launch in front inside the kernel; no
+ * block returns before the completion add. */
+template <int OPER, int ROUTE, class CH>
 __global__ __launch_bounds__(kDeep) void norm_add_norm_deep(NormArgs A) {
     constexpr int P = OPER * kThreads / kDeep, DW = kDeep / 32;
     __shared__ float red[kWaves];
@@ -312,6 +315,7 @@ __global__ __launch_bounds__(kDeep) void norm_add_norm_deep(NormArgs A) {
     __shared__ uint16_t erow[ROUTE == 2 ? OPER * kThreads : 1];
     const int tid = (int)threadIdx.x, n = A.n;
     const long long m = (long long)blockIdx.x;
+    if (CH::on) gen_chain_wait();
     const uint16_t* ar = A.a + m * A.a_ld;
     uint16_t* xr = A.x + m * A.x_ld;
     uint16_t* yr = A.y + m * A.y_ld;
@@ -390,10 +394,11 @@ __global__ __launch_bounds__(kDeep) void norm_add_norm_deep(NormArgs A) {
             if ((tid & 127) == 0) sr[i >> 7] = sc;
         }
     }
+    if (CH::on) gen_chain_done();
 }
 
 /* join_add_scale_kernel<OPER, NEXT> at 1024 threads. */
-template <int OPER, bool NEXT>
+template <int OPER, bool NEXT, class CH>
 __global__ __launch_bounds__(kDeep) void join_add_scale_deep(NormArgs A) {
     constexpr int P = OPER * kThreads / kDeep;
     __shared__ float red[2 * kWaves];
@@ -401,6 +406,7 @@ __global__ __launch_bounds__(kDeep) void join_add_scale_deep(NormArgs A) {
     __shared__ float u[OPER * kThreads];
     const int tid = (int)threadIdx.x, n = A.n;
     const long long m = (long long)blockIdx.x;
+    if (CH::on) gen_chain_wait();
     const uint16_t* dr = A.d + m * A.d_ld;
     const uint16_t* rr = A.r + m * A.r_ld;
     uint16_t* xr = A.x + m * A.x_ld;
@@ -461,19 +467,26 @@ __global__ __launch_bounds__(kDeep) void join_add_scale_deep(NormArgs A) {
             if (i < n) yr[i] = f2bf_j((rv[k] * sn) * wn[k]);
         }
     }
+    if (CH::on) gen_chain_done();
 }
 
 /* Launch the 256-thread KERN<PER, X>, or at decode heights its 1024-thread twin DEEP<PER, X>; PER is the
  * smallest of 12 and kMaxPer that holds n, so both read the same element order. */
-#define JOIN_LAUNCH(KERN, DEEP, X, M, n, stream, P)                                               \
+#define JOIN_LAUNCH(KERN, DEEP, X, M, n, CHAIN, stream, P)                                               \
     do {                                                                                          \
         const bool narrow_ = (n) <= (int64_t)kThreads * 12;                                       \
-        if ((M) <= kDeepRows && narrow_)                                                          \
-            GEN_KLAUNCH(GEN_KNAME(DEEP<12, X>), dim3((unsigned)(M)), dim3(kDeep),                 \
+        if ((M) <= kDeepRows && narrow_ && (CHAIN))                                               \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),       \
+                        (hipStream_t)(stream), P);                                                \
+        else if ((M) <= kDeepRows && narrow_)                                                     \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, GenUnchained>), dim3((unsigned)(M)), dim3(kDeep),   \
+                        (hipStream_t)(stream), P);                                                \
+        else if ((M) <= kDeepRows && (CHAIN))                                                     \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),  \
                         (hipStream_t)(stream), P);                                                \
         else if ((M) <= kDeepRows)                                                                \
-            GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X>), dim3((unsigned)(M)), dim3(kDeep),            \
-                        (hipStream_t)(stream), P);                                                \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X, GenUnchained>), dim3((unsigned)(M)),           \
+                        dim3(kDeep), (hipStream_t)(stream), P);                                   \
         else if (narrow_)                                                                         \
             GEN_KLAUNCH(GEN_KNAME(KERN<12, X>), dim3((unsigned)(M)), dim3(kThreads),              \
                         (hipStream_t)(stream), P);                                                \
@@ -530,7 +543,8 @@ int gen_rad_norm_add_norm_bf16(const RadArgs* a, RadStream stream) {
     P.y = (uint16_t*)Y->data;        P.y_ld = ly;
     P.w0 = (const float*)Wa->data;   P.w1 = (const float*)Wy->data;
     P.n = (int)n; P.eps = eps;
-    JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 0, M, n, stream, P);
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
+    JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 0, M, n, chain, stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -569,10 +583,11 @@ static int norm_add_norm_route(const RadArgs* a, RadStream stream, bool i8) {
     P.w2 = (const float*)Wr->data;   P.w3 = (const float*)We->data;
     P.mult = (float)rad_args_getf_or(a, "mult", 1.0);
     P.n = (int)n; P.eps = eps;
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
     if (i8)
-        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 2, M, n, stream, P);
+        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 2, M, n, chain, stream, P);
     else
-        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 1, M, n, stream, P);
+        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 1, M, n, chain, stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -616,10 +631,11 @@ int gen_rad_join_add_scale_bf16(const RadArgs* a, RadStream stream) {
     P.s = (const uint16_t*)Sc->data;
     if (Y) { P.w3 = (const float*)Wn->data; P.y = (uint16_t*)Y->data; P.y_ld = ly; }
     P.n = (int)n; P.eps = eps;
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
     if (Y)
-        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, true, M, n, stream, P);
+        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, true, M, n, chain, stream, P);
     else
-        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, false, M, n, stream, P);
+        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, false, M, n, chain, stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
