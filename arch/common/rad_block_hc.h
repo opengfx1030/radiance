@@ -965,26 +965,29 @@ struct HcCastTgateAdd {
 
 /* Unified per-layer control-vector dispatcher (Project/Add + CAST v3 router/steering/gates). */
 struct HcProject {
-    rad_op          op = 0;          /* hc_project op for Project / Add modes */
-    const float*    dir = nullptr;
-    rad_buf         on = 0;
-    rad_buf         h = 0;
-    int64_t         n = 0, hc = 0, max_tok = 0;
-    int             ps = 0;
-    HcCastRoute     cast_route{};
-    HcTokenGateEval tgate_eval{};
-    HcTokenGatePid  tgate_pid{};
-    HcCastTgateAdd  cast_tgate_add{};
-    HcCastAdd       cast_add{};
-    HcTokenGateAdd  tgate_add{};
+    struct SubOp {
+        rad_op       op  = 0;
+        const float* dir = nullptr;
+    };
+    std::vector<SubOp> ops;          /* hc_project op(s) for Project / Add modes (rank >= 1) */
+    rad_buf            on = 0;
+    rad_buf            h = 0;
+    int64_t            n = 0, hc = 0, max_tok = 0;
+    int                ps = 0;
+    HcCastRoute        cast_route{};
+    HcTokenGateEval    tgate_eval{};
+    HcTokenGatePid     tgate_pid{};
+    HcCastTgateAdd     cast_tgate_add{};
+    HcCastAdd          cast_add{};
+    HcTokenGateAdd     tgate_add{};
 
     bool steered() const {
-        return op != 0 || cast_route.op != 0 || tgate_eval.op != 0 || tgate_pid.op != 0 ||
+        return !ops.empty() || cast_route.op != 0 || tgate_eval.op != 0 || tgate_pid.op != 0 ||
                cast_tgate_add.op != 0 || cast_add.op != 0 || tgate_add.op != 0;
     }
 
     static bool layer_active(const RadControlVector* cv, int64_t layer) {
-        if (!cv || layer <= 0 || layer >= cv->n_layers) return false;
+        if (!cv || layer < 0 || layer >= cv->n_layers) return false;
         if (cv->scales && cv->scales[(size_t) layer] != 0.0f) return true;
         if (cv->mode == RAD_CVEC_MODE_CAST && cv->cast_n_routes > 0 &&
             layer == cv->cast_router_layer)
@@ -998,7 +1001,10 @@ struct HcProject {
                                 const RadControlVector* cv) {
         if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
         if (!cv || (!cv->dir && !cv->tgate_tbl) || cv->n_layers <= 0) return 0;
-        if (cv->n_embd != g.n_embd) {
+        const bool valid_width = (cv->n_embd == g.n_embd) ||
+                                 (cv->n_embd > g.n_embd && (cv->n_embd % g.n_embd) == 0 &&
+                                  (cv->n_embd / g.n_embd) <= 8);
+        if (!valid_width) {
             fprintf(stderr, "radiance: %s: the control vector is %lld wide and this model's "
                             "residual streams are %lld; not steering it\n",
                     name, (long long) cv->n_embd, (long long) g.n_embd);
@@ -1024,7 +1030,7 @@ struct HcProject {
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
                 int64_t k = 0, rad_buf row_gates = 0) {
         if (!b || !mask || !stream || !cv || hc_streams < 1) return RAD_OK;
-        if (layer <= 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
+        if (layer < 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
 
         if (cv->mode == RAD_CVEC_MODE_CAST) {
             if (k != 0) return RAD_OK;
@@ -1057,38 +1063,58 @@ struct HcProject {
         }
 
         if (!cv->dir) return RAD_OK;
+        const bool widened = (hc_streams > 1 && !cv->per_stream &&
+                              cv->n_embd == g.n_embd * hc_streams);
+        if (!widened && cv->n_embd != g.n_embd) {
+            fprintf(stderr, "radiance: %s: control vector width %lld does not match residual "
+                            "width %lld (hc=%lld)\n",
+                    name, (long long) cv->n_embd, (long long) g.n_embd, (long long) hc_streams);
+            return RAD_E_INVAL;
+        }
         const int64_t rank = cv->rank > 0 ? cv->rank : 1;
-        const int64_t per  = cv->per_stream ? hc_streams : 1;
+        const int64_t eff_ps = (!widened && cv->per_stream) ? 1 : 0;
+        const int64_t per    = eff_ps ? hc_streams : 1;
         if (rank % per != 0) {
             fprintf(stderr, "radiance: %s: a per-stream control vector of %lld rows a layer does "
                             "not split into %lld streams\n",
                     name, (long long) rank, (long long) hc_streams);
             return RAD_E_INVAL;
         }
-        if (k < 0 || k >= rank / per) return RAD_OK;
+        const int64_t groups = rank / per;
+        if (k < 0 || k >= groups) return RAD_OK;
         const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
         if (scale == 0.0f) return RAD_OK;
 
-        n       = g.n_embd;
-        hc      = hc_streams;
+        n       = widened ? (g.n_embd * hc_streams) : g.n_embd;
+        hc      = widened ? 1 : hc_streams;
         max_tok = g.max_tok;
         on      = mask;
         h       = stream;
-        ps      = cv->per_stream ? 1 : 0;
-        dir     = cv->dir + (size_t) ((layer * rank) + (k * per)) * (size_t) n;
+        ps      = (int) eff_ps;
 
-        std::vector<RadParam> params = {
-            RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
-            RAD_F64("scale", (double) scale), RAD_STR("dtype", g.dtype)
-        };
-        if (ps) params.push_back(RAD_INT("vsep", n));
-        op = rw(b, rad_decl_op(b, "hc_project", params.data(), (int) params.size(), nullptr, 0),
-                {h, mask}, {h});
-        if (!op) {
-            fprintf(stderr, "radiance: %s: hc_project resolves to no kernel at n %lld, hc %lld -- "
-                            "this rank cannot serve the control vector\n",
-                    name, (long long) n, (long long) hc);
-            return RAD_E_INVAL;
+        /* When k == 0, declare all groups 0..groups-1 so rank-k GLP vectors project the entire
+         * subspace in one HcProject instance. */
+        const int64_t g_beg = k;
+        const int64_t g_end = (k == 0) ? groups : (k + 1);
+        for (int64_t gj = g_beg; gj < g_end; ++gj) {
+            std::vector<RadParam> params = {
+                RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_F64("scale", (double) scale), RAD_STR("dtype", g.dtype)
+            };
+            if (ps) params.push_back(RAD_INT("vsep", n));
+            const rad_op op_j = rw(b, rad_decl_op(b, "hc_project", params.data(),
+                                                  (int) params.size(), nullptr, 0),
+                                   {h, mask}, {h});
+            if (!op_j) {
+                fprintf(stderr, "radiance: %s: hc_project resolves to no kernel at n %lld, hc %lld -- "
+                                "this rank cannot serve the control vector\n",
+                        name, (long long) n, (long long) hc);
+                return RAD_E_INVAL;
+            }
+            SubOp so{};
+            so.op  = op_j;
+            so.dir = cv->dir + (size_t) ((layer * rank) + (gj * per)) * (size_t) n;
+            ops.push_back(so);
         }
         return RAD_OK;
     }
@@ -1102,19 +1128,21 @@ struct HcProject {
         cast_tgate_add.step(c_, batch, r0, rows);
         cast_add.step(c_, batch, r0, rows);
         tgate_add.step(c_, batch, r0, rows);
-        if (!op) return;
+        if (ops.empty()) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
-        if (batch->control_vector & 1) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, ps ? n * hc : n),
-                        praw(mask + r0, RAD_I32, rows));
-        }
-        if (batch->control_vector & 2) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, ps ? n * hc : n),
-                        praw(mask + max_tok + r0, RAD_I32, rows));
+        for (const SubOp& so : ops) {
+            if (batch->control_vector & 1) {
+                RAD_ISSUE_N(c_, so.op, rows,
+                            brow_slice(h, r0, rows, hc * n),
+                            praw(so.dir, RAD_F32, ps ? n * hc : n),
+                            praw(mask + r0, RAD_I32, rows));
+            }
+            if (batch->control_vector & 2) {
+                RAD_ISSUE_N(c_, so.op, rows,
+                            brow_slice(h, r0, rows, hc * n),
+                            praw(so.dir, RAD_F32, ps ? n * hc : n),
+                            praw(mask + max_tok + r0, RAD_I32, rows));
+            }
         }
     }
 };

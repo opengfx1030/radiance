@@ -59,14 +59,16 @@
 #include <arch/rad_block_dflash1.h>
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_mlp_q.h>
+#include <arch/rad_block_hc.h>
 
 namespace LLAMA_NS {
 
 using namespace rad::arch;
 
 struct Layer {
-    AttnQ attn;
-    MlpQ  mlp;
+    AttnQ     attn;
+    MlpQ      mlp;
+    HcProject proj{};
 };
 
 struct Model {
@@ -527,6 +529,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     MlpQ::Wire mw{};
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
 
+    const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
+
     /* Bind every logical layer (loop * n_phys + phys) to the full KV group so looped models
      * (Nanbeige4.3-3B: 22 physical x 2 loops = 44 KV slots) keep distinct caches per loop while
      * sharing the physical weights declared below. */
@@ -547,8 +552,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < m.n_phys; ++l) {
         Layer& lay = m.layers[(size_t)l];
         /* Residual fold and collective placement: rad_linear.h, layer_fold. */
-        const LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys,
-                                       m.n_loops == 1 && m.op_embed_ar != 0);
+        LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys,
+                                 m.n_loops == 1 && m.op_embed_ar != 0);
+        if (proj_on && ctx->cvec) {
+            if (l > 0 && HcProject::layer_active(ctx->cvec, l - 1)) {
+                f.mix_fold = false;
+                f.mix_ar_in = kArNone;
+            }
+            if (HcProject::layer_active(ctx->cvec, l))
+                f.mlp_ar_out = false;
+        }
 
         const char* pre = "model.layers";
         AttnQ::Src as{};
@@ -567,6 +580,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      proj_on, m.b_x, 1, 0, row_gates));
     }
 
     m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -680,6 +695,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             const int logical = (int)(loop * m.n_phys + (int64_t)li);
             m.layers[li].attn.step(c, batch, logical);
             m.layers[li].mlp.step(c, batch);
+            m.layers[li].proj.step(c, batch, 0, batch->n_tok);
             /* The tap, into its column slice. Runs on prefill and decode alike: the drafter
              * conditions on every committed token's residual stream. */
             for (int t = 0; t < m.n_taps; ++t) {
@@ -719,6 +735,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
+    out->control_vector_ok = 1;
     if (!meta->quant || !meta->quant[0]) {
         /* Chained launches pay on an IQ8R trunk with and without its drafter. */
         out->chain_pays = RAD_CHAIN_ALWAYS;

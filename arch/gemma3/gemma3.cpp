@@ -21,6 +21,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 #include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_hc.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -434,6 +435,7 @@ struct Layer {
      * the feed-forward's; 0 where none is declared. */
     rad_op     op_pf_gu = 0, op_pf_next = 0;
     rad_weight pf_gu_w = 0, pf_next_w = 0;
+    HcProject  proj{};
 };
 
 struct Model {
@@ -635,6 +637,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Gemma3Attn::Wire aw{}; aw.x = m.b_x; aw.h = m.b_h; aw.q = m.b_q; aw.k = m.b_k; aw.v = m.b_v; aw.attn = m.b_attn;
     Gemma3Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn;
 
+    const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
+
     m.layers.resize((size_t)g.n_layer);
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -644,13 +649,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, attn_scale));
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw));
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      proj_on, m.b_x, 1, 0, row_gates));
     }
 
     /* The fused junctions, used only when every one resolves and every linear a junction feeds
      * reads its int8 pair (see gemma4_bf16). */
-    // Not under calibration: the tap reads each linear's bf16 input, which the fused junctions
-    // never write.
-    if (g.n_layer > 0 && !calib_dir()) {
+    // Not under calibration or control vectors: the tap/projection reads each layer's bf16
+    // residual stream, which the fused junctions never write.
+    if (g.n_layer > 0 && !calib_dir() && !ctx->cvec) {
         bool ok = true;
         for (const Layer& lay : m.layers)
             ok = ok && (lay.attn.ln_q.quant || lay.attn.ln_q.i8g) && lay.attn.ln_k.shared_in &&
@@ -782,6 +789,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.mlp.step(c, batch, m.fuse, m.fuse && !last, ar);
         prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
         if (m.fuse && !last) l.j_ma.step(c, T, ar);
+        l.proj.step(c, batch, 0, T);
         tap(li);
     }
     /* With fused junctions the last layer's tail ran unfused (tail_fused false), so the stream is
@@ -836,6 +844,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * 0 without a drafter. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->control_vector_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);

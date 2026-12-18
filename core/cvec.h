@@ -190,6 +190,17 @@ struct ControlVector {
     CvecMode mode = CvecMode::Project;
     std::string path;
 
+    /* GLP (GGUF Layer Projection, weightle.ss) v1/v2 metadata & per-(layer, dir) scales. */
+    bool                 is_glp = false;
+    uint32_t             glp_spec_version = 0;   /* 0 for legacy non-GLP, 1..2 for GLP */
+    std::string          glp_base_model;
+    std::string          glp_content_sha256;
+    std::string          glp_contrast;
+    std::vector<float>   rank_scales;            /* [n_layers * rank] effective alpha_{L,j} */
+    std::vector<float>   layer_scales;           /* [n_layers] multiplier per layer (default 1.0) */
+    std::vector<float>   dir_scales;             /* [rank] multiplier per direction (default 1.0) */
+    std::vector<uint8_t> has_layer;              /* [n_layers] 1 if file carries directions for l */
+
     /* CAST sequence-latched routing (populated when mode == CvecMode::Cast && cast_n_routes > 0). */
     std::vector<float>       cast_router;
     std::vector<int32_t>     cast_rmap;

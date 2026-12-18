@@ -15,6 +15,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_q.h>
 #include <arch/rad_block_moe_q.h>
+#include <arch/rad_block_hc.h>
 #include "rad_abi_layout.h"
 
 #include <climits>
@@ -25,9 +26,10 @@ namespace gptoss {
 using namespace rad::arch;
 
 struct Layer {
-    bool  sliding = false;
-    AttnQ attn{};
-    MoeQ  moe{};
+    bool      sliding = false;
+    AttnQ     attn{};
+    MoeQ      moe{};
+    HcProject proj{};
 };
 
 struct Model {
@@ -249,6 +251,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      : "ar_rmsnorm_quant_fp8";
     const bool  ar_fold_ok = g.world != 2 || rad_op_declared(b, ar_norm_op);
 
+    const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
+
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer&      lay = m.layers[(size_t)l];
         lay.sliding     = is_sliding[(size_t)l] != 0;
@@ -276,6 +281,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             f.mix_ar_in = f.mlp_ar_in = kArNone;
             f.mix_ar_out = f.mlp_ar_out = false;
         }
+        if (proj_on && ctx->cvec) {
+            if (l > 0 && HcProject::layer_active(ctx->cvec, l - 1)) {
+                f.mix_fold = false;
+                f.mix_ar_in = kArNone;
+            }
+            if (HcProject::layer_active(ctx->cvec, l))
+                f.mlp_ar_out = false;
+        }
         if (plain_h) {
             lay.attn.ar_out_take = kArOutExact;
             lay.moe.ar_out_take  = kArOutExact;
@@ -295,6 +308,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.experts_down_bias    = nm.ckpt("%s.experts.down_proj_bias", mlp);
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, m.mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      proj_on, m.x, 1, 0, row_gates));
     }
 
     for (int64_t l = 0; l + 1 < g.n_layer; ++l)
@@ -342,6 +357,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     for (Layer& layer : m.layers) {
         layer.attn.step(c, batch);
         layer.moe.step(c, batch);
+        layer.proj.step(c, batch, 0, batch->n_tok);
     }
 
     RAD_ISSUE(c, m.final_rms, brows(m.x, batch->n_tok), RAD_W(m.final_norm),
@@ -359,6 +375,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
+    out->control_vector_ok = 1;
     return RAD_OK;
 }
 

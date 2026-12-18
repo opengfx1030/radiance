@@ -26,6 +26,7 @@
  * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
  * included; `num-speculative-tokens: 0` serves the model without the drafter. */
 #include <arch/rad_block_moe_q.h>
+#include <arch/rad_block_hc.h>
 #include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
 #include <rad_kv_fp8.h>
@@ -342,6 +343,7 @@ struct Layer {
     int tap_col = -1;
     /* A DSpark stage's context pass: its window key from the projected trunk rows. */
     rad_op d_kv = 0, d_kvf = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0;
+    HcProject proj{};
 };
 
 /* The DSpark block drafter (the checkpoint's mtp.0 .. mtp.{n-1}; official inference/model.py DSparkBlock,
@@ -504,6 +506,8 @@ struct Model {
      * columns left, and ekv's rows end in world * e_cols - (hc + 1) * D columns nothing reads.
      * Wider steps run the replicated projection. 0 at one rank. */
     int64_t e_cols = 0, e_n = 0;
+    const RadControlVector* cvec = nullptr;
+    rad_buf proj_on = 0, row_gates = 0;
     /* The trims declare applies (kTrim*, from step_trims, or RADIANCE_DS41_STEP_TRIM). */
     int trim = 0;
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
@@ -1605,15 +1609,17 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     if (!m.zero) {
         L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
         /* The previous layer's post_f writes h0 straight into this collapse unless an Engram
-         * block (above) rewrites h0 between them. */
-        if (l > 0 && !L.e_ids)
+         * block (above) rewrites h0 between them, or the previous layer's post_f is steered. */
+        const bool prev_post_steered = l > 0 && HcProject::layer_active(m.cvec, l - 1);
+        if (l > 0 && !L.e_ids && !prev_post_steered)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && ar_pcn_world(m))
+        if (l > 0 && !L.e_ids && !prev_post_steered && ar_pcn_world(m))
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
-    } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m)) {
+    } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m) &&
+               !HcProject::layer_active(m.cvec, l - 1)) {
         /* The fused form is a collective: every rank launches that kernel or none does. So three
          * ranks' attention-zero rank declares it too, with the attention norm's gain it otherwise
          * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
@@ -1933,6 +1939,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     }
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
+    if (m.cvec && m.proj_on)
+        DS_TRY(L.proj.declare(b, nm.f("blk.%d.proj", l), g, l, m.cvec, m.proj_on, m.h0, c.hc, 0,
+                              m.row_gates));
     return RAD_OK;
 }
 
@@ -2774,6 +2783,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.tok_map = op(b, "token_map", { RAD_RANGE("M", 1, T), RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
     }
+    m.cvec = ctx->cvec;
+    if (m.cvec) {
+        m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
+        m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
+    }
     m.layers.resize((size_t)c.n_layer);
     if (ctx->calib_dir && ctx->calib_dir[0]) {
         m.calib_lo = ctx->calib_layer_lo;
@@ -2791,8 +2805,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers[i].moe.ar_out_rows = kArPcnMaxRows;
         }
     }
-    m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
-                                   m.final_hidden);
+    if (!HcProject::layer_active(m.cvec, c.n_layer - 1))
+        m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
+                                       m.final_hidden);
     if (!m.pcn_fin)
         m.cn_fin = collapse_norm(b, m, T, m.final_gain, m.h0, m.pre_f, m.xcol, m.final_hidden);
     if (!m.pcn_fin && !m.cn_fin) {
@@ -3525,6 +3540,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         else
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
+        if (L.proj.steered()) L.proj.step(x, batch, 0, T);
     }
     if (m.pcn_fin) {
     } else if (m.cn_fin) {
@@ -3559,6 +3575,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
+    out->control_vector_ok = 1;
     /* Chained launches: the decode step's kernels have chained forms. libr4d chains the rows only
      * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
      * (rad_kernel_chain). */

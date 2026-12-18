@@ -4577,6 +4577,14 @@ std::string Engine::cvec_json() const {
             }
         }
         o["mode"]    = control_vector_mode_name(mode);
+        if (cvec_.is_glp) {
+            o["glp_spec_version"] = cvec_.glp_spec_version;
+            o["rank"]             = cvec_.rank;
+            if (!cvec_.glp_base_model.empty())
+                o["base_model"] = cvec_.glp_base_model;
+            if (!cvec_.glp_content_sha256.empty())
+                o["content_sha256"] = cvec_.glp_content_sha256;
+        }
         auto steer_mode_name = [](int32_t m) -> const char* {
             switch (m) {
                 case RAD_STEER_NORM_PRESERVING:   return "norm_preserving";

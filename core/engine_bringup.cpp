@@ -1308,9 +1308,13 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     ControlVector table;
     table.n_embd = meta_.n_embd;
     table.n_layers = meta_.n_layers;
-    table.first = 1;
+    table.first = (cv.is_glp && !base.empty() && base[0] != 0.0f) ? 0 : 1;
     table.last = (int)meta_.n_layers - 1;
     table.scales = base;
+    table.is_glp = cv.is_glp;
+    table.glp_spec_version = cv.glp_spec_version;
+    table.glp_base_model = cv.glp_base_model;
+    table.glp_content_sha256 = cv.glp_content_sha256;
     table.dir.assign((size_t)n * (size_t)slots->block_elems(), 0.0f);
     if (!file.empty()) {
         std::vector<float> rows;
@@ -1964,6 +1968,25 @@ int Engine::declare() {
                      default_on ? "ON" : "off");
             decide("control vectors", std::to_string(cvec_slots_->size()) + " slots",
                    "--control-vector-slots; uploads last until the model is unloaded");
+        } else if (cvec_.is_glp) {
+            std::string extra;
+            if (!cvec_.glp_base_model.empty())
+                extra += ", base=" + cvec_.glp_base_model;
+            if (!cvec_.glp_content_sha256.empty())
+                extra += ", sha256=" + cvec_.glp_content_sha256.substr(0, 12);
+            RAD_INFO("control vectors: %s (GLP v%u, mode=%s, rank=%lld%s): "
+                     "%lld directions of %lld, layers %d..%d, scale %.3f -- default %s%s",
+                     cvec_.path.c_str(), cvec_.glp_spec_version,
+                     control_vector_mode_name(cvec_.mode),
+                     (long long) cvec_.rank, extra.c_str(),
+                     (long long) cvec_.n_dirs,
+                     (long long) cvec_.n_embd, cvec_.first, cvec_.last, (double) cvec_.user_scale,
+                     default_on ? "ON" : "off",
+                     default_on ? " (--control-vector on; a request can still say false)"
+                                : " until a request asks for it (the dashboard's switch, or a request's "
+                                  "`control_vector` field)");
+            decide("control vectors", cvec_.path,
+                   "GLP projective steering vector; requests opt in");
         } else {
             RAD_INFO("control vectors: %s: %lld directions of %lld, layers %d..%d, scale %.3f -- "
                      "default %s%s",
