@@ -72,6 +72,7 @@ set(R2D_UNITS
   "r2d_attn_dense_bf16|"
   "r2d_attn_dense_f32|"
   "r2d_attn_dense_rope_h64|"
+  "r2d_attn_embed_h128_bf16|"
   "r2d_attn_embed_h64_bf16|"
   "r2d_attn_gen|"
   "r2d_attn_paged_gqa8|"

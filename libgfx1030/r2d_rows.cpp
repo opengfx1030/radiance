@@ -2215,7 +2215,7 @@ static const RadKernelInfo kKernels[] = {
 { "embed_attn_h64_bf16", "embed_attn", "attn", "One-pass fdot2 FlashAttention (three-pass fallback for unaligned strides)", "head_dim 64, pitched active rows; aligned path assumes BF16 values in FP16 range", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
   nullptr, nullptr, r2d_rad_embed_attn, r2d_nemotron_scratch },
-{ "embed_attn_h128_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 128, pitched active rows", "bf16",
+{ "embed_attn_h128_bf16", "embed_attn", "attn", "One-pass fdot2 FlashAttention (three-pass fallback for unaligned strides)", "head_dim 128, pitched active rows; aligned path assumes BF16 values in FP16 range", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn128), NOTUNE,
   nullptr, nullptr, r2d_rad_embed_attn, r2d_nemotron_scratch },
 /* ---------------------------------- the small model ops (r2d_model_bf16.hip) ----------------

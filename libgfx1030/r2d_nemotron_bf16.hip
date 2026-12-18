@@ -1,11 +1,12 @@
 /* Derived from libr4d/r4d_nemotron_bf16.hip by the libr2d rename transform (2026-11-17),
  * then ported to gfx1151; see libr2d/README.md. */
-// Model-local BF16 seams. The head_dim=128 path and the unaligned head_dim=64 fallback
-// recompute QK in three bounded passes: maximum, f32 denominator, then BF16 probabilities times
-// V. Aligned head_dim=64 instead takes the one-pass fdot2 FlashAttention path in
-// r2d_attn_embed_h64_bf16.hip: online softmax with FP16 probabilities/values and an unrounded
-// FP32 dot, so it is within vision-encoder tolerance of the eager path, not bit-identical to it.
-// Neither path uses a quadratic score buffer, allocation or host barrier.
+// Model-local BF16 seams. Unaligned head_dim=64/128 fallbacks recompute QK in three bounded
+// passes: maximum, f32 denominator, then BF16 probabilities times V. Aligned head_dim=64 and
+// head_dim=128 instead take the one-pass fdot2 FlashAttention paths in
+// r2d_attn_embed_h64_bf16.hip / r2d_attn_embed_h128_bf16.hip: online softmax with FP16
+// probabilities/values and an unrounded FP32 dot, so they are within vision-encoder tolerance
+// of the eager path, not bit-identical to it. No path uses a quadratic score buffer, allocation
+// or host barrier.
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_common.h"
@@ -177,6 +178,11 @@ extern "C" int r2d_embed_attn_h64_fdot2_launch(
     const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
     float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
     const int* valid, RadStream stream);
+extern "C" int r2d_embed_attn_h128_fdot2_launch(
+    const void* q, const void* k, const void* v, void* o,
+    const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
+    float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
+    const int* valid, RadStream stream);
 
 extern "C" int64_t r2d_nemotron_scratch(const RadArgs*) {
   return 4;
@@ -208,20 +214,22 @@ extern "C" int r2d_rad_embed_attn(const RadArgs* a, RadStream stream) {
                      (uint16_t*)o.data, (const int*)cu.data, cu.stride[0], (int)M, (int)H, (int)G, \
                      q.stride[0], k.stride[0], v.stride[0], o.stride[0], sc,                       \
                      (const int*)a->scratch)
-  if (D == 64) {
-    const uintptr_t ptr_align =
-        (uintptr_t)q.data | (uintptr_t)k.data | (uintptr_t)v.data | (uintptr_t)o.data;
-    const int64_t ld_align = q.stride[0] | k.stride[0] | v.stride[0] | o.stride[0];
-    if ((ptr_align & 15u) == 0 && (ld_align & 7) == 0) {
+  const uintptr_t ptr_align =
+      (uintptr_t)q.data | (uintptr_t)k.data | (uintptr_t)v.data | (uintptr_t)o.data;
+  const int64_t ld_align = q.stride[0] | k.stride[0] | v.stride[0] | o.stride[0];
+  if ((ptr_align & 15u) == 0 && (ld_align & 7) == 0) {
+    if (D == 64)
       return r2d_embed_attn_h64_fdot2_launch(
           q.data, k.data, v.data, o.data, (const int*)cu.data, cu.stride[0], (int)H, (int)G,
           (int)S, (int)limit, sc, q.stride[0], k.stride[0], v.stride[0], o.stride[0],
           (const int*)a->scratch, stream);
-    }
-    LAUNCH(64);
-  } else {
-    LAUNCH(128);
+    return r2d_embed_attn_h128_fdot2_launch(
+        q.data, k.data, v.data, o.data, (const int*)cu.data, cu.stride[0], (int)H, (int)G,
+        (int)S, (int)limit, sc, q.stride[0], k.stride[0], v.stride[0], o.stride[0],
+        (const int*)a->scratch, stream);
   }
+  if (D == 64) LAUNCH(64);
+  else LAUNCH(128);
 #undef LAUNCH
   return finish();
 }

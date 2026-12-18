@@ -39510,6 +39510,153 @@ static void embed_attn_h64_numeric(const Plugin& pl, const std::vector<int>& seg
     ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
 }
 
+static void embed_attn_h128_numeric(const Plugin& pl, const std::vector<int>& segs, int msl,
+                                    int heads, int gqa, bool fused = false, bool odd_pitch = false,
+                                    int cu_stride = 1, bool large_cancel = false,
+                                    std::vector<uint16_t>* out = nullptr) {
+    if (!sel("embed_attn_h128_bf16")) return;
+    std::string nm = "embed_attn_h128_bf16 numeric segs";
+    for (int s : segs) nm += " " + std::to_string(s);
+    nm += " msl " + std::to_string(msl) + " H=" + std::to_string(heads) + " G=" + std::to_string(gqa);
+    if (fused) nm += " fused";
+    if (odd_pitch) nm += " odd_pitch";
+    if (cu_stride != 1) nm += " cus=" + std::to_string(cu_stride);
+    if (large_cancel) nm += " large_cancel";
+    const RadKernelInfo* r = find(pl, "embed_attn_h128_bf16");
+    if (!r) { ok(nm.c_str(), false, "row absent"); return; }
+    const int hd = 128, kvh = heads / gqa;
+    std::vector<int> cu = { 0 };
+    for (int s : segs) cu.push_back(cu.back() + s);
+    const int64_t total = cu.back(), qw = (int64_t)heads * hd, kw = (int64_t)kvh * hd;
+    std::vector<uint16_t> hq((size_t)(total * qw)), hk((size_t)(total * kw)), hv((size_t)(total * kw));
+    for (int64_t t = 0; t < total; ++t) {
+        for (int64_t j = 0; j < qw; ++j)
+            hq[(size_t)(t * qw + j)] = h_to_bf16((float)(((t * 7 + j * 13) % 61) - 30) * 0.05f);
+        for (int64_t j = 0; j < kw; ++j) {
+            hk[(size_t)(t * kw + j)] = h_to_bf16((float)(((t * 11 + j * 5) % 53) - 26) * 0.05f);
+            hv[(size_t)(t * kw + j)] = h_to_bf16((float)(((t * 3 + j * 17) % 47) - 23) * 0.1f);
+        }
+        if (large_cancel) {
+            for (int h = 0; h < heads; ++h) {
+                hq[(size_t)(t * qw + h * hd + 0)] = h_to_bf16(500.0f);
+                hq[(size_t)(t * qw + h * hd + 1)] = h_to_bf16(-498.0f);
+            }
+            for (int h = 0; h < kvh; ++h) {
+                hk[(size_t)(t * kw + h * hd + 0)] = h_to_bf16(498.0f);
+                hk[(size_t)(t * kw + h * hd + 1)] = h_to_bf16(500.0f);
+            }
+        }
+    }
+    const int64_t q_ld = fused ? (qw + 2 * kw) : (odd_pitch ? qw + 5 : qw);
+    const int64_t k_ld = fused ? (qw + 2 * kw) : (odd_pitch ? kw + 3 : kw);
+    const int64_t v_ld = fused ? (qw + 2 * kw) : (odd_pitch ? kw + 7 : kw);
+    const int64_t o_ld = odd_pitch ? qw + 1 : qw;
+    std::vector<int> hcu((size_t)(cu.size() * cu_stride), -999);
+    for (size_t i = 0; i < cu.size(); ++i) hcu[i * (size_t)cu_stride] = cu[i];
+
+    std::vector<RadTensor> ts(5);
+    ts[0] = T(nullptr, RAD_BF16, { total, qw }); ts[0].stride[0] = q_ld;
+    ts[1] = T(nullptr, RAD_BF16, { total, kw }); ts[1].stride[0] = k_ld;
+    ts[2] = T(nullptr, RAD_BF16, { total, kw }); ts[2].stride[0] = v_ld;
+    ts[3] = T(nullptr, RAD_I32,  { (int64_t)cu.size() }); ts[3].stride[0] = cu_stride;
+    ts[4] = T(nullptr, RAD_BF16, { total, qw }); ts[4].stride[0] = o_ld;
+
+    void *dq = nullptr, *dk = nullptr, *dv = nullptr, *dcu = nullptr, *do_ = nullptr, *dscr = nullptr;
+    if (fused) {
+        std::vector<uint16_t> hf((size_t)(total * q_ld), 0);
+        for (int64_t t = 0; t < total; ++t) {
+            std::memcpy(&hf[(size_t)(t * q_ld)], &hq[(size_t)(t * qw)], (size_t)qw * 2);
+            std::memcpy(&hf[(size_t)(t * q_ld + qw)], &hk[(size_t)(t * kw)], (size_t)kw * 2);
+            std::memcpy(&hf[(size_t)(t * q_ld + qw + kw)], &hv[(size_t)(t * kw)], (size_t)kw * 2);
+        }
+        dq = dalloc(hf.size() * 2);
+        if (!dq) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+        st_memcpy(dq, hf.data(), hf.size() * 2, hipMemcpyHostToDevice);
+        ts[0].data = dq;
+        ts[1].data = (void*)((uint16_t*)dq + qw);
+        ts[2].data = (void*)((uint16_t*)dq + qw + kw);
+    } else {
+        auto upload_2d = [&](const std::vector<uint16_t>& src, int64_t w, int64_t ld) -> void* {
+            std::vector<uint16_t> buf((size_t)(total * ld), 0);
+            for (int64_t t = 0; t < total; ++t)
+                std::memcpy(&buf[(size_t)(t * ld)], &src[(size_t)(t * w)], (size_t)w * 2);
+            void* p = dalloc(buf.size() * 2);
+            if (p) st_memcpy(p, buf.data(), buf.size() * 2, hipMemcpyHostToDevice);
+            return p;
+        };
+        dq = upload_2d(hq, qw, q_ld);
+        dk = upload_2d(hk, kw, k_ld);
+        dv = upload_2d(hv, kw, v_ld);
+        ts[0].data = dq; ts[1].data = dk; ts[2].data = dv;
+    }
+    dcu = dalloc(hcu.size() * 4);
+    std::vector<uint16_t> ho_buf((size_t)(total * o_ld), 0x7fc1);
+    do_ = dalloc(ho_buf.size() * 2);
+    dscr = dalloc(64);
+    if (!ts[0].data || !ts[1].data || !ts[2].data || !dcu || !do_ || !dscr) {
+        ok(nm.c_str(), false, "hipMalloc failed"); return;
+    }
+    st_memcpy(dcu, hcu.data(), hcu.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(do_, ho_buf.data(), ho_buf.size() * 2, hipMemcpyHostToDevice);
+    ts[3].data = dcu; ts[4].data = do_;
+
+    std::vector<RadParam> ps = { PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
+                                 PI("causal", 0), PS("dtype", "bf16"), PI("max_seqlen", msl) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.scratch = dscr; a.scratch_bytes = 64; a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm.c_str(), false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(ho_buf.data(), do_, ho_buf.size() * 2, hipMemcpyDeviceToHost);
+    if (out) {
+        out->resize((size_t)(total * qw));
+        for (int64_t t = 0; t < total; ++t)
+            std::memcpy(&(*out)[(size_t)(t * qw)], &ho_buf[(size_t)(t * o_ld)], (size_t)qw * 2);
+    }
+    const double scale = 1.0 / std::sqrt((double)hd);
+    double num = 0, den = 0;
+    int64_t unwritten = 0;
+    std::vector<double> sc;
+    for (size_t g = 0; g + 1 < cu.size(); ++g)
+        for (int h = 0; h < heads; ++h) {
+            const int kh = h / gqa;
+            for (int qi = cu[g]; qi < cu[g + 1]; ++qi) {
+                sc.assign((size_t)(cu[g + 1] - cu[g]), 0.0);
+                double mx = -1e300;
+                for (int kj = cu[g]; kj < cu[g + 1]; ++kj) {
+                    double dot = 0;
+                    for (int c = 0; c < hd; ++c)
+                        dot += (double)h_bf16(hq[(size_t)(qi * qw + h * hd + c)]) *
+                               (double)h_bf16(hk[(size_t)(kj * kw + kh * hd + c)]);
+                    sc[(size_t)(kj - cu[g])] = dot * scale;
+                    mx = std::max(mx, dot * scale);
+                }
+                double l = 0;
+                for (double& x : sc) { x = std::exp(x - mx); l += x; }
+                for (int c = 0; c < hd; ++c) {
+                    double ref = 0;
+                    for (int kj = cu[g]; kj < cu[g + 1]; ++kj)
+                        ref += sc[(size_t)(kj - cu[g])] * (double)h_bf16(hv[(size_t)(kj * kw + kh * hd + c)]);
+                    ref /= l;
+                    const uint16_t gb = ho_buf[(size_t)(qi * o_ld + h * hd + c)];
+                    if (gb == 0x7fc1) { ++unwritten; continue; }
+                    const double got = (double)h_bf16(gb);
+                    num += (got - ref) * (got - ref);
+                    den += ref * ref;
+                }
+            }
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[96];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e, unwritten %lld", rel, (long long)unwritten);
+    ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
+}
+
 static void device_phase(const Plugin& pl) {
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n < 1) {
@@ -40092,6 +40239,33 @@ static void device_phase(const Plugin& pl) {
         int64_t diff = 0;
         for (size_t i = 0; i < std::min(o511.size(), o512.size()); ++i) diff += o511[i] != o512[i];
         ok("embed_attn_h64_bf16 max_seqlen 511 and 512 give the same bytes", same,
+           o511.empty() || o512.empty() ? std::string("a launch failed (see above)")
+                                        : std::to_string(diff) + " of " + std::to_string(o511.size()) +
+                                              " values differ");
+    }
+    if (sel("embed_attn_h128_bf16")) {
+        /* One-pass 4-thread-per-row fdot2 FlashAttention (small < 512, large >= 512),
+         * exact Nemotron-3.5 1B geometry (H=24, G=3), fused QKV, strided cu_seqlens,
+         * unaligned odd-pitch fallback, large cancelling coordinates, and 511/512 parity. */
+        embed_attn_h128_numeric(pl, { 37 }, 37, 6, 3);
+        embed_attn_h128_numeric(pl, { 1, 63, 64, 65 }, 65, 6, 3);
+        embed_attn_h128_numeric(pl, { 191, 192, 193 }, 512, 6, 3);
+        embed_attn_h128_numeric(pl, { 513, 129, 17 }, 600, 6, 3);
+        embed_attn_h128_numeric(pl, { 520, 65 }, 520, 24, 3, /*fused=*/true);
+        embed_attn_h128_numeric(pl, { 73, 19 }, 73, 6, 3, /*fused=*/false, /*odd_pitch=*/false, /*cu_stride=*/2);
+        embed_attn_h128_numeric(pl, { 37, 17 }, 37, 4, 2, /*fused=*/false, /*odd_pitch=*/true);
+        embed_attn_h128_numeric(pl, { 64, 129 }, 129, 4, 2, /*fused=*/true, /*odd_pitch=*/false, /*cu_stride=*/1,
+                                /*large_cancel=*/true);
+        /* Total tokens (600) exceed the 512 split so the host clamp (limit = min(M, msl))
+         * actually dispatches max_seqlen=511 to small and 512 to large. */
+        std::vector<uint16_t> o511, o512;
+        embed_attn_h128_numeric(pl, { 200, 200, 200 }, 511, 6, 3, false, false, 1, false, &o511);
+        embed_attn_h128_numeric(pl, { 200, 200, 200 }, 512, 6, 3, false, false, 1, false, &o512);
+        const bool same = !o511.empty() && o511.size() == o512.size() &&
+                          std::memcmp(o511.data(), o512.data(), o511.size() * 2) == 0;
+        int64_t diff = 0;
+        for (size_t i = 0; i < std::min(o511.size(), o512.size()); ++i) diff += o511[i] != o512[i];
+        ok("embed_attn_h128_bf16 max_seqlen 511 and 512 give the same bytes", same,
            o511.empty() || o512.empty() ? std::string("a launch failed (see above)")
                                         : std::to_string(diff) + " of " + std::to_string(o511.size()) +
                                               " values differ");
