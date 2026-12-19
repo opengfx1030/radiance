@@ -1,5 +1,7 @@
 // r2d_gemm_nt_f32.hip - gemm_nt_f32_bf16: the F32 routing and index gate projection.
-// C[M, N] f32 = X[M, K] bf16 @ W[N, K] f32^T, pitched rows on both sides.
+// C[M, N] f32 = X[M, K] bf16 @ W[N, K] f32^T, pitched rows on both sides. `w_dtype: bf16` (the
+// upstream compressor's form) is widened to f32 on load; the widening is lossless and the fmaf
+// order and fold are unchanged, so the result is bit-identical to the f32-weight path.
 //
 // The accumulation order is part of the row's contract (the selftest compares byte for byte
 // with the host arithmetic): lane l folds k = l, l + 32, ... with fmaf, then an xor butterfly
@@ -15,14 +17,16 @@
 namespace {
 
 __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restrict__ x,
-                                                         const float* __restrict__ w,
+                                                         const void* __restrict__ w,
                                                          float* __restrict__ y,
-                                                         int K, long ldx, long ldw, long ldy) {
+                                                         int K, long ldx, long ldw, long ldy,
+                                                         int wbf16) {
     const int m = (int)blockIdx.y;
     const int n = (int)blockIdx.x;
     const int lane = (int)threadIdx.x;
     const uint16_t* xr = x + (long)m * ldx;
-    const float* wr = w + (long)n * ldw;
+    const uint16_t* wr16 = (const uint16_t*)w + (long)n * ldw;
+    const float* wr32 = (const float*)w + (long)n * ldw;
     /* The same folds in the same order (k = lane, lane + 32, ...), with each run of kU loads
      * issued before its fmas: one load in flight a lane made the row's 72 steps (K 2304)
      * 72 memory latencies, 21.7 us for a router read of 1.2 MiB on the V620. */
@@ -34,13 +38,13 @@ __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restr
 #pragma unroll
         for (int u = 0; u < kU; ++u) {
             xv[u] = bf16_to_f32(xr[k + 32 * u]);
-            wv[u] = wr[k + 32 * u];
+            wv[u] = wbf16 ? bf16_to_f32(wr16[k + 32 * u]) : wr32[k + 32 * u];
         }
 #pragma unroll
         for (int u = 0; u < kU; ++u) acc = fmaf(xv[u], wv[u], acc);
     }
     for (; k < K; k += 32)
-        acc = fmaf(bf16_to_f32(xr[k]), wr[k], acc);
+        acc = fmaf(bf16_to_f32(xr[k]), wbf16 ? bf16_to_f32(wr16[k]) : wr32[k], acc);
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
     if (lane == 0) y[(long)m * ldy + n] = acc;
@@ -50,10 +54,11 @@ __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restr
  * Each wave owns 4x8 outputs and steps k = lane, lane+32, ... via LDS, matching the exact
  * per-lane fmaf order and xor butterfly of gemm_nt_f32_kernel so results are byte-identical. */
 __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* __restrict__ x,
-                                                                const float* __restrict__ w,
+                                                                const void* __restrict__ w,
                                                                 float* __restrict__ y,
                                                                 int M, int N, int K,
-                                                                long ldx, long ldw, long ldy) {
+                                                                long ldx, long ldw, long ldy,
+                                                                int wbf16) {
     __shared__ float sx[16][64];
     __shared__ float sw[16][64];
 
@@ -69,7 +74,8 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
     const bool x_in = m0 + lr < M;
     const bool w_in = n0 + lr < N;
     const uint16_t* xr = x + (long)(m0 + lr) * ldx;
-    const float*    wr = w + (long)(n0 + lr) * ldw;
+    const uint16_t* wr16 = (const uint16_t*)w + (long)(n0 + lr) * ldw;
+    const float*    wr32 = (const float*)w + (long)(n0 + lr) * ldw;
 
     float acc[4][8] = {};
 
@@ -81,9 +87,10 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
                 for (int u = 0; u < 4; ++u) sx[lr][lc + u] = bf16_to_f32(xp[u]);
             }
             if (w_in) {
-                const float* wp = wr + k0 + lc;
+                const uint16_t* wp16 = wr16 + k0 + lc;
+                const float* wp32 = wr32 + k0 + lc;
                 #pragma unroll
-                for (int u = 0; u < 4; ++u) sw[lr][lc + u] = wp[u];
+                for (int u = 0; u < 4; ++u) sw[lr][lc + u] = wbf16 ? bf16_to_f32(wp16[u]) : wp32[u];
             }
             __syncthreads();
             #pragma unroll
@@ -107,10 +114,12 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
                     if (k0 + lc + u < K) sx[lr][lc + u] = bf16_to_f32(xp[u]);
             }
             if (w_in) {
-                const float* wp = wr + k0 + lc;
+                const uint16_t* wp16 = wr16 + k0 + lc;
+                const float* wp32 = wr32 + k0 + lc;
                 #pragma unroll
                 for (int u = 0; u < 4; ++u)
-                    if (k0 + lc + u < K) sw[lr][lc + u] = wp[u];
+                    if (k0 + lc + u < K)
+                        sw[lr][lc + u] = wbf16 ? bf16_to_f32(wp16[u]) : wp32[u];
             }
             __syncthreads();
             for (int step = 0; step < 2; ++step) {
@@ -152,10 +161,13 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
     const RadTensor* W = r2d_opt(a, 1);
     const RadTensor* Y = r2d_opt(a, 2);
     if (!X || !W || !Y) return R2D_NO(RAD_E_INVAL);
-    // `w_dtype` bf16 (libr4d's bf16-weight form) is not served here; f32, the default, is.
-    if (const char* wd = r2d_gets(a, "w_dtype"))
-        if (std::strcmp(wd, "f32") != 0) return R2D_NO(RAD_E_UNSUPPORTED);
-    if (X->dtype != RAD_BF16 || W->dtype != RAD_F32 || Y->dtype != RAD_F32)
+    // `w_dtype` f32 (the default) or bf16 (upstream's compressor form). A bf16 weight is widened
+    // to f32 on load, which is lossless and keeps the same per-lane fmaf order and fold.
+    const char* wd = r2d_gets(a, "w_dtype");
+    const bool wbf16 = wd && std::strcmp(wd, "bf16") == 0;
+    if (wd && *wd && std::strcmp(wd, "f32") != 0 && !wbf16) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (X->dtype != RAD_BF16 || Y->dtype != RAD_F32 ||
+        (wbf16 ? W->dtype != RAD_BF16 : W->dtype != RAD_F32))
         return R2D_NO(RAD_E_DTYPE);
     const char* dt = r2d_gets(a, "dtype");
     if (dt && *dt && std::strcmp(dt, "bf16")) return R2D_NO(RAD_E_DTYPE);
@@ -175,13 +187,13 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
     if (M >= 8 && N >= 8 && K <= 0x7fffffffll) {
         dim3 grid((unsigned)((N + 15) / 16), (unsigned)((M + 15) / 16));
         hipLaunchKernelGGL((gemm_nt_f32_tiled_kernel), grid, 256, 0, (hipStream_t)stream,
-            (const uint16_t*)r2d_p(X), (const float*)r2d_p(W), (float*)r2d_p(Y),
-            (int)M, (int)N, (int)K, ldx, ldw, ldy);
+            (const uint16_t*)r2d_p(X), (const void*)r2d_p(W), (float*)r2d_p(Y),
+            (int)M, (int)N, (int)K, ldx, ldw, ldy, wbf16 ? 1 : 0);
     } else {
         dim3 grid((unsigned)N, (unsigned)M);
         hipLaunchKernelGGL((gemm_nt_f32_kernel), grid, 32, 0, (hipStream_t)stream,
-            (const uint16_t*)r2d_p(X), (const float*)r2d_p(W), (float*)r2d_p(Y),
-            (int)K, ldx, ldw, ldy);
+            (const uint16_t*)r2d_p(X), (const void*)r2d_p(W), (float*)r2d_p(Y),
+            (int)K, ldx, ldw, ldy, wbf16 ? 1 : 0);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
