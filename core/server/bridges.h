@@ -910,6 +910,28 @@ private:
     const VocabView* v_;
 };
 
+/* Single-grid picture families whose Processor::image output is a pure function of the
+ * compressed bytes, max_pixels, and (for Gemma 4) image_tokens. Kept explicit so a future
+ * family with another input or multi-view mode cannot silently share a pre-decode cache key. */
+inline bool vision_file_cache_family(mm::Family family) {
+    switch (family) {
+    case mm::Family::QwenVL:
+    case mm::Family::DeepSeek41:
+    case mm::Family::Gemma4:
+    case mm::Family::Pixtral:
+    case mm::Family::Glm5Next:
+    case mm::Family::Radio:
+    case mm::Family::MuseGlimmer:
+    case mm::Family::HyV4Flash:
+    case mm::Family::Inkling2:
+        return true;
+    case mm::Family::Lfm2:
+    case mm::Family::UnlimitedOcr:
+        return false;
+    }
+    return false;
+}
+
 /* Media, through the container's processor (core/mm). Present only when the program declares an
  * encoder; `accepts` follows the modalities that encoder serves, so e.g. video against an
  * image-only tower is refused with a reason instead of processed into unencodable patches. */
@@ -941,8 +963,7 @@ public:
          * multi-view modes, and unsupported token budgets fall through to Processor::image()'s
          * validation and rejection paths. */
         const auto family = p_->config().family;
-        const bool early = cache_ && !bytes.empty() &&
-                           family != mm::Family::UnlimitedOcr && family != mm::Family::Lfm2 &&
+        const bool early = cache_ && !bytes.empty() && vision_file_cache_family(family) &&
                            mode.kind == mm::ImageMode::Default &&
                            (!opts.image_tokens || family == mm::Family::Gemma4);
         const int32_t eff_tokens =

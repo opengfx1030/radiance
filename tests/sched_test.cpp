@@ -13110,7 +13110,7 @@ TEST(vision_cache_bypasses_disabled_oversize_adapter_embed_aux_and_multiseg) {
 }
 
 TEST(vision_file_lookup_restores_qwenvl_png_stages_exact_rows_and_promotes_aliases) {
-    if (!mm::decoder_available()) return;
+    if (!mm::decoder_available()) SKIP("no media decoder in this build");
     mm::VisionConfig c;
     c.family = mm::Family::QwenVL;
     c.patch = 16; c.temporal = 2; c.merge = 2;
@@ -13263,7 +13263,7 @@ TEST(vision_file_lookup_restores_qwenvl_png_stages_exact_rows_and_promotes_alias
 }
 
 TEST(vision_file_lookup_isolates_hash_collision_max_pixels_and_gemma4_tokens) {
-    if (!mm::decoder_available()) return;
+    if (!mm::decoder_available()) SKIP("no media decoder in this build");
     mm::VisionConfig c;
     c.family = mm::Family::Gemma4;
     c.patch = 16; c.temporal = 1; c.merge = 2;
@@ -13336,7 +13336,7 @@ TEST(vision_file_lookup_isolates_hash_collision_max_pixels_and_gemma4_tokens) {
 }
 
 TEST(vision_file_lookup_restores_deepseek_typed_span) {
-    if (!mm::decoder_available()) return;
+    if (!mm::decoder_available()) SKIP("no media decoder in this build");
     mm::VisionConfig c;
     c.family = mm::Family::DeepSeek41;
     c.patch = 14; c.temporal = 1; c.merge = 3;
@@ -13400,4 +13400,58 @@ TEST(vision_file_lookup_restores_deepseek_typed_span) {
     REQUIRE(b2 && b2->n_mm_rows == warm->n_rows());
     CHECK(std::memcmp(b2->mm_embd, reference.data(), reference.size() * sizeof(uint16_t)) == 0);
     f.commit_plain();
+}
+
+
+TEST(vision_file_cache_family_allowlist_is_explicit) {
+    using mm::Family;
+    for (Family f : {Family::QwenVL, Family::DeepSeek41, Family::Gemma4, Family::Pixtral,
+                     Family::Glm5Next, Family::Radio, Family::MuseGlimmer, Family::HyV4Flash,
+                     Family::Inkling2})
+        CHECK(server::vision_file_cache_family(f));
+    CHECK(!server::vision_file_cache_family(Family::Lfm2));
+    CHECK(!server::vision_file_cache_family(Family::UnlimitedOcr));
+}
+
+TEST(item_clone_span_preserves_single_grid_metadata_and_isolates_request_state) {
+    auto src = std::make_shared<mm::Item>();
+    src->kind = mm::Kind::Image;
+    src->grid_t = 1; src->grid_h = 12; src->grid_w = 20;
+    src->n_patch = 17; src->patch_dim = 1176;
+    src->n_seg = 1; src->seg_rows = 30; src->rows_h = 6; src->rows_w = 10;
+    src->rope_1d = true; src->patch_raster = true;
+    src->seg_prefix = 2; src->prefix_at_origin = true;
+    src->expand = { 10, 11, 12, 13 };
+    src->seg_at = { 1 };
+    src->row_tokens = { 1, 2, 3 };
+    src->types = { 4, 5, 6 };
+    src->key_hi = 0x1122334455667788ull; src->key_lo = 0x99aabbccddeeff00ull;
+    src->shared_rows = std::make_shared<const std::vector<uint16_t>>(std::vector<uint16_t>{ 7, 8, 9 });
+    src->encoded = true; src->queued = true; src->cancelled = true; src->seg_done = 1;
+
+    auto dst = src->clone_span();
+    CHECK(dst != nullptr && dst.get() != src.get());
+    CHECK(dst->kind == src->kind);
+    CHECK_EQ(dst->grid_t, src->grid_t);
+    CHECK_EQ(dst->grid_h, src->grid_h);
+    CHECK_EQ(dst->grid_w, src->grid_w);
+    CHECK_EQ(dst->n_patch, src->n_patch);
+    CHECK_EQ(dst->patch_dim, src->patch_dim);
+    CHECK_EQ(dst->n_seg, src->n_seg);
+    CHECK_EQ(dst->seg_rows, src->seg_rows);
+    CHECK_EQ(dst->rows_h, src->rows_h);
+    CHECK_EQ(dst->rows_w, src->rows_w);
+    CHECK(dst->rope_1d == src->rope_1d);
+    CHECK(dst->patch_raster == src->patch_raster);
+    CHECK_EQ(dst->seg_prefix, src->seg_prefix);
+    CHECK(dst->prefix_at_origin == src->prefix_at_origin);
+    CHECK(dst->expand == src->expand && dst->seg_at == src->seg_at);
+    CHECK(dst->row_tokens == src->row_tokens && dst->types == src->types);
+    CHECK(dst->key_hi == src->key_hi && dst->key_lo == src->key_lo);
+    CHECK(dst->shared_rows == src->shared_rows);
+    CHECK(dst->encoded && dst->seg_done == dst->n_seg);
+    CHECK(!dst->queued && !dst->cancelled && !dst->source);
+    src->cancelled = false;
+    dst->cancelled = true;
+    CHECK(!src->cancelled);
 }

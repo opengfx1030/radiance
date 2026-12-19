@@ -3638,30 +3638,34 @@ std::shared_ptr<mm::Item> Scheduler::find_image(const std::vector<uint8_t>& byte
     if (cfg_.vision_cache_mib <= 0 || !cfg_.prefix_cache) return {};
     std::unique_lock<std::mutex> lock(mu_);
     expire_vision_locked();
-    std::shared_ptr<const mm::Item::ImageFile> file;
+    /* Collect every metadata match, not only the first: a hash collision with different bytes
+     * must not hide a later entry whose bytes do match. Usually there is one candidate. */
+    std::vector<std::shared_ptr<const mm::Item::ImageFile>> candidates;
     for (const auto& row : vision_rows_) {
         if (row.file && row.file->hash == hash && row.file->max_pixels == max_pixels &&
-            row.file->image_tokens == image_tokens && row.file->bytes.size() == bytes.size()) {
-            file = row.file;
-            break;
-        }
+            row.file->image_tokens == image_tokens && row.file->bytes.size() == bytes.size())
+            candidates.push_back(row.file);
     }
+    if (candidates.empty()) {
+        ++m_.vision_file_misses;
+        return {};
+    }
+    lock.unlock();
+    std::shared_ptr<const mm::Item::ImageFile> file;
+    for (const auto& candidate : candidates)
+        if (candidate->bytes == bytes) { file = candidate; break; }
+    lock.lock();
+    expire_vision_locked();
     if (file) {
-        lock.unlock();
-        const bool match = file->bytes == bytes;
-        lock.lock();
-        expire_vision_locked();
-        if (match) {
-            for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
-                if (pos->file != file) continue;
-                auto span = pos->span;
-                pos->used_us = mono_us();
-                vision_rows_.splice(vision_rows_.begin(), vision_rows_, pos);
-                ++m_.vision_cache_hits;
-                ++m_.vision_file_hits;
-                lock.unlock();
-                return span->clone_span();
-            }
+        for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
+            if (pos->file != file) continue;
+            auto span = pos->span;
+            pos->used_us = mono_us();
+            vision_rows_.splice(vision_rows_.begin(), vision_rows_, pos);
+            ++m_.vision_cache_hits;
+            ++m_.vision_file_hits;
+            lock.unlock();
+            return span->clone_span();
         }
     }
     ++m_.vision_file_misses;
