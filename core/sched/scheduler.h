@@ -962,6 +962,9 @@ private:
     };
     std::list<VisionEntry> vision_rows_;
     size_t vision_bytes_ = 0;
+    bool vision_cache_enabled() const {
+        return cfg_.vision_cache_mib > 0 && !cfg_.kld() && !cfg_.calib();
+    }
     void reuse_vision(mm::Item& it, bool alias_only = false);
     /* Are the items this request's prefill will read encoded -- every one at or past
      * SchedReq::media_from? The ones that are not are queued for the encoder. */
