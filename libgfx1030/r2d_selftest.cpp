@@ -40081,10 +40081,12 @@ static void device_phase(const Plugin& pl) {
         embed_attn_h64_numeric(pl, { 37, 17 }, 37, 4, 2, /*fused=*/false, /*odd_pitch=*/true);
         embed_attn_h64_numeric(pl, { 64, 129 }, 129, 2, 1, /*fused=*/true, /*odd_pitch=*/false, /*cu_stride=*/1,
                                /*large_cancel=*/true);
-        /* Small (max_seqlen 511) and large (max_seqlen 512) instantiations must agree bit for bit. */
+        /* Small (max_seqlen 511) and large (max_seqlen 512) instantiations must agree bit for
+         * bit. Total tokens must exceed the 512 split so the host clamp (limit = min(M, msl))
+         * does not map both calls to the small kernel. */
         std::vector<uint16_t> o511, o512;
-        embed_attn_h64_numeric(pl, { 200, 129, 64 }, 511, 2, 1, false, false, 1, false, &o511);
-        embed_attn_h64_numeric(pl, { 200, 129, 64 }, 512, 2, 1, false, false, 1, false, &o512);
+        embed_attn_h64_numeric(pl, { 200, 200, 200 }, 511, 2, 1, false, false, 1, false, &o511);
+        embed_attn_h64_numeric(pl, { 200, 200, 200 }, 512, 2, 1, false, false, 1, false, &o512);
         const bool same = !o511.empty() && o511.size() == o512.size() &&
                           std::memcmp(o511.data(), o512.data(), o511.size() * 2) == 0;
         int64_t diff = 0;

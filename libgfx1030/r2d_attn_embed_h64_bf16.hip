@@ -7,13 +7,20 @@
 //
 // Each (even, odd) thread pair shares a 64-dim query row (32 dims / 16 fp16x2 dwords each)
 // and exchanges one scalar __shfl_xor(sum, 1) per key and row. K and V are staged in
-// double-buffered LDS (TILE_K = 16: sK[2][16][32] + sV[2][8][64] = 8,192 B total).
+// double-buffered LDS (TILE_K = 16: sK[2][16][32] + sV[2][8][64] = 8,192 B total). Each tile
+// reads 128 16-byte K pieces and 128 V pieces (one of each per thread at NWARPS=4, two at
+// NWARPS=2), pairing adjacent keys with __shfl_xor(..., 8) for packed fp16x2 V dwords.
 //
 // Precision note: Q and K are converted BF16 -> FP16 WITHOUT pre-folding `scale * log2(e)`.
-// Because BF16 has 7 mantissa bits and FP16 has 10, every BF16 value in FP16 range converts
-// bit-exact to FP16, v_dot2c_f32_f16 accumulates products in full IEEE FP32, and `scale_log2e`
-// is applied once in FP32 after the dot reduction — avoiding the Q-scaling rounding error on
-// large cancelling coordinates (such as Pixtral's learned large head coordinates).
+// Because BF16 has 7 mantissa bits and FP16 has 10, BF16 values inside the FP16 normal range
+// convert bit-exact to FP16, v_dot2c_f32_f16 accumulates products in full IEEE FP32, and
+// `scale_log2e` is applied once in FP32 after the dot reduction — avoiding the Q-scaling
+// rounding error on large cancelling coordinates (such as Pixtral's learned large head
+// coordinates). This path assumes BF16 Q/K/V values fit the FP16 normal range (as the
+// vision-encoder activations/coordinates it serves do); out-of-range BF16 values overflow or
+// underflow here, while the unaligned three-pass BF16 fallback preserves full BF16 range.
+// This one-pass online-softmax path is within vision-encoder tolerance of that eager fallback,
+// not bit-identical to it.
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_common.h"

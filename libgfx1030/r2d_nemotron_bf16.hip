@@ -1,8 +1,11 @@
 /* Derived from libr4d/r4d_nemotron_bf16.hip by the libr2d rename transform (2026-11-17),
  * then ported to gfx1151; see libr2d/README.md. */
-// Model-local BF16 seams. Attention recomputes QK in three bounded passes: maximum, f32
-// denominator, then BF16 probabilities times V. Online rescaling would round unnormalised P
-// and change this op's eager contract. No quadratic score buffer, allocation or host barrier.
+// Model-local BF16 seams. The head_dim=128 path and the unaligned head_dim=64 fallback
+// recompute QK in three bounded passes: maximum, f32 denominator, then BF16 probabilities times
+// V. Aligned head_dim=64 instead takes the one-pass fdot2 FlashAttention path in
+// r2d_attn_embed_h64_bf16.hip: online softmax with FP16 probabilities/values and an unrounded
+// FP32 dot, so it is within vision-encoder tolerance of the eager path, not bit-identical to it.
+// Neither path uses a quadratic score buffer, allocation or host barrier.
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_common.h"
