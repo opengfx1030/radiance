@@ -623,9 +623,10 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
  * gather is 32 bytes at the un-split offset. V goes transposed ([dim][key], 48-byte rows) because
  * P.V reduces over keys; two keys are packed per dword so a gfx1151 A fragment is eight dwords of
  * sixteen keys in order, and the dword index is rotated per lane group so a wave's 32 writes hit 32
- * banks (head_dim 512 with an 8-bit cache instead pads the tile by 32 bytes every 8 dim rows: see
- * VH in attn_wmma_kernel). An fp8 cache is widened on load (exact). Keys outside the range or in
- * a missing block are written as zeros, since 0 * NaN from a recycled slot is still NaN.
+ * banks (head_dim 512 and 256 with an 8-bit cache instead pad the tile by 32 bytes every 8 dim
+ * rows: see VH in attn_wmma_kernel). An fp8 cache is widened on load (exact). Keys outside the
+ * range or in a missing block are written as zeros, since 0 * NaN from a recycled slot is still
+ * NaN.
  *
  * P and V in f16, Q and K in bf16: bf16 P leaves up to 2^-9 |v| error per output (up to 0.25% of the
  * V range against f64, 4x the scalar kernel), while f16 runs at the same rate with 11 bits. bf16 V
@@ -715,14 +716,18 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
     /* bytes of one key's slot: K then V, and at KV8 2 the token's two f16 scales, which make a
      * slot's 16-byte loads start on a 4-byte boundary */
     constexpr int SLOT = 2 * HD * ESZ + (KV8 == 2 ? 4 : 0);
+    /* head_dim 256 and 512 take the read-aheads below (PF) and, with an 8-bit cache, the LDS
+     * layouts (VH, SH, SHV); the narrower heads keep the plain ones */
+    constexpr bool WIDE = HD >= 256;
     constexpr int CW = 16 / ESZ;                  /* cache elements one 16-byte load carries */
     constexpr int NCH = HD / CW;                  /* such chunks a head */
     constexpr int NKI = 16 * NCH;                 /* K items a tile: (key, chunk) */
-    /* Head_dim 512 with a 1-byte cache: a V item is half a chunk, so all 512 threads stage V
-     * (not half of them), and the V^T tile gets VPAD bytes after every 8 dim rows instead of
-     * the per-lane row rotation: a wave's four (chunk, half) groups then start 8 banks apart
-     * and every lane writes its elements in order, with no lane-dependent select. */
-    constexpr bool VH = HD == 512 && KV8 != 0;
+    /* Head_dim 512 and 256 with a 1-byte cache: a V item is half a chunk, so twice the threads
+     * stage V (all 512 at head_dim 512, half at 256), and the V^T tile gets VPAD bytes after every
+     * 8 dim rows instead of the per-lane row rotation: a wave's four (chunk, half) groups then
+     * start 8 banks apart and every lane writes its elements in order, with no lane-dependent
+     * select. */
+    constexpr bool VH = WIDE && KV8 != 0;
     constexpr int VPAD = VH ? 32 : 0;
     constexpr int NVI = (VH ? 16 : 8) * NCH;      /* V items a tile: (key pair, chunk[, half]) */
     constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
@@ -997,12 +1002,12 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
             /* One accumulator: a second hides the chain latency but costs 12 VGPRs, and the extra
              * waves hide latency better than the shorter chain does. */
             /* SH: each lane reads the A row wmma_f16_sh broadcasts from it */
-            constexpr bool SH = HD == 512 && KV8 != 0;
+            constexpr bool SH = WIDE && KV8 != 0;
             const int an = SH ? 2 * (n & 7) + h : n;
             const unsigned char* ka = kb + an * KS + sl * G::DQ * 2;
-            /* head_dim 512: the next A fragment is read before this WMMA, so its LDS latency
-             * hides behind the current WMMA's 64 dot2c instead of stalling the wave */
-            constexpr bool PF = HD == 512;
+            /* head_dim 256 and 512: the next A fragment is read before this WMMA, so its LDS
+             * latency hides behind the current WMMA's 64 dot2c instead of stalling the wave */
+            constexpr bool PF = WIDE;
             uint4 c0 = *(const uint4*)ka, c1 = *(const uint4*)(ka + 16);
 #pragma unroll
             for (int kc = 0; kc < NKS; ++kc) {
@@ -1063,9 +1068,14 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         /* ---- online softmax, row n: eight keys here, eight in lane ^ 16. Element e is key
          * 2*e + h on gfx1151 (r2d_dt16.h), the two halves covering a tile between them. */
         float sv[8], mx = -__builtin_inff();
-        /* A tile wholly inside [lo, hi) and, causal, at or before the block's first position
-         * (every row's pos >= qbase) is visible to every valid row: the same scores, unmasked. */
-        const bool interior = window <= 0 && k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase);
+        /* A tile wholly inside [lo, hi), causal at or before the block's first position (every
+         * row's pos >= qbase) and, with a window, inside every row's window is visible to every
+         * valid row: the same scores, unmasked. Inside the window: pos - kk <= plast - k0 < window
+         * for every row and key and, two-sided without `ahead`, kk - pos <= k0 + 15 - qbase <
+         * window -- the two terms of the mask below. */
+        const bool interior = k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase) &&
+                              (window <= 0 || (k0 + window > plast &&
+                                               (causal || A.ahead || k0 + 15 < qbase + window)));
         if (interior) {
             const bool vis = rval && tok;
 #pragma unroll
@@ -1131,7 +1141,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         const WP::frag pf = WP::mk(pw16);
 
         /* ---- O^T += V^T * P^T in f16: A = V^T rows (dim n of the chunk), the sixteen keys */
-        constexpr bool SHV = HD == 512 && KV8 != 0;  /* A rows pre-shifted, as K's */
+        constexpr bool SHV = WIDE && KV8 != 0;  /* A rows pre-shifted, as K's */
         const int vd = sl * G::DQ + (SHV ? 2 * (n & 7) + h : n);
         const unsigned char* va = vb + vd * VS + (vd >> 3) * VPAD;
         constexpr int VMC = 16 * VS + 2 * VPAD;      /* bytes between 16-dim runs of V^T */
@@ -1143,7 +1153,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
 #pragma unroll
                 for (int mc = 0; mc < NKS; ++mc) oacc[mc] *= corr;
             }
-            constexpr bool PF = HD == 512;               /* as the S^T loop: read ahead */
+            constexpr bool PF = WIDE;                    /* as the S^T loop: read ahead */
             uint4 c0 = *(const uint4*)va, c1 = *(const uint4*)(va + 16);
 #pragma unroll
             for (int mc = 0; mc < NKS; ++mc) {
