@@ -195,13 +195,20 @@ struct ControlVector {
     uint32_t             glp_spec_version = 0;   /* 0 for legacy non-GLP, 1..4 for GLP */
     std::string          glp_base_model;
     std::string          glp_content_sha256;
+    std::string          glp_probe_sha256;
     std::string          glp_contrast;
     std::string          glp_derived_at;
     int                  glp_hook_point   = RAD_GLP_HOOK_POST_LAYER;
     int                  glp_clamp        = RAD_GLP_CLAMP_NONE;
     int                  glp_stream_conv  = RAD_GLP_STREAM_SINGLE;
     float                glp_clamp_tau    = 0.0f;
+    bool                 has_glp_probes   = false;
+    bool                 has_glp_biases   = false;
+    bool                 has_glp_layer_taus = false;
     std::vector<float>   rank_scales;            /* [n_layers * rank] effective alpha_{L,j} */
+    std::vector<float>   probes;                 /* [n_layers * rank * dir_width] oblique read probes */
+    std::vector<float>   biases;                 /* [n_layers * rank] affine reference biases */
+    std::vector<float>   glp_layer_taus;         /* [n_layers] per-layer clamp threshold overrides */
     std::vector<float>   layer_scales;           /* [n_layers] multiplier per layer (default 1.0) */
     std::vector<float>   dir_scales;             /* [rank] multiplier per direction (default 1.0) */
     std::vector<uint8_t> has_layer;              /* [n_layers] 1 if file carries directions for l */

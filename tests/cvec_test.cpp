@@ -1832,7 +1832,7 @@ TEST(glp_v1_fail_closed_checks) {
     /* Unsupported glp.spec_version -> fail closed. */
     {
         GgufWriter w = base_glp();
-        w.uints[0].second = 4;
+        w.uints[0].second = 5;
         const Loaded l = load(w, n, 4, "glp-bad-ver.gguf");
         CHECK(l.rc < 0);
     }
@@ -2253,6 +2253,206 @@ TEST(glp_v3_hc_fold_pre_engram_and_site_gating) {
     REQUIRE_OK(p_l.rc);
     REQUIRE_OK(f_l.rc);
     CHECK(rad::control_vector_salt(p_l.cv) != rad::control_vector_salt(f_l.cv));
+}
+
+TEST(glp_v4_clamp_stream_conv_oblique_probes_biases_and_salt) {
+    const int64_t n = 16;
+    auto ortho2 = [&](int seed) {
+        std::vector<std::vector<float>> b(2, std::vector<float>((size_t) n));
+        b[0] = make_unit_dir(n, seed * 10);
+        b[1] = make_unit_dir(n, seed * 10 + 1);
+        double dot = 0.0;
+        for (int64_t i = 0; i < n; ++i) dot += b[1][i] * b[0][i];
+        for (int64_t i = 0; i < n; ++i) b[1][i] -= (float) dot * b[0][i];
+        double nn = 0.0;
+        for (int64_t i = 0; i < n; ++i) nn += b[1][i] * b[1][i];
+        const float inv = (float) (1.0 / std::sqrt(nn));
+        for (int64_t i = 0; i < n; ++i) b[1][i] *= inv;
+        return b;
+    };
+    const auto v1 = ortho2(1), v2 = ortho2(2);
+    /* Build biorthogonal probes w_{L,j} = v_{L,j} + orthogonal-complement component so W V^T = I
+     * exactly while ||w|| > 1. */
+    auto make_oblique = [&](const std::vector<std::vector<float>>& basis, int seed, float extra) {
+        std::vector<std::vector<float>> w(2, std::vector<float>((size_t) n));
+        for (int j = 0; j < 2; ++j) {
+            std::vector<float> r = make_unit_dir(n, seed * 100 + j);
+            for (int q = 0; q < 2; ++q) {
+                double d = 0.0;
+                for (int64_t i = 0; i < n; ++i) d += r[(size_t) i] * basis[(size_t) q][(size_t) i];
+                for (int64_t i = 0; i < n; ++i) r[(size_t) i] -= (float) d * basis[(size_t) q][(size_t) i];
+            }
+            for (int64_t i = 0; i < n; ++i) w[(size_t) j][(size_t) i] = basis[(size_t) j][(size_t) i] + extra * r[(size_t) i];
+        }
+        return w;
+    };
+    const auto w1 = make_oblique(v1, 3, 0.5f);
+    const auto w2 = make_oblique(v2, 4, 0.5f);
+
+    /* 1. Valid GLP v4 rank-2 oblique + relu + tau + stream_convention + grouped sha256. */
+    auto make_full_v4 = [&](uint32_t ver = 4) {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", ver });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.strs.push_back({ "glp.hook_point", "hc_fold_pre_engram" });
+        w.uints.push_back({ "glp.rank", 2 });
+        w.bools.push_back({ "glp.orthonormal", true });
+        w.floats.push_back({ "glp.alpha_default", 1.35f });
+        w.strs.push_back({ "glp.clamp", "relu" });
+        w.strs.push_back({ "glp.stream_convention", "mean" });
+        w.floats.push_back({ "glp.clamp_tau", 0.1f });
+        w.strs.push_back({ "glp.layer_taus", "2:0.25" });
+        w.strs.push_back({ "glp.orientation_margin", "1.0:0.4,1.1:0.2,2.0:0.3,2.1:0.1" });
+        w.strs.push_back({ "glp.layer_biases", "1.0:0.5,1.1:-0.25,2.0:0.1,2.1:0.0" });
+        w.strs.push_back({ "glp.content_sha256",
+                           compute_glp_sha256({ v1[0], v1[1], v2[0], v2[1], w1[0], w1[1], w2[0], w2[1] }) });
+        w.strs.push_back({ "glp.probe_sha256", compute_glp_sha256({ w1[0], w1[1], w2[0], w2[1] }) });
+        w.tensors.push_back({ "direction.1", v1[0] });
+        w.tensors.push_back({ "direction.1.1", v1[1] });
+        w.tensors.push_back({ "direction.2", v2[0] });
+        w.tensors.push_back({ "direction.2.1", v2[1] });
+        w.tensors.push_back({ "probe.1", w1[0] });
+        w.tensors.push_back({ "probe.1.1", w1[1] });
+        w.tensors.push_back({ "probe.2", w2[0] });
+        w.tensors.push_back({ "probe.2.1", w2[1] });
+        return w;
+    };
+
+    const Loaded ok = load(make_full_v4(), n, 4, "glp-v4-ok.gguf", "", "deepseek41");
+    REQUIRE_OK(ok.rc);
+    CHECK_EQ(ok.cv.glp_spec_version, 4u);
+    CHECK_EQ(ok.cv.glp_clamp, (int) RAD_GLP_CLAMP_RELU);
+    CHECK_EQ(ok.cv.glp_stream_conv, (int) RAD_GLP_STREAM_MEAN);
+    CHECK_NEAR(ok.cv.glp_clamp_tau, 0.1f, 1e-6);
+    CHECK(ok.cv.has_glp_probes);
+    CHECK(ok.cv.has_glp_biases);
+    CHECK(ok.cv.has_glp_layer_taus);
+    CHECK_NEAR(ok.cv.glp_layer_taus[1], 0.1f, 1e-6);
+    CHECK_NEAR(ok.cv.glp_layer_taus[2], 0.25f, 1e-6);
+    CHECK_NEAR(ok.cv.biases[1 * 2 + 0], 0.5f, 1e-6);
+    CHECK_NEAR(ok.cv.biases[1 * 2 + 1], -0.25f, 1e-6);
+
+    const float dummy_dev[1] = { 0.0f };
+    const RadControlVector rv = rad::control_vector_view(ok.cv, dummy_dev);
+    CHECK(rv.rank_scales != nullptr);
+    CHECK(rv.probes != nullptr);
+    CHECK(rv.biases != nullptr);
+    CHECK(rv.glp_layer_taus == ok.cv.glp_layer_taus.data());
+    CHECK_EQ(rv.glp_clamp, (int32_t) RAD_GLP_CLAMP_RELU);
+    CHECK_EQ(rv.glp_stream_conv, (int32_t) RAD_GLP_STREAM_MEAN);
+    CHECK_NEAR(rv.glp_clamp_tau, 0.1f, 1e-6);
+
+    /* Rule 16: salt covers probes, biases, clamp, tau, stream_conv. */
+    const uint64_t base_salt = rad::control_vector_salt(ok.cv);
+    {
+        rad::ControlVector c1 = ok.cv; c1.glp_clamp = RAD_GLP_CLAMP_NONE;
+        CHECK(rad::control_vector_salt(c1) != base_salt);
+        rad::ControlVector c2 = ok.cv; c2.glp_stream_conv = RAD_GLP_STREAM_PER_STREAM;
+        CHECK(rad::control_vector_salt(c2) != base_salt);
+        rad::ControlVector c3 = ok.cv; c3.biases[1 * 2] += 0.1f;
+        CHECK(rad::control_vector_salt(c3) != base_salt);
+        rad::ControlVector c4 = ok.cv; c4.probes[1 * 2 * n] += 0.05f;
+        CHECK(rad::control_vector_salt(c4) != base_salt);
+        rad::ControlVector c5 = ok.cv; c5.glp_layer_taus[2] = 0.5f;
+        CHECK(rad::control_vector_salt(c5) != base_salt);
+    }
+
+    /* Slot tables refuse v4 clamp / oblique probes / biases. */
+    std::vector<float> frows;
+    std::string ferr;
+    CHECK(rad::control_vector_fold(ok.cv, &frows, &ferr) < 0);
+
+    /* 2. Fail-closed checks for v4 keys. */
+    CHECK(load(make_full_v4(3), n, 4, "glp-v4-badver.gguf", "", "deepseek41").rc < 0);
+
+    /* clamp = relu with mode = add -> fail closed. */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 4 });
+        w.strs.push_back({ "glp.mode", "add" });
+        w.strs.push_back({ "glp.clamp", "relu" });
+        w.tensors.push_back({ "direction.1", make_unit_dir(n, 1) });
+        CHECK(load(w, n, 4, "glp-v4-relu-add.gguf", "", "qwen35").rc < 0);
+    }
+    /* Negative clamp_tau -> fail closed. */
+    {
+        GgufWriter w = make_full_v4();
+        w.floats[1].second = -0.05f;
+        CHECK(load(w, n, 4, "glp-v4-negtau.gguf", "", "deepseek41").rc < 0);
+    }
+    /* Non-positive orientation margin -> fail closed. */
+    {
+        GgufWriter w = make_full_v4();
+        w.strs[6].second = "1.0:0.4,1.1:0.0,2.0:0.3,2.1:0.1";
+        CHECK(load(w, n, 4, "glp-v4-badmargin.gguf", "", "deepseek41").rc < 0);
+    }
+    /* Broken biorthogonality (|W V^T - I| > 1e-3) -> fail closed. */
+    {
+        GgufWriter w = make_full_v4();
+        auto bad_w = w1[0];
+        for (int64_t i = 0; i < n; ++i) bad_w[(size_t) i] += 0.02f * v1[1][(size_t) i];
+        w.tensors[4].data = bad_w;
+        w.strs[8].second = compute_glp_sha256({ v1[0], v1[1], v2[0], v2[1], bad_w, w1[1], w2[0], w2[1] });
+        w.strs[9].second = compute_glp_sha256({ bad_w, w1[1], w2[0], w2[1] });
+        CHECK(load(w, n, 4, "glp-v4-badortho.gguf", "", "deepseek41").rc < 0);
+    }
+    /* Missing probe.2.1 (mixed orthogonal/oblique) -> fail closed. */
+    {
+        GgufWriter w = make_full_v4();
+        w.tensors.pop_back();
+        CHECK(load(w, n, 4, "glp-v4-mixed.gguf", "", "deepseek41").rc < 0);
+    }
+    /* Orphan glp.probe_sha256 without probe.* tensors -> fail closed. */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 4 });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.strs.push_back({ "glp.probe_sha256", compute_glp_sha256({ v1[0] }) });
+        w.tensors.push_back({ "direction.1", v1[0] });
+        CHECK(load(w, n, 4, "glp-v4-orphan-psha.gguf", "", "qwen35").rc < 0);
+    }
+    /* Partial glp.layer_biases (missing 1.1) -> fail closed. */
+    {
+        GgufWriter w = make_full_v4();
+        w.strs[7].second = "1.0:0.5,2.0:0.1,2.1:0.0";
+        CHECK(load(w, n, 4, "glp-v4-partial-bias.gguf", "", "deepseek41").rc < 0);
+    }
+    /* Widened v4 without stream_convention='concat' -> fail closed; with 'concat' -> ok. */
+    {
+        const int64_t wide = 4 * n;
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 4 });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.tensors.push_back({ "direction.1", make_unit_dir(wide, 1) });
+        CHECK(load(w, n, 4, "glp-v4-wide-nosconv.gguf", "", "qwen4exp").rc < 0);
+        w.strs.push_back({ "glp.stream_convention", "concat" });
+        const Loaded okw = load(w, n, 4, "glp-v4-wide-concat.gguf", "", "qwen4exp");
+        REQUIRE_OK(okw.rc);
+        CHECK_EQ(okw.cv.glp_stream_conv, (int) RAD_GLP_STREAM_CONCAT);
+    }
+    /* Affine orthogonal (biases without probe.*) + high-norm probe (>4) warn -> both ok. */
+    {
+        const auto hi_w = make_oblique(v1, 7, 5.0f);
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 4 });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.strs.push_back({ "glp.layer_biases", "1:0.4" });
+        w.tensors.push_back({ "direction.1", v1[0] });
+        CHECK_OK(load(w, n, 4, "glp-v4-affine-orth.gguf", "", "qwen35").rc);
+
+        GgufWriter wh;
+        wh.strs.push_back({ "general.architecture", "controlvector" });
+        wh.uints.push_back({ "glp.spec_version", 4 });
+        wh.strs.push_back({ "glp.mode", "project" });
+        wh.tensors.push_back({ "direction.1", v1[0] });
+        wh.tensors.push_back({ "probe.1", hi_w[0] });
+        CHECK_OK(load(wh, n, 4, "glp-v4-hiw.gguf", "", "qwen35").rc);
+    }
 }
 
 RAD_TEST_MAIN()

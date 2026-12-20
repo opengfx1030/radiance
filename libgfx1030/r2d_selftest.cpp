@@ -9349,11 +9349,13 @@ static void hc_glp_case(const Plugin& pl) {
         { "mean_rank4_relu", 4, 128,  4, 4, 0, 1, 1, 0.25, true  },
         { "per_stream_relu", 4, 128,  4, 2, 0, 2, 1, 0.1,  false },
         { "concat_proj",     3, 128,  4, 2, 0, 3, 0, 0.0,  true  },
+        { "affine_orth",     4, 128,  4, 2, 0, 1, 1, 0.0,  false },
         { "mean_add",        4, 128,  4, 3, 1, 1, 0, 0.0,  false },
         { "wide_m_proj", 70000, 64,   2, 2, 0, 1, 1, 0.0,  false },
     };
 
     for (const Cfg& cfg : cfgs) {
+        const bool has_bias = cfg.oblique || !std::strcmp(cfg.tag, "affine_orth");
         const int64_t M = cfg.M, n = cfg.n, hc = cfg.hc, W = hc * n, rank = cfg.rank;
         const int64_t vw = (cfg.stream_conv == 3) ? W : n;
         std::vector<float> v((size_t)(rank * vw));
@@ -9370,7 +9372,7 @@ static void hc_glp_case(const Plugin& pl) {
             for (int64_t i = 0; i < vw; ++i)
                 v[(size_t)(j * vw + i)] = (float)((double)v[(size_t)(j * vw + i)] / std::sqrt(nn));
             scales[(size_t)j] = 0.6f + 0.35f * (float)j;
-            if (cfg.oblique) biases[(size_t)j] = 0.5f - 0.3f * (float)j;
+            if (has_bias) biases[(size_t)j] = 0.5f - 0.3f * (float)j;
         }
         if (cfg.oblique) {
             w_probe.resize((size_t)(rank * vw));
@@ -9438,7 +9440,7 @@ static void hc_glp_case(const Plugin& pl) {
                     double dot = 0.0;
                     for (int64_t i = 0; i < n; ++i)
                         dot += want[mb + (size_t)i] * wsrc[(size_t)(j * vw + i)];
-                    const double u = dot - (cfg.oblique ? (double)biases[(size_t)j] : 0.0);
+                    const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
                     const double c = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
                     coeff[(size_t)j] = (double)scales[(size_t)j] * c;
                 }
@@ -9460,7 +9462,7 @@ static void hc_glp_case(const Plugin& pl) {
                     double dot = 0.0;
                     for (int64_t i = 0; i < n; ++i)
                         dot += hmean[(size_t)i] * wsrc[(size_t)(j * vw + i)];
-                    const double u = dot - (cfg.oblique ? (double)biases[(size_t)j] : 0.0);
+                    const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
                     const double c = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
                     coeff[(size_t)j] = (double)scales[(size_t)j] * c;
                 }
@@ -9477,7 +9479,7 @@ static void hc_glp_case(const Plugin& pl) {
                         double dot = 0.0;
                         for (int64_t i = 0; i < n; ++i)
                             dot += want[mb + (size_t)(c * n + i)] * wsrc[(size_t)(j * vw + i)];
-                        const double u = dot - (cfg.oblique ? (double)biases[(size_t)j] : 0.0);
+                        const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
                         const double cl = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
                         coeff[(size_t)j] = (double)scales[(size_t)j] * cl;
                     }
@@ -9494,7 +9496,7 @@ static void hc_glp_case(const Plugin& pl) {
                     double dot = 0.0;
                     for (int64_t i = 0; i < vw; ++i)
                         dot += want[mb + (size_t)i] * wsrc[(size_t)(j * vw + i)];
-                    const double u = dot - (cfg.oblique ? (double)biases[(size_t)j] : 0.0);
+                    const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
                     const double c = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
                     coeff[(size_t)j] = (double)scales[(size_t)j] * c;
                 }
@@ -9512,18 +9514,16 @@ static void hc_glp_case(const Plugin& pl) {
         void* d_s = dalloc(scales.size() * 4);
         void* d_on = dalloc(on.size() * 4);
         void* d_w = cfg.oblique ? dalloc(w_probe.size() * 4) : nullptr;
-        void* d_b = cfg.oblique ? dalloc(biases.size() * 4) : nullptr;
-        if (!d_h || !d_v || !d_s || !d_on || (cfg.oblique && (!d_w || !d_b))) {
+        void* d_b = has_bias ? dalloc(biases.size() * 4) : nullptr;
+        if (!d_h || !d_v || !d_s || !d_on || (cfg.oblique && !d_w) || (has_bias && !d_b)) {
             ok(what, false, "hipMalloc failed"); return;
         }
         st_memcpy(d_h, h.data(), h.size() * 2, hipMemcpyHostToDevice);
         st_memcpy(d_v, v.data(), v.size() * 4, hipMemcpyHostToDevice);
         st_memcpy(d_s, scales.data(), scales.size() * 4, hipMemcpyHostToDevice);
         fill_i32(d_on, on);
-        if (cfg.oblique) {
-            st_memcpy(d_w, w_probe.data(), w_probe.size() * 4, hipMemcpyHostToDevice);
-            st_memcpy(d_b, biases.data(), biases.size() * 4, hipMemcpyHostToDevice);
-        }
+        if (cfg.oblique) st_memcpy(d_w, w_probe.data(), w_probe.size() * 4, hipMemcpyHostToDevice);
+        if (has_bias)    st_memcpy(d_b, biases.data(), biases.size() * 4, hipMemcpyHostToDevice);
 
         std::vector<RadTensor> ts = {
             T(d_h, RAD_BF16, { M, W }),

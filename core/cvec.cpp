@@ -374,11 +374,13 @@ bool parse_csv_floats(const std::string& s, std::vector<float>* out) {
     return true;
 }
 
-bool parse_layer_scales_csv(const std::string& s, int64_t n_model_layers,
-                            std::vector<float>* out, std::string* why) {
-    out->assign((size_t) n_model_layers, 1.0f);
+bool parse_layer_float_map(const std::string& s, int64_t n_model_layers, float default_val,
+                           const char* key_name, std::vector<float>* out,
+                           std::vector<uint8_t>* seen_out, std::string* why) {
+    out->assign((size_t) n_model_layers, default_val);
+    if (seen_out) seen_out->assign((size_t) n_model_layers, 0);
     if (s.empty()) {
-        *why = "glp.layer_scales must not be empty";
+        *why = std::string(key_name) + " must not be empty";
         return false;
     }
     std::vector<uint8_t> seen((size_t) n_model_layers, 0);
@@ -389,21 +391,21 @@ bool parse_layer_scales_csv(const std::string& s, int64_t n_model_layers,
             s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
         const size_t colon = tok.find(':');
         if (colon == std::string::npos || tok.find(':', colon + 1) != std::string::npos) {
-            *why = "glp.layer_scales entry '" + tok + "' must be <layer>:<scale>";
+            *why = std::string(key_name) + " entry '" + tok + "' must be <layer>:<value>";
             return false;
         }
         int64_t l = -1;
         float m = 0.0f;
         if (!parse_plain_dec(trim_ws(tok.substr(0, colon)), &l) || l < 0 || l >= n_model_layers) {
-            *why = "glp.layer_scales entry '" + tok + "' has an invalid layer index";
+            *why = std::string(key_name) + " entry '" + tok + "' has an invalid layer index";
             return false;
         }
         if (!parse_float_exact(trim_ws(tok.substr(colon + 1)), &m)) {
-            *why = "glp.layer_scales entry '" + tok + "' has a non-finite scale";
+            *why = std::string(key_name) + " entry '" + tok + "' has a non-finite value";
             return false;
         }
         if (seen[(size_t) l]) {
-            *why = "glp.layer_scales lists layer " + std::to_string(l) + " more than once";
+            *why = std::string(key_name) + " lists layer " + std::to_string(l) + " more than once";
             return false;
         }
         seen[(size_t) l] = 1;
@@ -411,6 +413,119 @@ bool parse_layer_scales_csv(const std::string& s, int64_t n_model_layers,
         if (comma == std::string::npos) break;
         pos = comma + 1;
     }
+    if (seen_out) *seen_out = std::move(seen);
+    return true;
+}
+
+bool parse_layer_rank_float_map(const std::string& s, int64_t n_model_layers, int64_t rank,
+                                bool require_full_rank_cover, const char* key_name,
+                                std::vector<float>* out, std::vector<uint8_t>* seen_out,
+                                std::string* why) {
+    out->assign((size_t) (n_model_layers * rank), 0.0f);
+    std::vector<uint8_t> seen((size_t) (n_model_layers * rank), 0);
+    if (s.empty()) {
+        *why = std::string(key_name) + " must not be empty";
+        return false;
+    }
+    size_t pos = 0;
+    while (true) {
+        const size_t comma = s.find(',', pos);
+        const std::string tok = trim_ws(
+            s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        const size_t colon = tok.find(':');
+        if (colon == std::string::npos || tok.find(':', colon + 1) != std::string::npos) {
+            *why = std::string(key_name) + " entry '" + tok + "' must be <L>[:.<j>]:<value>";
+            return false;
+        }
+        const std::string coord = trim_ws(tok.substr(0, colon));
+        const size_t dot = coord.find('.');
+        int64_t l = -1;
+        int64_t j = 0;
+        if (dot == std::string::npos) {
+            if (require_full_rank_cover && rank > 1) {
+                *why = std::string(key_name) + " entry '" + tok +
+                       "' must specify <layer>.<dir> when rank > 1";
+                return false;
+            }
+            if (!parse_plain_dec(coord, &l)) {
+                *why = std::string(key_name) + " entry '" + tok + "' has an invalid layer index";
+                return false;
+            }
+        } else {
+            const std::string idx_s = coord.substr(dot + 1);
+            if (idx_s.find('.') != std::string::npos ||
+                !parse_plain_dec(coord.substr(0, dot), &l) ||
+                !parse_plain_dec(idx_s, &j)) {
+                *why = std::string(key_name) + " entry '" + tok + "' has invalid <layer>.<dir>";
+                return false;
+            }
+        }
+        if (l < 0 || l >= n_model_layers || j < 0 || j >= rank) {
+            *why = std::string(key_name) + " entry '" + tok + "' is out of range";
+            return false;
+        }
+        float v = 0.0f;
+        if (!parse_float_exact(trim_ws(tok.substr(colon + 1)), &v)) {
+            *why = std::string(key_name) + " entry '" + tok + "' has a non-finite value";
+            return false;
+        }
+        const size_t idx = (size_t) (l * rank + j);
+        if (seen[idx]) {
+            *why = std::string(key_name) + " lists coordinate (" + std::to_string(l) + "," +
+                   std::to_string(j) + ") more than once";
+            return false;
+        }
+        seen[idx] = 1;
+        (*out)[idx] = v;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if (require_full_rank_cover && rank > 1) {
+        for (int64_t l = 0; l < n_model_layers; ++l) {
+            bool any = false, all = true;
+            for (int64_t j = 0; j < rank; ++j) {
+                const bool has = seen[(size_t) (l * rank + j)] != 0;
+                any = any || has;
+                all = all && has;
+            }
+            if (any && !all) {
+                *why = std::string(key_name) + " lists layer " + std::to_string(l) +
+                       " without covering all 0.." + std::to_string(rank - 1);
+                return false;
+            }
+        }
+    }
+    if (seen_out) *seen_out = std::move(seen);
+    return true;
+}
+
+bool parse_glp_tensor_name(const std::string& rest, bool allow_rank_suffix, bool allow_nonplain_l,
+                           int64_t* layer_out, int64_t* dir_idx_out) {
+    const size_t dot = rest.find('.');
+    const std::string layer_s = (dot == std::string::npos) ? rest : rest.substr(0, dot);
+    int64_t layer = 0, dir_idx = 0;
+    if (dot == std::string::npos) {
+        if (!allow_nonplain_l) {
+            if (!parse_plain_dec(layer_s, &layer)) return false;
+        } else {
+            try {
+                layer = std::stoll(layer_s);
+            } catch (...) {
+                return false;
+            }
+        }
+        *layer_out = layer;
+        *dir_idx_out = 0;
+        return true;
+    }
+    if (!allow_rank_suffix) return false;
+    const std::string idx_s = rest.substr(dot + 1);
+    if (idx_s.find('.') != std::string::npos ||
+        !parse_plain_dec(layer_s, &layer) ||
+        !parse_plain_dec(idx_s, &dir_idx) || dir_idx < 1)
+        return false;
+    *layer_out = layer;
+    *dir_idx_out = dir_idx;
     return true;
 }
 
@@ -503,11 +618,29 @@ bool get_scalar_str(const GgufFile& f, std::string_view key, std::string* out, b
     return true;
 }
 
+bool parse_sha256_hex(const GgufFile& f, std::string_view key, std::string* out,
+                      bool* present, std::string* why) {
+    if (!get_scalar_str(f, key, out, present, why)) return false;
+    if (!*present) return true;
+    if (out->size() != 64) {
+        *why = std::string(key) + " must be 64 hex chars";
+        return false;
+    }
+    for (char& ch : *out) {
+        if (!std::isxdigit((unsigned char) ch)) {
+            *why = std::string(key) + " contains non-hex char";
+            return false;
+        }
+        ch = (char) std::tolower((unsigned char) ch);
+    }
+    return true;
+}
+
 /* Validate an open container and keep its directions. `path` names it in messages; `pj` is the
  * package's JSON, or its defaults, and `pj_why` why it was refused ("" when it was not). `upload`
  * adds the checks for bytes an admin request brought: plain-decimal tensor names, and lengths
  * that stay finite in f32. A file the deployment found for itself is read as it always was.
- * Also supports weightle.ss GLP (GGUF Layer Projection) v1/v2/v3 containers (`glp.*` keys). */
+ * Also supports weightle.ss GLP (GGUF Layer Projection) v1..v4 containers (`glp.*` keys). */
 int read_vector(const GgufFile& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
                 int64_t n_model_layers, const CvecTune& tune, ControlVector* out,
@@ -551,9 +684,20 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     std::string layer_scales_str;
     bool has_layer_ids = false;
     std::string layer_ids_str;
-    std::string glp_base_model, glp_contrast, glp_sha256, glp_derived_at;
+    std::string glp_base_model, glp_contrast, glp_sha256, glp_probe_sha256, glp_derived_at;
     std::string hp_str = "residual_stream_post_layer";
     int glp_hook_point = RAD_GLP_HOOK_POST_LAYER;
+    int glp_clamp = RAD_GLP_CLAMP_NONE;
+    bool has_stream_conv = false;
+    int glp_stream_conv = RAD_GLP_STREAM_SINGLE;
+    bool has_clamp_tau = false;
+    float glp_clamp_tau = 0.0f;
+    bool has_layer_taus = false;
+    std::string layer_taus_str;
+    bool has_orient_margin = false;
+    std::string orient_margin_str;
+    bool has_layer_biases = false;
+    std::string layer_biases_str;
 
     if (is_glp) {
         std::string kwhy;
@@ -563,9 +707,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             return fail("control vector " + path + ": " + kwhy);
         if (!has_sv)
             return fail("control vector " + path + ": missing required glp.spec_version");
-        if (sv < 1 || sv > 3)
+        if (sv < 1 || sv > 4)
             return fail("control vector " + path + ": unsupported glp.spec_version " +
-                        std::to_string(sv) + " (supported: 1..3)", RAD_E_UNSUPPORTED);
+                        std::to_string(sv) + " (supported: 1..4)", RAD_E_UNSUPPORTED);
         glp_spec_ver = (uint32_t) sv;
 
         std::string gm;
@@ -648,65 +792,99 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (!get_scalar_str(f, "glp.layer_ids_zero_based", &layer_ids_str, &has_layer_ids, &kwhy))
             return fail("control vector " + path + ": " + kwhy);
 
-        bool has_bm = false, has_ct = false, has_sha = false;
+        bool has_bm = false, has_ct = false, has_sha = false, has_psha = false;
         if (!get_scalar_str(f, "glp.base_model", &glp_base_model, &has_bm, &kwhy))
             return fail("control vector " + path + ": " + kwhy);
         if (!get_scalar_str(f, "glp.contrast", &glp_contrast, &has_ct, &kwhy))
             return fail("control vector " + path + ": " + kwhy);
-        if (!get_scalar_str(f, "glp.content_sha256", &glp_sha256, &has_sha, &kwhy))
+        if (!parse_sha256_hex(f, "glp.content_sha256", &glp_sha256, &has_sha, &kwhy))
             return fail("control vector " + path + ": " + kwhy);
-        if (has_sha) {
-            if (glp_sha256.size() != 64)
-                return fail("control vector " + path + ": glp.content_sha256 must be 64 hex chars");
-            for (char& ch : glp_sha256) {
-                if (!std::isxdigit((unsigned char) ch))
-                    return fail("control vector " + path + ": glp.content_sha256 contains non-hex char");
-                ch = (char) std::tolower((unsigned char) ch);
-            }
+        if (!parse_sha256_hex(f, "glp.probe_sha256", &glp_probe_sha256, &has_psha, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+        if (has_psha && glp_spec_ver < 4)
+            return fail("control vector " + path + ": glp.probe_sha256 requires glp.spec_version >= 4",
+                        RAD_E_UNSUPPORTED);
+
+        bool has_clamp = false;
+        std::string clamp_str;
+        if (!get_scalar_str(f, "glp.clamp", &clamp_str, &has_clamp, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+        if (has_clamp) {
+            if (glp_spec_ver < 4)
+                return fail("control vector " + path + ": glp.clamp requires glp.spec_version >= 4",
+                            RAD_E_UNSUPPORTED);
+            if (clamp_str == "none") glp_clamp = RAD_GLP_CLAMP_NONE;
+            else if (clamp_str == "relu") glp_clamp = RAD_GLP_CLAMP_RELU;
+            else return fail("control vector " + path + ": unsupported glp.clamp '" + clamp_str +
+                             "' (supported: 'none', 'relu')", RAD_E_UNSUPPORTED);
         }
+
+        std::string sc_str;
+        if (!get_scalar_str(f, "glp.stream_convention", &sc_str, &has_stream_conv, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+        if (has_stream_conv) {
+            if (glp_spec_ver < 4)
+                return fail("control vector " + path +
+                            ": glp.stream_convention requires glp.spec_version >= 4",
+                            RAD_E_UNSUPPORTED);
+            if (sc_str == "single")          glp_stream_conv = RAD_GLP_STREAM_SINGLE;
+            else if (sc_str == "mean")       glp_stream_conv = RAD_GLP_STREAM_MEAN;
+            else if (sc_str == "per_stream") glp_stream_conv = RAD_GLP_STREAM_PER_STREAM;
+            else if (sc_str == "concat")     glp_stream_conv = RAD_GLP_STREAM_CONCAT;
+            else return fail("control vector " + path + ": unsupported glp.stream_convention '" +
+                             sc_str + "'", RAD_E_UNSUPPORTED);
+        }
+
+        if (!get_scalar_float(f, "glp.clamp_tau", &glp_clamp_tau, &has_clamp_tau, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+        if (has_clamp_tau) {
+            if (glp_spec_ver < 4)
+                return fail("control vector " + path + ": glp.clamp_tau requires glp.spec_version >= 4",
+                            RAD_E_UNSUPPORTED);
+            if (glp_clamp_tau < 0.0f)
+                return fail("control vector " + path + ": glp.clamp_tau must be >= 0");
+        }
+
+        if (!get_scalar_str(f, "glp.layer_taus", &layer_taus_str, &has_layer_taus, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+        if (has_layer_taus && glp_spec_ver < 4)
+            return fail("control vector " + path + ": glp.layer_taus requires glp.spec_version >= 4",
+                        RAD_E_UNSUPPORTED);
+
+        if (!get_scalar_str(f, "glp.orientation_margin", &orient_margin_str, &has_orient_margin, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+
+        if (!get_scalar_str(f, "glp.layer_biases", &layer_biases_str, &has_layer_biases, &kwhy))
+            return fail("control vector " + path + ": " + kwhy);
+        if (has_layer_biases && glp_spec_ver < 4)
+            return fail("control vector " + path + ": glp.layer_biases requires glp.spec_version >= 4",
+                        RAD_E_UNSUPPORTED);
     }
 
-    /* The file's directions: direction.<l> (or direction.<l>.<j> for GLP rank > 1), 1D F32, n_embd.
+    /* The file's directions: direction.<l>[.<j>] (and optional GLP v4 probe.<l>[.<j>]), 1D F32.
      * Anything else is refused rather than skipped. */
-    struct TensorSlot { const GgufTensor* t = nullptr; };
-    int64_t n_dir = 0, dir_first = -1, dir_last = -1, max_j = 0;
+    int64_t n_dir = 0, n_probe = 0, dir_first = -1, dir_last = -1, max_j = 0;
     int64_t dir_width = n_embd;
     bool dir_width_set = false;
     const int64_t min_layer = (is_glp && glp_hook_point == RAD_GLP_HOOK_POST_LAYER) ? 0 : 1;
     std::vector<std::vector<const GgufTensor*>> by_layer((size_t) n_model_layers);
+    std::vector<std::vector<const GgufTensor*>> probe_by_layer((size_t) n_model_layers);
     for (const GgufTensor& t : f.tensors()) {
-        if (t.name.rfind("direction.", 0) != 0)
+        const bool is_dir_t = t.name.rfind("direction.", 0) == 0;
+        const bool is_probe_t = is_glp && t.name.rfind("probe.", 0) == 0;
+        if (!is_dir_t && !is_probe_t)
             return fail("control vector " + path + ": tensor '" + t.name +
                         "' is not a direction.<layer> entry");
-        const std::string rest = t.name.substr(std::min<size_t>(10, t.name.size()));
-        const size_t dot = rest.find('.');
-        std::string layer_s = (dot == std::string::npos) ? rest : rest.substr(0, dot);
-        int64_t layer = 0;
-        int64_t dir_idx = 0;
-        bool numbered = false;
-        if (dot == std::string::npos) {
-            if (upload || is_glp) {
-                numbered = parse_plain_dec(layer_s, &layer);
-            } else {
-                try {
-                    layer = std::stoll(layer_s);
-                    numbered = true;
-                } catch (...) {
-                    numbered = false;
-                }
-            }
-        } else if (is_glp) {
-            const std::string idx_s = rest.substr(dot + 1);
-            if (idx_s.find('.') == std::string::npos &&
-                parse_plain_dec(layer_s, &layer) &&
-                parse_plain_dec(idx_s, &dir_idx) && dir_idx >= 1) {
-                numbered = true;
-            }
-        }
-        if (!numbered)
+        if (is_probe_t && glp_spec_ver < 4)
+            return fail("control vector " + path + ": tensor '" + t.name +
+                        "' requires glp.spec_version >= 4", RAD_E_UNSUPPORTED);
+        const size_t pfx_len = is_dir_t ? 10 : 6;
+        const std::string rest = t.name.substr(std::min<size_t>(pfx_len, t.name.size()));
+        int64_t layer = 0, dir_idx = 0;
+        if (!parse_glp_tensor_name(rest, is_glp, is_dir_t && !upload && !is_glp, &layer, &dir_idx))
             return fail("control vector " + path + ": tensor name '" + t.name +
-                        "' is not a valid direction.<layer>" +
-                        (is_glp ? "[.<j>]" : "") + " name");
+                        "' is not a valid " + (is_dir_t ? "direction" : "probe") +
+                        ".<layer>" + (is_glp ? "[.<j>]" : "") + " name");
         if (layer < min_layer || layer >= n_model_layers)
             return fail("control vector " + path + ": " + t.name +
                         " is outside this model's " + std::to_string(n_model_layers) + " layers");
@@ -733,14 +911,14 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 dir_width_set = true;
             } else if (w != dir_width) {
                 return fail("control vector " + path + ": " + t.name +
-                            " has inconsistent direction widths (" + std::to_string(w) +
+                            " has inconsistent tensor widths (" + std::to_string(w) +
                             " vs " + std::to_string(dir_width) + ")");
             }
         }
         if (is_glp) {
             if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
                 return fail("control vector " + path + ": " + t.name +
-                            " is not F32 -- GLP directions must be stored as F32");
+                            " is not F32 -- GLP tensors must be stored as F32");
         } else if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 &&
                    gguf_to_rad_dtype(t.ggml_type) != RAD_F16) {
             return fail("control vector " + path + ": " + t.name +
@@ -749,20 +927,27 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (dir_idx >= kControlVectorMaxRank)
             return fail("control vector " + path + ": " + t.name + " exceeds max rank " +
                         std::to_string(kControlVectorMaxRank));
-        auto& slots = by_layer[(size_t) layer];
+        auto& slots = is_dir_t ? by_layer[(size_t) layer] : probe_by_layer[(size_t) layer];
         if ((size_t) dir_idx >= slots.size()) slots.resize((size_t) dir_idx + 1, nullptr);
         if (slots[(size_t) dir_idx]) {
             if (is_glp || upload)
-                return fail("control vector " + path + ": duplicate direction tensor " + t.name);
+                return fail("control vector " + path + ": duplicate tensor " + t.name);
         } else {
             slots[(size_t) dir_idx] = &t;
         }
-        if (dir_idx > max_j) max_j = dir_idx;
-        if (dir_first < 0 || layer < dir_first) dir_first = layer;
-        if (layer > dir_last)                   dir_last  = layer;
-        ++n_dir;
+        if (is_dir_t) {
+            if (dir_idx > max_j) max_j = dir_idx;
+            if (dir_first < 0 || layer < dir_first) dir_first = layer;
+            if (layer > dir_last)                   dir_last  = layer;
+            ++n_dir;
+        } else {
+            ++n_probe;
+        }
     }
     if (n_dir == 0) return fail("control vector " + path + ": the file holds no directions");
+    const bool has_probes = (n_probe > 0);
+    if (!has_probes && !glp_probe_sha256.empty())
+        return fail("control vector " + path + ": glp.probe_sha256 present without probe.* tensors");
 
     const int64_t rank = max_j + 1;
     if (is_glp) {
@@ -776,16 +961,36 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
             return fail("control vector " + path + ": rank > 1 requires glp.orthonormal=true");
         for (int64_t l = 0; l < n_model_layers; ++l) {
             const auto& slots = by_layer[(size_t) l];
+            const auto& pslots = probe_by_layer[(size_t) l];
+            if (has_probes && slots.empty() != pslots.empty())
+                return fail("control vector " + path + ": probe.* and direction.* must cover the "
+                            "exact same layers (mixed layer " + std::to_string(l) + ")");
             if (slots.empty()) continue;
-            if ((int64_t) slots.size() != rank)
+            if ((int64_t) slots.size() != rank ||
+                (has_probes && (int64_t) pslots.size() != rank))
                 return fail("control vector " + path + ": layer " + std::to_string(l) +
-                            " is missing sub-directions for rank " + std::to_string(rank));
+                            " is missing sub-tensors for rank " + std::to_string(rank));
             for (int64_t j = 0; j < rank; ++j) {
                 if (!slots[(size_t) j])
                     return fail("control vector " + path + ": layer " + std::to_string(l) +
                                 " is missing direction." + std::to_string(l) +
                                 (j > 0 ? "." + std::to_string(j) : ""));
+                if (has_probes && !pslots[(size_t) j])
+                    return fail("control vector " + path + ": layer " + std::to_string(l) +
+                                " is missing probe." + std::to_string(l) +
+                                (j > 0 ? "." + std::to_string(j) : ""));
             }
+        }
+        if (glp_spec_ver >= 4) {
+            if (dir_width != n_embd && (!has_stream_conv || glp_stream_conv != RAD_GLP_STREAM_CONCAT))
+                return fail("control vector " + path + ": direction width != n_embd requires "
+                            "glp.stream_convention = 'concat' in GLP v4");
+            if (has_stream_conv && glp_stream_conv == RAD_GLP_STREAM_CONCAT && dir_width <= n_embd)
+                return fail("control vector " + path + ": glp.stream_convention='concat' requires "
+                            "widened S * n_embd direction tensors");
+            if (has_stream_conv && glp_stream_conv != RAD_GLP_STREAM_CONCAT && dir_width != n_embd)
+                return fail("control vector " + path + ": glp.stream_convention != 'concat' requires "
+                            "direction width == n_embd");
         }
         if (has_layer_ids) {
             std::vector<int64_t> declared_ids;
@@ -854,13 +1059,40 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         }
     }
 
+    if (is_glp) {
+        if (glp_clamp != RAD_GLP_CLAMP_NONE && mode != CvecMode::Project)
+            return fail("control vector " + path + ": glp.clamp != 'none' requires glp.mode = 'project'");
+        if (has_probes && mode != CvecMode::Project)
+            return fail("control vector " + path + ": probe.* tensors require glp.mode = 'project'");
+        if (has_layer_biases && mode != CvecMode::Project)
+            return fail("control vector " + path + ": glp.layer_biases requires glp.mode = 'project'");
+        if (has_orient_margin) {
+            std::vector<float> margins;
+            std::vector<uint8_t> mseen;
+            std::string mwhy;
+            if (!parse_layer_rank_float_map(orient_margin_str, n_model_layers, rank, false,
+                                            "glp.orientation_margin", &margins, &mseen, &mwhy))
+                return fail("control vector " + path + ": " + mwhy);
+            for (size_t idx = 0; idx < mseen.size(); ++idx) {
+                if (mseen[idx] && !(margins[idx] > 0.0f))
+                    return fail("control vector " + path +
+                                ": glp.orientation_margin requires every margin > 0");
+            }
+        } else if (glp_clamp == RAD_GLP_CLAMP_RELU) {
+            RAD_WARN("control vector: %s: glp.clamp='relu' without glp.orientation_margin "
+                     "(cannot attest half-space sign from tensors alone)", path.c_str());
+        }
+    }
+
     std::vector<float> layer_scales((size_t) n_model_layers, 1.0f);
     if (is_glp && has_layer_scales) {
         std::string lswhy;
-        if (!parse_layer_scales_csv(layer_scales_str, n_model_layers, &layer_scales, &lswhy))
+        std::vector<uint8_t> ls_seen;
+        if (!parse_layer_float_map(layer_scales_str, n_model_layers, 1.0f, "glp.layer_scales",
+                                   &layer_scales, &ls_seen, &lswhy))
             return fail("control vector " + path + ": " + lswhy);
         for (int64_t l = 0; l < n_model_layers; ++l) {
-            if (layer_scales[(size_t) l] != 1.0f && by_layer[(size_t) l].empty()) {
+            if (ls_seen[(size_t) l] && by_layer[(size_t) l].empty()) {
                 RAD_WARN("control vector: %s: glp.layer_scales lists layer %lld with no direction "
                          "tensor", path.c_str(), (long long) l);
             }
@@ -872,8 +1104,42 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         }
     }
 
-    if (is_glp && !glp_sha256.empty()) {
-        Sha256 sha;
+    std::vector<float> layer_taus;
+    if (is_glp && has_layer_taus) {
+        std::string ltwhy;
+        std::vector<uint8_t> lt_seen;
+        if (!parse_layer_float_map(layer_taus_str, n_model_layers, glp_clamp_tau, "glp.layer_taus",
+                                   &layer_taus, &lt_seen, &ltwhy))
+            return fail("control vector " + path + ": " + ltwhy);
+        for (int64_t l = 0; l < n_model_layers; ++l) {
+            if (lt_seen[(size_t) l]) {
+                if (layer_taus[(size_t) l] < 0.0f)
+                    return fail("control vector " + path + ": glp.layer_taus values must be >= 0");
+                if (by_layer[(size_t) l].empty())
+                    return fail("control vector " + path + ": glp.layer_taus lists layer " +
+                                std::to_string(l) + " without direction tensors");
+            }
+        }
+    }
+
+    std::vector<float> layer_biases;
+    if (is_glp && has_layer_biases) {
+        std::string lbwhy;
+        std::vector<uint8_t> lb_seen;
+        if (!parse_layer_rank_float_map(layer_biases_str, n_model_layers, rank, true,
+                                        "glp.layer_biases", &layer_biases, &lb_seen, &lbwhy))
+            return fail("control vector " + path + ": " + lbwhy);
+        for (int64_t l = 0; l < n_model_layers; ++l) {
+            for (int64_t j = 0; j < rank; ++j) {
+                if (lb_seen[(size_t) (l * rank + j)] && by_layer[(size_t) l].empty())
+                    return fail("control vector " + path + ": glp.layer_biases lists layer " +
+                                std::to_string(l) + " without direction tensors");
+            }
+        }
+    }
+
+    if (is_glp && (!glp_sha256.empty() || (has_probes && !glp_probe_sha256.empty()))) {
+        Sha256 sha, psha;
         for (int64_t l = 0; l < n_model_layers; ++l) {
             const auto& slots = by_layer[(size_t) l];
             if (slots.empty()) continue;
@@ -885,10 +1151,33 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 sha.update(raw, (size_t) dir_width * sizeof(float));
             }
         }
-        const std::string actual = sha.hex();
-        if (actual != glp_sha256)
-            return fail("control vector " + path + ": content hash mismatch (expected " +
-                        glp_sha256 + ", got " + actual + ")");
+        if (has_probes) {
+            for (int64_t l = 0; l < n_model_layers; ++l) {
+                const auto& pslots = probe_by_layer[(size_t) l];
+                if (pslots.empty()) continue;
+                for (int64_t j = 0; j < rank; ++j) {
+                    const GgufTensor* pt = pslots[(size_t) j];
+                    const void* raw = f.tensor_data(*pt);
+                    if (!raw)
+                        return fail("control vector " + path + ": " + pt->name + " lies outside the file");
+                    const size_t nbytes = (size_t) dir_width * sizeof(float);
+                    sha.update(raw, nbytes);
+                    psha.update(raw, nbytes);
+                }
+            }
+            if (!glp_probe_sha256.empty()) {
+                const std::string pactual = psha.hex();
+                if (pactual != glp_probe_sha256)
+                    return fail("control vector " + path + ": probe hash mismatch (expected " +
+                                glp_probe_sha256 + ", got " + pactual + ")");
+            }
+        }
+        if (!glp_sha256.empty()) {
+            const std::string actual = sha.hex();
+            if (actual != glp_sha256)
+                return fail("control vector " + path + ": content hash mismatch (expected " +
+                            glp_sha256 + ", got " + actual + ")");
+        }
     }
 
     out->n_embd = dir_width;
@@ -904,17 +1193,34 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     out->glp_spec_version = glp_spec_ver;
     out->glp_base_model = glp_base_model;
     out->glp_content_sha256 = glp_sha256;
+    out->glp_probe_sha256 = glp_probe_sha256;
     out->glp_contrast = glp_contrast;
     out->glp_derived_at = glp_derived_at;
     if (is_glp) {
-        if (glp_hook_point == RAD_GLP_HOOK_HC_FOLD && dir_width != n_embd)
+        if (glp_hook_point == RAD_GLP_HOOK_HC_FOLD && dir_width != n_embd && !has_stream_conv)
             return fail("control vector " + path + ": hc_fold_pre_engram requires direction width == n_embd");
         out->glp_hook_point  = glp_hook_point;
-        out->glp_clamp       = RAD_GLP_CLAMP_NONE;
-        out->glp_stream_conv = (dir_width > n_embd)
-            ? RAD_GLP_STREAM_CONCAT
-            : ((glp_hook_point == RAD_GLP_HOOK_HC_FOLD) ? RAD_GLP_STREAM_MEAN : RAD_GLP_STREAM_SINGLE);
-        out->glp_clamp_tau   = 0.0f;
+        out->glp_clamp       = glp_clamp;
+        if (has_stream_conv) {
+            out->glp_stream_conv = glp_stream_conv;
+        } else if (dir_width > n_embd) {
+            out->glp_stream_conv = RAD_GLP_STREAM_CONCAT;
+        } else if (glp_hook_point == RAD_GLP_HOOK_HC_FOLD || is_mhc_fold_arch(arch) ||
+                   canonical_arch_family(arch) == std::string("qwen4exp")) {
+            out->glp_stream_conv = RAD_GLP_STREAM_MEAN;
+        } else {
+            out->glp_stream_conv = RAD_GLP_STREAM_SINGLE;
+        }
+        out->glp_clamp_tau = glp_clamp_tau;
+        out->has_glp_probes = has_probes;
+        out->has_glp_biases = has_layer_biases;
+        out->has_glp_layer_taus = has_layer_taus;
+        if (has_probes)
+            out->probes.assign((size_t) (out->n_layers * rank * dir_width), 0.0f);
+        if (has_layer_biases)
+            out->biases = std::move(layer_biases);
+        if (has_layer_taus)
+            out->glp_layer_taus = std::move(layer_taus);
     }
     out->dir.assign((size_t) (out->n_layers * rank * dir_width), 0.0f);
     out->scales.assign((size_t) out->n_layers, 0.0f);
@@ -1000,6 +1306,44 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 out->rank_scales[(size_t) (l * rank + j)] = eff;
                 if (l >= first && l <= last) worst = std::max(worst, std::fabs(norm - 1.0));
             }
+        }
+
+        if (is_glp && has_probes) {
+            const auto& pslots = probe_by_layer[(size_t) l];
+            for (int64_t j = 0; j < rank; ++j) {
+                const GgufTensor* pt = pslots[(size_t) j];
+                std::vector<float> prow;
+                if (!decode_dir(f, *pt, (size_t) dir_width, &prow))
+                    return fail("control vector " + path + ": " + pt->name + " lies outside the file");
+                double pnn = 0.0;
+                for (int64_t i = 0; i < dir_width; ++i) {
+                    if (!std::isfinite(prow[(size_t) i]))
+                        return fail("control vector " + path + ": " + pt->name + " has a non-finite element");
+                    pnn += (double) prow[(size_t) i] * (double) prow[(size_t) i];
+                }
+                const double pnorm = std::sqrt(pnn);
+                if (!(pnorm > 0.0) || !std::isfinite(pnorm))
+                    return fail("control vector " + path + ": " + pt->name + " is all-zero");
+                if (pnorm > 4.0)
+                    RAD_WARN("control vector: %s: %s has norm %.3f > 4.0 (high gain may amplify noise)",
+                             path.c_str(), pt->name.c_str(), pnorm);
+                float* pdst = &out->probes[(size_t) ((l * rank + j) * dir_width)];
+                std::memcpy(pdst, prow.data(), (size_t) dir_width * sizeof(float));
+            }
+            double max_err = 0.0;
+            for (int64_t p = 0; p < rank; ++p) {
+                const float* wp = &out->probes[(size_t) ((l * rank + p) * dir_width)];
+                for (int64_t q = 0; q < rank; ++q) {
+                    const float* vq = &out->dir[(size_t) ((l * rank + q) * dir_width)];
+                    double dot = 0.0;
+                    for (int64_t i = 0; i < dir_width; ++i) dot += (double) wp[i] * (double) vq[i];
+                    max_err = std::max(max_err, std::fabs(dot - (p == q ? 1.0 : 0.0)));
+                }
+            }
+            if (max_err > 1e-3)
+                return fail("control vector " + path + ": oblique probe/direction biorthogonality "
+                            "error at layer " + std::to_string(l) + " is " + std::to_string(max_err) +
+                            " (> 1e-3)");
         }
 
         if (rank == 1) {
@@ -2532,6 +2876,8 @@ uint64_t hash_table_cast(const ControlVector& cv) {
 
 struct CastDevLayout {
     int64_t off_rank_scales  = 0;
+    int64_t off_probes       = 0;
+    int64_t off_biases       = 0;
     int64_t off_router       = 0;
     int64_t off_rmap         = 0;
     int64_t off_seq_route    = 0;
@@ -2556,7 +2902,9 @@ CastDevLayout cast_dev_layout(const ControlVector& cv) {
     CastDevLayout l{};
     const int64_t dir_bytes = (int64_t) cv.dir.size() * 4;
     const bool has_rank_scales = cv.is_glp && !cv.rank_scales.empty();
-    if (!cv.is_cast() && !cv.has_token_gates() && !has_rank_scales) {
+    const bool has_probes      = cv.is_glp && cv.has_glp_probes && !cv.probes.empty();
+    const bool has_biases      = cv.is_glp && cv.has_glp_biases && !cv.biases.empty();
+    if (!cv.is_cast() && !cv.has_token_gates() && !has_rank_scales && !has_probes && !has_biases) {
         l.total_bytes = dir_bytes;
         return l;
     }
@@ -2564,6 +2912,14 @@ CastDevLayout cast_dev_layout(const ControlVector& cv) {
     if (has_rank_scales) {
         l.off_rank_scales = cur;
         cur               = align64(cur + (int64_t) cv.rank_scales.size() * 4);
+    }
+    if (has_probes) {
+        l.off_probes = cur;
+        cur          = align64(cur + (int64_t) cv.probes.size() * 4);
+    }
+    if (has_biases) {
+        l.off_biases = cur;
+        cur          = align64(cur + (int64_t) cv.biases.size() * 4);
     }
     if (cv.is_cast()) {
         l.off_router    = cur;
@@ -2641,12 +2997,22 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
     v.glp_clamp       = (int32_t) cv.glp_clamp;
     v.glp_stream_conv = (int32_t) cv.glp_stream_conv;
     v.glp_clamp_tau   = cv.glp_clamp_tau;
+    v.glp_layer_taus  = (cv.is_glp && cv.has_glp_layer_taus && !cv.glp_layer_taus.empty())
+        ? cv.glp_layer_taus.data()
+        : nullptr;
     const bool has_rank_scales = cv.is_glp && !cv.rank_scales.empty();
-    if ((cv.is_cast() || cv.has_token_gates() || has_rank_scales) && dir_device) {
+    const bool has_probes      = cv.is_glp && cv.has_glp_probes && !cv.probes.empty();
+    const bool has_biases      = cv.is_glp && cv.has_glp_biases && !cv.biases.empty();
+    if ((cv.is_cast() || cv.has_token_gates() || has_rank_scales || has_probes || has_biases) &&
+        dir_device) {
         const CastDevLayout lay = cast_dev_layout(cv);
         const char* base = (const char*) dir_device;
         if (has_rank_scales)
             v.rank_scales = (const float*) (base + lay.off_rank_scales);
+        if (has_probes)
+            v.probes = (const float*) (base + lay.off_probes);
+        if (has_biases)
+            v.biases = (const float*) (base + lay.off_biases);
         if (cv.is_cast()) {
             v.cast_router          = (const float*)   (base + lay.off_router);
             v.cast_rmap            = (const int32_t*) (base + lay.off_rmap);
@@ -2725,7 +3091,9 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
     }
     int rc = RAD_OK;
     const bool has_rank_scales = cv.is_glp && !cv.rank_scales.empty();
-    if (!cv.is_cast() && !cv.has_token_gates() && !has_rank_scales) {
+    const bool has_probes      = cv.is_glp && cv.has_glp_probes && !cv.probes.empty();
+    const bool has_biases      = cv.is_glp && cv.has_glp_biases && !cv.biases.empty();
+    if (!cv.is_cast() && !cv.has_token_gates() && !has_rank_scales && !has_probes && !has_biases) {
         rc = rad_memcpy_async(d, cv.dir.data(), bytes, s);
     } else {
         std::vector<uint8_t> staging((size_t) bytes, 0);
@@ -2734,6 +3102,12 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
         if (has_rank_scales)
             std::memcpy(staging.data() + lay.off_rank_scales, cv.rank_scales.data(),
                         cv.rank_scales.size() * sizeof(float));
+        if (has_probes)
+            std::memcpy(staging.data() + lay.off_probes, cv.probes.data(),
+                        cv.probes.size() * sizeof(float));
+        if (has_biases)
+            std::memcpy(staging.data() + lay.off_biases, cv.biases.data(),
+                        cv.biases.size() * sizeof(float));
         if (cv.is_cast()) {
             std::memcpy(staging.data() + lay.off_router, cv.cast_router.data(),
                         cv.cast_router.size() * sizeof(float));
@@ -2785,25 +3159,32 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
     return (const float*) d;
 }
 
+static uint64_t hash_glp_salt(const ControlVector& cv, uint64_t h) {
+    if (!cv.rank_scales.empty())
+        h = fnv1a64(cv.rank_scales.data(), cv.rank_scales.size() * sizeof(float), h);
+    if (cv.has_glp_probes && !cv.probes.empty())
+        h = fnv1a64(cv.probes.data(), cv.probes.size() * sizeof(float), h);
+    if (cv.has_glp_biases && !cv.biases.empty())
+        h = fnv1a64(cv.biases.data(), cv.biases.size() * sizeof(float), h);
+    if (cv.has_glp_layer_taus && !cv.glp_layer_taus.empty())
+        h = fnv1a64(cv.glp_layer_taus.data(), cv.glp_layer_taus.size() * sizeof(float), h);
+    h = fnv1a64(&cv.glp_hook_point, sizeof(cv.glp_hook_point), h);
+    h = fnv1a64(&cv.glp_clamp, sizeof(cv.glp_clamp), h);
+    h = fnv1a64(&cv.glp_stream_conv, sizeof(cv.glp_stream_conv), h);
+    h = fnv1a64(&cv.glp_clamp_tau, sizeof(cv.glp_clamp_tau), h);
+    return fnv1a64("glp", 3, h);
+}
+
 uint64_t control_vector_salt(const ControlVector& cv) {
     if (!cv.loaded() || cv.is_noop()) return 0;
     if (cv.is_cast() || cv.has_token_gates() || cv.rank > 1 || cv.per_stream) {
         uint64_t h = hash_table_cast(cv);
-        if (!cv.rank_scales.empty())
-            h = fnv1a64(cv.rank_scales.data(), cv.rank_scales.size() * sizeof(float), h);
+        if (cv.is_glp) h = hash_glp_salt(cv, h);
         return h | 1ull;
     }
     uint64_t h = hash_table(cv);
     if (cv.mode == CvecMode::Add) h = fnv1a64("add", 3, h);
-    if (cv.is_glp) {
-        if (!cv.rank_scales.empty())
-            h = fnv1a64(cv.rank_scales.data(), cv.rank_scales.size() * sizeof(float), h);
-        h = fnv1a64(&cv.glp_hook_point, sizeof(cv.glp_hook_point), h);
-        h = fnv1a64(&cv.glp_clamp, sizeof(cv.glp_clamp), h);
-        h = fnv1a64(&cv.glp_stream_conv, sizeof(cv.glp_stream_conv), h);
-        h = fnv1a64(&cv.glp_clamp_tau, sizeof(cv.glp_clamp_tau), h);
-        h = fnv1a64("glp", 3, h);
-    }
+    if (cv.is_glp) h = hash_glp_salt(cv, h);
     return h | 1ull;
 }
 
@@ -2865,6 +3246,11 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
     if (cv.is_glp && cv.glp_hook_point == RAD_GLP_HOOK_HC_FOLD)
         return fail("control vector: hc_fold_pre_engram requires paired attention writer and "
                     "mean-stream broadcast, which is not supported in control-vector slots");
+    if (cv.is_glp && (cv.has_glp_probes || cv.has_glp_biases ||
+                      cv.glp_clamp != RAD_GLP_CLAMP_NONE || cv.glp_clamp_tau != 0.0f ||
+                      cv.has_glp_layer_taus))
+        return fail("control vector: GLP v4 clamping, affine biases, and oblique probes are not "
+                    "supported in control-vector slots");
     const float strength = cv.user_scale;
     if (cv.is_glp) {
         if (!std::isfinite(strength) || (cv.mode == CvecMode::Project && strength < 0.0f))

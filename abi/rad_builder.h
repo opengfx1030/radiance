@@ -478,7 +478,7 @@ typedef struct RadControlVector {
     int32_t        glp_clamp;       /* RAD_GLP_CLAMP_* */
     int32_t        glp_stream_conv; /* RAD_GLP_STREAM_* */
     float          glp_clamp_tau;   /* half-space clamp threshold tau (default 0.0f) */
-    const float*   glp_layer_taus;  /* device, [n_layers] optional per-layer tau override, or NULL */
+    const float*   glp_layer_taus;  /* host, [n_layers] optional per-layer tau override, or NULL */
 } RadControlVector;
 
 /* ================================================================== weights */
