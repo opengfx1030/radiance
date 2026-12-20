@@ -87,6 +87,7 @@ struct Layer {
      * layer's attention (or the head; tail 0 when an Engram opens the next layer). */
     Junction j_mid{}, j_end{};
     /* Control-vector projection of the wide stream, after this layer's final write. */
+    HcProject attn_proj{};
     HcProject proj{};
     /* The same stream a projection would read, for deriving a vector offline
      * (RADIANCE_HY4_TAPS=1 + RADIANCE_DUMP_BUF=dbg.cvec.<l>:<rows>). Off, not declared. */
@@ -815,6 +816,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
         m.pack_post = decl_copy(b, T, s.hc, RAD_F32, m.tr.post, m.tr.post);
         HY4_NEED(m.pack_h && m.pack_post, "cast (last layer streams and post)");
     }
+    RAD_ARCH_TRY(lay.attn_proj.declare_attn_writer(b, nm.f("blk.%lld.attn_proj", (long long) l),
+                                                   g, l, cvec, m.proj_on, m.tr.y));
     RAD_ARCH_TRY(lay.hc_attn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
     RAD_ARCH_TRY(lay.t_mid.declare(b, nm, T, "resid_mid", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -831,13 +834,15 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     lay.op_ffn_norm = decl_rmsnorm(b, T, E, s.eps, lay.ffn_gain, m.tr.x, m.tr.xn);
     HY4_NEED(lay.op_ffn_norm, "rmsnorm");
     const Codes::Pair* jq = nullptr;
-    if (E % 128 == 0) {
-        const CodeForm f = lay.ffn.premap_in(b, nm, s, l);
-        Codes* cs = codes_of(b);
-        if (cs && f.i8 && f.rot && f.g8 == RAD_SCALE_GROUP) jq = cs->get(E, f.g8, "junc_ffn_in");
+    if (!lay.attn_proj.steered()) {
+        if (E % 128 == 0) {
+            const CodeForm f = lay.ffn.premap_in(b, nm, s, l);
+            Codes* cs = codes_of(b);
+            if (cs && f.i8 && f.rot && f.g8 == RAD_SCALE_GROUP) jq = cs->get(E, f.g8, "junc_ffn_in");
+        }
+        RAD_ARCH_TRY(lay.j_mid.declare(b, s, g, T, m.tr, lay.attn.w.o, 0, lay.attn.post_gain,
+                                       &lay.hc_ffn, lay.ffn_gain, m.tr.xn, 0, lay.attn.op_ar, jq));
     }
-    RAD_ARCH_TRY(lay.j_mid.declare(b, s, g, T, m.tr, lay.attn.w.o, 0, lay.attn.post_gain,
-                                   &lay.hc_ffn, lay.ffn_gain, m.tr.xn, 0, lay.attn.op_ar, jq));
     RAD_ARCH_TRY(lay.t_ffn_in.declare(b, nm, T, "ffn_in_norm", l, RAD_BF16, E, m.tr.xn));
     RAD_ARCH_TRY(lay.ffn.declare(b, nm, s, g, l, m.tr.xn, m.tr.y, m.mw, m.dense_gu, &m.dense_ff,
                                  m.dense_out, msrc, lay.j_mid.codes_if(), &m.mw.sff));
@@ -857,7 +862,14 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     /* The projection reads the streams after this layer's final write, so it is declared after
      * j_end / hc_ffn.declare_post and before the next reader, t_resid. */
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l),
-                                  g, l, cvec, m.proj_on, m.tr.h, s.hc, 0, m.tgate_row_gates));
+                                  g, l, cvec, m.proj_on, m.tr.h, s.hc, 0, m.tgate_row_gates,
+                                  /*allow_hc_fold=*/true));
+    if (cvec && cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+        HcProject::layer_active(cvec, l) && (!lay.proj.steered() || !lay.attn_proj.steered())) {
+        fprintf(stderr, "radiance: hyv4flash: layer %lld failed atomic pairing of fold and "
+                        "companion attention writer\n", (long long) l);
+        return RAD_E_INVAL;
+    }
     /* The stream the projection reads, for deriving a vector from real prompts. Gated by
      * RADIANCE_HY4_CVEC_TAPS, not RADIANCE_HY4_TAPS: the full tap set costs a ~12.4 GiB arena. */
     /* Gate the declare itself, not Tap::declare's `force`: `force` is checked only when taps are
@@ -1410,7 +1422,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.attn.tail_taps(c, rows.n);
         }
         m.calib.after_attn(c, (int)i, rows.n);
-        if (!jm) l.hc_attn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
+        if (!jm) {
+            if (l.attn_proj.steered()) l.attn_proj.step(c, batch, 0, rows.n);
+            l.hc_attn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
+        }
         l.t_mid.step(c, brows(m.tr.h, rows.n), rows.n);
 
         if (!jm) l.hc_ffn.pre(c, m.tr.h, m.tr.x, m.tr.post, rows.n);

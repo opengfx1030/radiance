@@ -1038,7 +1038,7 @@ struct HcProject {
 
     int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
-                int64_t k = 0, rad_buf row_gates = 0) {
+                int64_t k = 0, rad_buf row_gates = 0, bool allow_hc_fold = false) {
         if (!b || !stream || !cv || hc_streams < 1) return RAD_OK;
         if (!width_matches(g, cv, hc_streams)) {
             fprintf(stderr, "radiance: %s: control vector width %lld does not match residual "
@@ -1093,6 +1093,18 @@ struct HcProject {
 
         if (is_glp) {
             if (k != 0) return RAD_OK;
+            if (cv->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+                (!allow_hc_fold || hc_streams <= 1)) {
+                fprintf(stderr, "radiance: %s: hc_fold_pre_engram requires an mHC fold "
+                                "architecture with hc > 1 and paired writer\n", name);
+                return RAD_E_INVAL;
+            }
+            if (allow_hc_fold && cv->glp_hook_point == RAD_GLP_HOOK_POST_LAYER) {
+                fprintf(stderr, "radiance: %s: mHC architecture does not support "
+                                "residual_stream_post_layer; use hc_fold_pre_engram "
+                                "(glp.spec_version >= 3)\n", name);
+                return RAD_E_INVAL;
+            }
             const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
             if (scale == 0.0f) return RAD_OK;
 
@@ -1210,6 +1222,92 @@ struct HcProject {
             so.dir = cv->dir + (size_t) ((layer * rank) + (gj * per)) * (size_t) n;
             ops.push_back(so);
         }
+        return RAD_OK;
+    }
+
+    /* Companion attention output projection (`o_proj` / `wo_b`) required by GLP v3
+     * `hc_fold_pre_engram` (`GLP.md` Rule 8): single-stream [T, n_embd] apply with the
+     * exact same stack and alpha right before `attn_hc.write` / `post_a`. */
+    int declare_attn_writer(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
+                            const RadControlVector* cv, rad_buf mask, rad_buf attn_out) {
+        if (!b || !attn_out || !cv || !mask) return RAD_OK;
+        if (!cv->dir || cv->rank_scales == nullptr ||
+            cv->glp_hook_point != RAD_GLP_HOOK_HC_FOLD)
+            return RAD_OK;
+        if (layer < 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
+        const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
+        if (scale == 0.0f) return RAD_OK;
+        if (cv->n_embd != g.n_embd) {
+            fprintf(stderr, "radiance: %s: companion attention writer width %lld != n_embd (%lld)\n",
+                    name, (long long) cv->n_embd, (long long) g.n_embd);
+            return RAD_E_INVAL;
+        }
+        const int64_t rank = cv->rank > 0 ? cv->rank : 1;
+        n       = g.n_embd;
+        hc      = 1;
+        max_tok = g.max_tok;
+        on      = mask;
+        h       = attn_out;
+        ps      = 0;
+
+        if (rad_op_declared(b, "hc_glp") != 0) {
+            const float tau = cv->glp_layer_taus
+                ? cv->glp_layer_taus[(size_t) layer]
+                : cv->glp_clamp_tau;
+            std::vector<RadParam> params = {
+                RAD_RANGE("M", 1, g.max_tok),
+                RAD_INT("n", n),
+                RAD_INT("hc", 1),
+                RAD_INT("rank", rank),
+                RAD_INT("mode", (int64_t) cv->mode),
+                RAD_INT("stream_conv", (int64_t) RAD_GLP_STREAM_SINGLE),
+                RAD_INT("clamp", (int64_t) cv->glp_clamp),
+                RAD_F64("tau", (double) tau),
+                RAD_STR("dtype", g.dtype)
+            };
+            const rad_op op_glp = rw(b, rad_decl_op(b, "hc_glp", params.data(),
+                                                    (int) params.size(), nullptr, 0),
+                                     {h, mask}, {h});
+            if (!op_glp) {
+                fprintf(stderr, "radiance: %s: companion hc_glp failed at n %lld rank %lld\n",
+                        name, (long long) n, (long long) rank);
+                return RAD_E_INVAL;
+            }
+            SubOp so{};
+            so.op     = op_glp;
+            so.dir    = cv->dir + (size_t) (layer * rank) * (size_t) n;
+            so.scales = cv->rank_scales + (size_t) (layer * rank);
+            so.probes = cv->probes ? (cv->probes + (size_t) (layer * rank) * (size_t) n) : nullptr;
+            so.biases = cv->biases ? (cv->biases + (size_t) (layer * rank)) : nullptr;
+            so.rank   = rank;
+            so.vw     = n;
+            so.is_glp = true;
+            ops.push_back(so);
+            return RAD_OK;
+        }
+
+        if (rank > 1 || cv->probes != nullptr || cv->biases != nullptr ||
+            cv->glp_clamp != RAD_GLP_CLAMP_NONE) {
+            fprintf(stderr, "radiance: %s: companion attention writer requires hc_glp kernel "
+                            "support (unavailable on this plugin)\n", name);
+            return RAD_E_INVAL;
+        }
+        std::vector<RadParam> params = {
+            RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", 1),
+            RAD_F64("scale", (double) scale), RAD_STR("dtype", g.dtype)
+        };
+        const rad_op op_p = rw(b, rad_decl_op(b, "hc_project", params.data(),
+                                              (int) params.size(), nullptr, 0),
+                               {h, mask}, {h});
+        if (!op_p) {
+            fprintf(stderr, "radiance: %s: companion hc_project failed at n %lld\n",
+                    name, (long long) n);
+            return RAD_E_INVAL;
+        }
+        SubOp so{};
+        so.op  = op_p;
+        so.dir = cv->dir + (size_t) (layer * rank) * (size_t) n;
+        ops.push_back(so);
         return RAD_OK;
     }
 

@@ -1981,45 +1981,49 @@ TEST(glp_hook_points_fail_closed_for_unsupported_sites) {
     CHECK(load(make_hp(1, "ffn_out_pre_residual"), n, 4, "hp-ffn.gguf").rc < 0);
     CHECK(load(make_hp(1, "attn_out_pre_residual"), n, 4, "hp-attn.gguf").rc < 0);
     CHECK(load(make_hp(2, "hc_fold_pre_engram"), n, 4, "hp-hc-v2.gguf").rc < 0);
-    CHECK(load(make_hp(3, "hc_fold_pre_engram"), n, 4, "hp-hc-v3.gguf").rc < 0);
-    CHECK(load(make_hp(3, "residual_stream_post_layer"), n, 4, "hp-v3.gguf").rc < 0);
+    CHECK_OK(load(make_hp(3, "hc_fold_pre_engram"), n, 4, "hp-hc-v3-ok.gguf", "", "deepseek41").rc);
+    CHECK(load(make_hp(3, "hc_fold_pre_engram"), n, 4, "hp-hc-v3-badarch.gguf", "", "llama").rc < 0);
+    CHECK_OK(load(make_hp(3, "residual_stream_post_layer"), n, 4, "hp-v3.gguf", "", "qwen35").rc);
+    CHECK(load(make_hp(3, "residual_stream_post_layer"), n, 4, "hp-v3-mhc-bad.gguf", "", "deepseek41").rc < 0);
     CHECK(load(make_hp(2, "unknown_site"), n, 4, "hp-bad.gguf").rc < 0);
 }
 
 TEST(glp_arch_hint_aliases_and_cross_family_refusal) {
     const int64_t n = 16;
-    auto check_alias = [&](const char* hint, const char* arch, bool expect_ok) {
+    auto check_alias = [&](const char* hint, const char* arch, uint32_t ver, const char* hp,
+                           bool expect_ok) {
         GgufWriter w;
         w.strs.push_back({ "general.architecture", "controlvector" });
         w.strs.push_back({ "controlvector.model_hint", hint });
-        w.uints.push_back({ "glp.spec_version", 1 });
+        w.uints.push_back({ "glp.spec_version", ver });
         w.strs.push_back({ "glp.mode", "project" });
+        if (hp) w.strs.push_back({ "glp.hook_point", hp });
         w.tensors.push_back({ "direction.1", make_unit_dir(n, 1) });
         const Loaded l = load(w, n, 4, std::string("alias-") + hint + "-" + arch + ".gguf", "", arch);
         CHECK_EQ(l.rc == RAD_OK, expect_ok);
     };
-    check_alias("qwen3_5", "qwen35", true);
-    check_alias("dsv41", "deepseek41", true);
-    check_alias("glm_moe_dsa", "glm5next", true);
-    check_alias("gemma4", "qwen4exp", false);
+    check_alias("qwen3_5", "qwen35", 1, nullptr, true);
+    check_alias("dsv41", "deepseek41", 3, "hc_fold_pre_engram", true);
+    check_alias("glm_moe_dsa", "glm5next", 3, "hc_fold_pre_engram", true);
+    check_alias("gemma4", "qwen4exp", 1, nullptr, false);
 }
 
 TEST(glp_rank1_works_with_cvec_slots_including_layer0_and_sparse) {
     const int64_t n = 8, n_layers = 4;
     GgufWriter w;
     w.strs.push_back({ "general.architecture", "controlvector" });
-    w.strs.push_back({ "controlvector.model_hint", "deepseek41" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen35" });
     w.uints.push_back({ "glp.spec_version", 2 });
     w.strs.push_back({ "glp.mode", "project" });
     w.strs.push_back({ "glp.layer_scales", "0:0.5,2:2.0" });
     w.tensors.push_back({ "direction.0", make_unit_dir(n, 0) });
     w.tensors.push_back({ "direction.2", make_unit_dir(n, 2) });
 
-    const Loaded l = load(w, n, n_layers, "glp-slots.gguf", "", "deepseek41");
+    const Loaded l = load(w, n, n_layers, "glp-slots.gguf", "", "qwen35");
     CHECK_OK(l.rc);
 
     const std::vector<float> base = rad::control_vector_base_scales(l.cv);
-    rad::CvecSlots slots(2, "deepseek41", n, n_layers, base, true);
+    rad::CvecSlots slots(2, "qwen35", n, n_layers, base, true);
     std::string err;
     CHECK_OK(slots.seed("default", l.cv, &err));
 
@@ -2197,6 +2201,58 @@ TEST(glp_stage1_spec_conformance_fixes) {
         std::vector<float> no_l0 = { 0.0f, 1.0f, 1.0f, 1.0f };
         CHECK(rad::control_vector_fold(l.cv, &folded, &err, &no_l0) < 0);
     }
+}
+
+TEST(glp_v3_hc_fold_pre_engram_and_site_gating) {
+    const int64_t n = 16;
+    auto make_v3 = [&](const char* hp, int layer, uint32_t ver = 3) {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", ver });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.strs.push_back({ "glp.hook_point", hp });
+        w.floats.push_back({ "glp.alpha_default", 2.0f });
+        w.tensors.push_back({ "direction." + std::to_string(layer), make_unit_dir(n, layer) });
+        return w;
+    };
+
+    /* Valid v3 hc_fold_pre_engram on mHC archs -> defaults stream_conv to MEAN, refuses slots. */
+    for (const char* arch : { "deepseek41", "glm5next", "ernie55", "hyv4flash" }) {
+        const Loaded ok = load(make_v3("hc_fold_pre_engram", 1), n, 4,
+                               std::string("v3-ok-") + arch + ".gguf", "", arch);
+        REQUIRE_OK(ok.rc);
+        CHECK_EQ(ok.cv.glp_hook_point, (int) RAD_GLP_HOOK_HC_FOLD);
+        CHECK_EQ(ok.cv.glp_stream_conv, (int) RAD_GLP_STREAM_MEAN);
+        const RadControlVector rv = rad::control_vector_view(ok.cv, nullptr);
+        CHECK_EQ(rv.glp_hook_point, (int32_t) RAD_GLP_HOOK_HC_FOLD);
+        CHECK_EQ(rv.glp_stream_conv, (int32_t) RAD_GLP_STREAM_MEAN);
+
+        /* residual_stream_post_layer must be refused on mHC fold architectures. */
+        CHECK(load(make_v3("residual_stream_post_layer", 1), n, 4,
+                   std::string("v3-badsite-") + arch + ".gguf", "", arch).rc < 0);
+
+        /* direction.0 is invalid at hc_fold_pre_engram (Rule 4 / Rule 8). */
+        CHECK(load(make_v3("hc_fold_pre_engram", 0), n, 4,
+                   std::string("v3-d0-") + arch + ".gguf", "", arch).rc < 0);
+
+        /* CvecSlots cannot arm paired o_proj/wo_b -> refuse hc_fold_pre_engram. */
+        std::vector<float> rows;
+        std::string err;
+        CHECK(rad::control_vector_fold(ok.cv, &rows, &err) < 0);
+    }
+
+    /* Non-mHC arch refuses hc_fold_pre_engram. */
+    for (const char* arch : { "llama", "qwen35", "gemma3", "qwen4exp" }) {
+        CHECK(load(make_v3("hc_fold_pre_engram", 1), n, 4,
+                   std::string("v3-single-") + arch + ".gguf", "", arch).rc < 0);
+    }
+
+    /* Salt differs between post-layer (v3 on qwen35) and hc_fold_pre_engram (v3 on deepseek41). */
+    const Loaded p_l = load(make_v3("residual_stream_post_layer", 1), n, 4, "v3-post.gguf", "", "qwen35");
+    const Loaded f_l = load(make_v3("hc_fold_pre_engram", 1), n, 4, "v3-fold.gguf", "", "deepseek41");
+    REQUIRE_OK(p_l.rc);
+    REQUIRE_OK(f_l.rc);
+    CHECK(rad::control_vector_salt(p_l.cv) != rad::control_vector_salt(f_l.cv));
 }
 
 RAD_TEST_MAIN()

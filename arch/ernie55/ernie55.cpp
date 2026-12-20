@@ -60,6 +60,7 @@ struct Layer {
     ErnieDense dense{};
     ErnieMoe moe{};
     /* Control-vector projection / CAST steering for this layer (arch/common/rad_block_hc.h). */
+    HcProject attn_proj{};
     HcProject proj{};
     /* The layer's calibration inputs (CalibFull sites), -1 where this run records none here: the
      * attention block's input, the query latent, wo_a's eight group inputs, the gated product
@@ -362,6 +363,8 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
         RAD_ARCH_TRY(lay.hca.declare(b, nm, g, l, hcfg, m.hw, ap, &m.hca_caches));
     }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
+    RAD_ARCH_TRY(lay.attn_proj.declare_attn_writer(b, nm.f("blk.%lld.attn_proj", (long long) l),
+                                                   g, l, m.cvec, m.proj_on, m.y));
     RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
     RAD_ARCH_TRY(connection(b, m, lay.ffn_hc, pre, "mlp", l,
                             { m.h1, m.x, m.y, m.h0, m.post, m.comb }));
@@ -381,7 +384,14 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
      * write). Inert when the deployment has no vector or this layer is outside its range
      * (HcProject::declare). */
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, m.cvec,
-                                  m.proj_on, m.h0, kStreams, 0, m.row_gates));
+                                  m.proj_on, m.h0, kStreams, 0, m.row_gates,
+                                  /*allow_hc_fold=*/true));
+    if (m.cvec && m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+        HcProject::layer_active(m.cvec, l) && (!lay.proj.steered() || !lay.attn_proj.steered())) {
+        fprintf(stderr, "radiance: ernie55: layer %d failed atomic pairing of fold and companion "
+                        "attention writer\n", l);
+        return RAD_E_INVAL;
+    }
     /* A drafter tap reads the layer's output: the mean of the streams after its ffn write. */
     for (int t = 0; (m.draft || m.draft_calib) && !g.attn_zero && t < ErnieDspark::kTaps; ++t)
         if (m.tap_at[t] == l) {
@@ -1030,11 +1040,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         /* The split inputs join their gather on every rank, before the attention all_reduce. */
         if (l.cs_gated >= 0) m.calib.tap(c, (size_t)l.cs_gated, T);
-        if (m.ar_post_attn && T <= 32) {
+        if (m.ar_post_attn && T <= 32 && !l.attn_proj.steered()) {
             RAD_ISSUE_N(c, m.ar_post_attn, T, brows(m.y, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T));
         } else {
             if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+            if (l.attn_proj.steered()) l.attn_proj.step(c, batch, 0, T);
             l.attn_hc.write(c, T);
         }
         if (i == 0) {

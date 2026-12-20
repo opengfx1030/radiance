@@ -45,6 +45,7 @@ struct Layer {
     GlmIndexer index{};
     MlpQ dense{};
     MoeQ moe{};
+    HcProject attn_proj{};
     HcProject proj{};
 };
 struct Model {
@@ -491,6 +492,9 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
     }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
     if (!draft) {
+        if (m.cvec && m.proj_on)
+            RAD_ARCH_TRY(lay.attn_proj.declare_attn_writer(b, nm.f("blk.%d.attn_proj", l), g, l,
+                                                           m.cvec, m.proj_on, m.y));
         RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
         ManifoldConn::Wire f{ m.h1, m.x, m.act.x, m.h0, m.post, m.comb };
         ManifoldConn::Src fs{ nm.ckpt("%s.hc_ffn_fn", pre), nm.ckpt("%s.hc_ffn_scale", pre),
@@ -524,7 +528,15 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
         if (m.cvec && m.proj_on) {
             RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, m.cvec,
-                                          m.proj_on, m.h0, 4, 0, m.row_gates));
+                                          m.proj_on, m.h0, 4, 0, m.row_gates,
+                                          /*allow_hc_fold=*/true));
+            if (m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+                HcProject::layer_active(m.cvec, l) &&
+                (!lay.proj.steered() || !lay.attn_proj.steered())) {
+                fprintf(stderr, "radiance: glm5next: layer %d failed atomic pairing of fold and "
+                                "companion attention writer\n", l);
+                return RAD_E_INVAL;
+            }
         }
     }
     return RAD_OK;
@@ -835,6 +847,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         auto& l = m.layers[i];
         l.attn_hc.read(c, T);
         attention(c, l, batch);
+        if (l.attn_proj.steered()) l.attn_proj.step(c, batch, 0, T);
         l.attn_hc.write(c, T);
         l.ffn_hc.read(c, T);
         if (i < 3)

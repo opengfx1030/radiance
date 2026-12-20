@@ -343,6 +343,7 @@ struct Layer {
     int tap_col = -1;
     /* A DSpark stage's context pass: its window key from the projected trunk rows. */
     rad_op d_kv = 0, d_kvf = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0;
+    HcProject attn_proj{};
     HcProject proj{};
 };
 
@@ -1878,6 +1879,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                          RAD_STR("dtype", "bf16"), RAD_INT("exact", g.wire_exact),
                          RAD_INT("min_bytes", g.wire_min_bytes) },
                        {}, { m.attn_out }, { m.attn_out });
+    if (m.cvec && m.proj_on)
+        DS_TRY(L.attn_proj.declare_attn_writer(b, nm.f("blk.%d.attn_proj", l), g, l, m.cvec,
+                                               m.proj_on, m.attn_out));
     L.post_a = op(b, "mhc_post", hcp, {}, { m.attn_out, m.h0, m.post, m.comb }, { m.h1 });
 
     /* ---- the ffn connection and the MoE */
@@ -1887,8 +1891,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { m.h1 },
                  { m.pre_f, m.post, m.comb });
     L.ffn_norm = w("blk.%d.ffn_norm.weight", RAD_F32, { D });
-    L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
-                                 m.act.x);
+    if (!L.attn_proj.steered())
+        L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
+                                     m.act.x);
     /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
      * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
      * Not at four ranks, whose program stays the stock one. */
@@ -1939,9 +1944,16 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     }
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
-    if (m.cvec && m.proj_on)
+    if (m.cvec && m.proj_on) {
         DS_TRY(L.proj.declare(b, nm.f("blk.%d.proj", l), g, l, m.cvec, m.proj_on, m.h0, c.hc, 0,
-                              m.row_gates));
+                              m.row_gates, /*allow_hc_fold=*/true));
+        if (m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD && HcProject::layer_active(m.cvec, l) &&
+            (!L.proj.steered() || !L.attn_proj.steered())) {
+            fprintf(stderr, "radiance: deepseek41: layer %d failed atomic pairing of fold and "
+                            "companion attention writer\n", l);
+            return RAD_E_INVAL;
+        }
+    }
     return RAD_OK;
 }
 
@@ -3487,6 +3499,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
         const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+        if (L.attn_proj.steered()) L.attn_proj.step(x, batch, 0, T);
         if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
