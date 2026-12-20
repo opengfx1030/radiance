@@ -877,6 +877,12 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     out->glp_content_sha256 = glp_sha256;
     out->glp_contrast = glp_contrast;
     out->glp_derived_at = glp_derived_at;
+    if (is_glp) {
+        out->glp_hook_point  = RAD_GLP_HOOK_POST_LAYER;
+        out->glp_clamp       = RAD_GLP_CLAMP_NONE;
+        out->glp_stream_conv = (dir_width > n_embd) ? RAD_GLP_STREAM_CONCAT : RAD_GLP_STREAM_SINGLE;
+        out->glp_clamp_tau   = 0.0f;
+    }
     out->dir.assign((size_t) (out->n_layers * rank * dir_width), 0.0f);
     out->scales.assign((size_t) out->n_layers, 0.0f);
     out->rank_scales.assign((size_t) (out->n_layers * rank), 0.0f);
@@ -909,9 +915,6 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 if (!std::isfinite(eff))
                     return fail("control vector " + path + ": " + t->name + " scale overflows f32");
                 out->rank_scales[(size_t) (l * rank + j)] = eff;
-                if (rank > 1) {
-                    for (int64_t i = 0; i < dir_width; ++i) dst[i] *= eff;
-                }
                 if (j == 0) out->norms[(size_t) l] = 1.0f;
                 continue;
             }
@@ -957,10 +960,6 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                 if (!std::isfinite(eff))
                     return fail("control vector " + path + ": " + t->name + " scale overflows f32");
                 out->rank_scales[(size_t) (l * rank + j)] = eff;
-                if (rank > 1) {
-                    const float sf = std::sqrt(eff);
-                    for (int64_t i = 0; i < dir_width; ++i) dst[i] *= sf;
-                }
                 if (j == 0) out->norms[(size_t) l] = 1.0f;
             } else {
                 out->norms[(size_t) l] = (float) norm;
@@ -2499,6 +2498,7 @@ uint64_t hash_table_cast(const ControlVector& cv) {
 }
 
 struct CastDevLayout {
+    int64_t off_rank_scales  = 0;
     int64_t off_router       = 0;
     int64_t off_rmap         = 0;
     int64_t off_seq_route    = 0;
@@ -2522,11 +2522,16 @@ int64_t align64(int64_t n) { return (n + 63) & ~int64_t(63); }
 CastDevLayout cast_dev_layout(const ControlVector& cv) {
     CastDevLayout l{};
     const int64_t dir_bytes = (int64_t) cv.dir.size() * 4;
-    if (!cv.is_cast() && !cv.has_token_gates()) {
+    const bool has_rank_scales = cv.is_glp && !cv.rank_scales.empty();
+    if (!cv.is_cast() && !cv.has_token_gates() && !has_rank_scales) {
         l.total_bytes = dir_bytes;
         return l;
     }
     int64_t cur = align64(dir_bytes);
+    if (has_rank_scales) {
+        l.off_rank_scales = cur;
+        cur               = align64(cur + (int64_t) cv.rank_scales.size() * 4);
+    }
     if (cv.is_cast()) {
         l.off_router    = cur;
         cur             = align64(cur + (int64_t) cv.cast_router.size() * 4);
@@ -2599,9 +2604,16 @@ RadControlVector control_vector_view(const ControlVector& cv, const float* dir_d
     v.rank = cv.rank > 0 ? cv.rank : (cv.dir.empty() ? 0 : 1);
     v.per_stream = cv.per_stream ? 1 : 0;
     v.mode = (int64_t) cv.mode;
-    if ((cv.is_cast() || cv.has_token_gates()) && dir_device) {
+    v.glp_hook_point  = (int32_t) cv.glp_hook_point;
+    v.glp_clamp       = (int32_t) cv.glp_clamp;
+    v.glp_stream_conv = (int32_t) cv.glp_stream_conv;
+    v.glp_clamp_tau   = cv.glp_clamp_tau;
+    const bool has_rank_scales = cv.is_glp && !cv.rank_scales.empty();
+    if ((cv.is_cast() || cv.has_token_gates() || has_rank_scales) && dir_device) {
         const CastDevLayout lay = cast_dev_layout(cv);
         const char* base = (const char*) dir_device;
+        if (has_rank_scales)
+            v.rank_scales = (const float*) (base + lay.off_rank_scales);
         if (cv.is_cast()) {
             v.cast_router          = (const float*)   (base + lay.off_router);
             v.cast_rmap            = (const int32_t*) (base + lay.off_rmap);
@@ -2679,12 +2691,16 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
         return nullptr;
     }
     int rc = RAD_OK;
-    if (!cv.is_cast() && !cv.has_token_gates()) {
+    const bool has_rank_scales = cv.is_glp && !cv.rank_scales.empty();
+    if (!cv.is_cast() && !cv.has_token_gates() && !has_rank_scales) {
         rc = rad_memcpy_async(d, cv.dir.data(), bytes, s);
     } else {
         std::vector<uint8_t> staging((size_t) bytes, 0);
         if (!cv.dir.empty())
             std::memcpy(staging.data(), cv.dir.data(), cv.dir.size() * sizeof(float));
+        if (has_rank_scales)
+            std::memcpy(staging.data() + lay.off_rank_scales, cv.rank_scales.data(),
+                        cv.rank_scales.size() * sizeof(float));
         if (cv.is_cast()) {
             std::memcpy(staging.data() + lay.off_router, cv.cast_router.data(),
                         cv.cast_router.size() * sizeof(float));

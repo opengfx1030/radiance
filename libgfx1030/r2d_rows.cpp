@@ -78,6 +78,15 @@
  * the key renames are marked.
  */
 
+static const RadConstraint cHcGlp[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("rank", 1), C_LE("rank", 64),
+    C_GE("mode", 0), C_LE("mode", 1),
+    C_GE("stream_conv", 0), C_LE("stream_conv", 3),
+    C_GE("clamp", 0), C_LE("clamp", 1),
+    C_IN("dtype", "bf16"),
+};
+
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
@@ -4886,6 +4895,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cHcPlain), NOTUNE,
   nullptr, nullptr, r2d_rad_hc_write, nullptr, nullptr, nullptr,
   r2d_shape_hc_write },
+
+{ "hc_glp_bf16", "hc_glp", "norm",
+  "GLP v1-v4 rank-k steer: single/mean/per_stream/concat, relu clamp, oblique probe/bias",
+  "any M, any n, hc 1..8, rank 1..64",
+  "bf16 stream, f32 v/scales/w?/b?, i32 switch",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcGlp), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_glp, nullptr, nullptr, nullptr,
+  r2d_shape_hc_glp },
 
 { "hc_project_bf16", "hc_project", "norm",
   "control vector: project (on > 0) or add (on < 0) over hc streams",

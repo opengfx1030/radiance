@@ -1793,6 +1793,11 @@ TEST(glp_v1_loads_project_with_alpha_default_and_content_sha256) {
     const RadControlVector rv = rad::control_vector_view(l.cv, dummy_dev);
     CHECK_EQ(rv.rank, (int64_t) 1);
     CHECK_NEAR(rv.scales[0], 2.5f, 1e-5);
+    CHECK(rv.rank_scales != nullptr);
+    CHECK_EQ(rv.glp_hook_point, (int32_t) RAD_GLP_HOOK_POST_LAYER);
+    CHECK_EQ(rv.glp_clamp, (int32_t) RAD_GLP_CLAMP_NONE);
+    CHECK_EQ(rv.glp_stream_conv, (int32_t) RAD_GLP_STREAM_SINGLE);
+    CHECK_NEAR(rv.glp_clamp_tau, 0.0f, 1e-6);
     CHECK(rad::control_vector_salt(l.cv) != 0);
 }
 
@@ -1931,12 +1936,17 @@ TEST(glp_v2_rank_k_with_dir_and_layer_scales) {
         }
         return (float) s;
     };
-    CHECK_NEAR(dir_norm2(1, 0), 2.0f * 1.0f  * 1.5f, 1e-4);
-    CHECK_NEAR(dir_norm2(1, 1), 2.0f * 0.5f  * 1.5f, 1e-4);
-    CHECK_NEAR(dir_norm2(1, 2), 2.0f * 0.25f * 1.5f, 1e-4);
-    CHECK_NEAR(dir_norm2(2, 0), 2.0f * 1.0f  * 0.5f, 1e-4);
-    CHECK_NEAR(dir_norm2(2, 1), 2.0f * 0.5f  * 0.5f, 1e-4);
-    CHECK_NEAR(dir_norm2(2, 2), 2.0f * 0.25f * 0.5f, 1e-4);
+    /* Rule 5: rank-k directions stay unit-normed in cv.dir; alpha_{L,j} lives in rank_scales. */
+    CHECK_NEAR(dir_norm2(1, 0), 1.0f, 1e-4);
+    CHECK_NEAR(dir_norm2(1, 1), 1.0f, 1e-4);
+    CHECK_NEAR(dir_norm2(1, 2), 1.0f, 1e-4);
+    CHECK_NEAR(dir_norm2(2, 0), 1.0f, 1e-4);
+    CHECK_NEAR(dir_norm2(2, 1), 1.0f, 1e-4);
+    CHECK_NEAR(dir_norm2(2, 2), 1.0f, 1e-4);
+    CHECK(rad::control_vector_device_bytes(ok.cv) > (int64_t) (ok.cv.dir.size() * sizeof(float)));
+    const float dummy_dev[1] = { 0.0f };
+    const RadControlVector ok_v = rad::control_vector_view(ok.cv, dummy_dev);
+    CHECK(ok_v.rank_scales != nullptr);
 
     /* Fail-closed: spec_version=1 with rank > 1. */
     CHECK(load(make_v2(1, true), n, 4, "glp-v2-badver.gguf").rc < 0);

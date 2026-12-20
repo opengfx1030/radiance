@@ -966,8 +966,14 @@ struct HcCastTgateAdd {
 /* Unified per-layer control-vector dispatcher (Project/Add + CAST v3 router/steering/gates). */
 struct HcProject {
     struct SubOp {
-        rad_op       op  = 0;
-        const float* dir = nullptr;
+        rad_op       op     = 0;
+        const float* dir    = nullptr;
+        const float* scales = nullptr;
+        const float* probes = nullptr;
+        const float* biases = nullptr;
+        int64_t      rank   = 1;
+        int64_t      vw     = 0;
+        bool         is_glp = false;
     };
     std::vector<SubOp> ops;          /* hc_project op(s) for Project / Add modes (rank >= 1) */
     rad_buf            on = 0;
@@ -1074,6 +1080,7 @@ struct HcProject {
         }
 
         if (!cv->dir) return RAD_OK;
+        const bool is_glp = (cv->rank_scales != nullptr);
         const bool widened = (hc_streams > 1 && !cv->per_stream &&
                               cv->n_embd == g.n_embd * hc_streams);
         if (!widened && cv->n_embd != g.n_embd) {
@@ -1083,6 +1090,82 @@ struct HcProject {
             return RAD_E_INVAL;
         }
         const int64_t rank = cv->rank > 0 ? cv->rank : 1;
+
+        if (is_glp) {
+            if (k != 0) return RAD_OK;
+            const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
+            if (scale == 0.0f) return RAD_OK;
+
+            const int stream_conv = (hc_streams == 1)
+                ? RAD_GLP_STREAM_SINGLE
+                : (widened ? RAD_GLP_STREAM_CONCAT : cv->glp_stream_conv);
+            if (stream_conv == RAD_GLP_STREAM_CONCAT && cv->n_embd != g.n_embd * hc_streams) {
+                fprintf(stderr, "radiance: %s: concat GLP width %lld != hc*n (%lld)\n",
+                        name, (long long) cv->n_embd, (long long) (g.n_embd * hc_streams));
+                return RAD_E_INVAL;
+            }
+            if (stream_conv != RAD_GLP_STREAM_CONCAT && cv->n_embd != g.n_embd) {
+                fprintf(stderr, "radiance: %s: GLP width %lld != n_embd (%lld)\n",
+                        name, (long long) cv->n_embd, (long long) g.n_embd);
+                return RAD_E_INVAL;
+            }
+
+            if (rad_op_declared(b, "hc_glp") != 0) {
+                n       = g.n_embd;
+                hc      = hc_streams;
+                max_tok = g.max_tok;
+                on      = mask;
+                h       = stream;
+                ps      = 0;
+                const int64_t vw = (stream_conv == RAD_GLP_STREAM_CONCAT)
+                    ? (hc_streams * g.n_embd)
+                    : g.n_embd;
+                const float tau = cv->glp_layer_taus
+                    ? cv->glp_layer_taus[(size_t) layer]
+                    : cv->glp_clamp_tau;
+                std::vector<RadParam> params = {
+                    RAD_RANGE("M", 1, g.max_tok),
+                    RAD_INT("n", n),
+                    RAD_INT("hc", hc),
+                    RAD_INT("rank", rank),
+                    RAD_INT("mode", (int64_t) cv->mode),
+                    RAD_INT("stream_conv", (int64_t) stream_conv),
+                    RAD_INT("clamp", (int64_t) cv->glp_clamp),
+                    RAD_F64("tau", (double) tau),
+                    RAD_STR("dtype", g.dtype)
+                };
+                const rad_op op_glp = rw(b, rad_decl_op(b, "hc_glp", params.data(),
+                                                        (int) params.size(), nullptr, 0),
+                                         {h, mask}, {h});
+                if (!op_glp) {
+                    fprintf(stderr, "radiance: %s: hc_glp resolves to no kernel at n %lld, "
+                                    "hc %lld, rank %lld -- this rank cannot serve the control vector\n",
+                            name, (long long) n, (long long) hc, (long long) rank);
+                    return RAD_E_INVAL;
+                }
+                SubOp so{};
+                so.op     = op_glp;
+                so.dir    = cv->dir + (size_t) (layer * rank) * (size_t) vw;
+                so.scales = cv->rank_scales + (size_t) (layer * rank);
+                so.probes = cv->probes ? (cv->probes + (size_t) (layer * rank) * (size_t) vw) : nullptr;
+                so.biases = cv->biases ? (cv->biases + (size_t) (layer * rank)) : nullptr;
+                so.rank   = rank;
+                so.vw     = vw;
+                so.is_glp = true;
+                ops.push_back(so);
+                return RAD_OK;
+            }
+
+            if (rank > 1 || cv->probes != nullptr || cv->biases != nullptr ||
+                cv->glp_clamp != RAD_GLP_CLAMP_NONE ||
+                (hc_streams > 1 && (stream_conv == RAD_GLP_STREAM_MEAN ||
+                                    stream_conv == RAD_GLP_STREAM_SINGLE))) {
+                fprintf(stderr, "radiance: %s: GLP vector requires hc_glp kernel support "
+                                "(unavailable on this plugin)\n", name);
+                return RAD_E_INVAL;
+            }
+        }
+
         const int64_t eff_ps = (!widened && cv->per_stream) ? 1 : 0;
         const int64_t per    = eff_ps ? hc_streams : 1;
         if (rank % per != 0) {
@@ -1142,6 +1225,20 @@ struct HcProject {
         if (ops.empty()) return;
         const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
         for (const SubOp& so : ops) {
+            if (so.is_glp) {
+                auto issue_glp = [&](const int32_t* mptr) {
+                    RAD_ISSUE_N(c_, so.op, rows,
+                                brow_slice(h, r0, rows, hc * n),
+                                praw(so.dir, RAD_F32, so.rank * so.vw),
+                                praw(so.scales, RAD_F32, so.rank),
+                                praw(mptr, RAD_I32, rows),
+                                so.probes ? praw(so.probes, RAD_F32, so.rank * so.vw) : RAD_NONE,
+                                so.biases ? praw(so.biases, RAD_F32, so.rank) : RAD_NONE);
+                };
+                if (batch->control_vector & 1) issue_glp(mask + r0);
+                if (batch->control_vector & 2) issue_glp(mask + max_tok + r0);
+                continue;
+            }
             if (batch->control_vector & 1) {
                 RAD_ISSUE_N(c_, so.op, rows,
                             brow_slice(h, r0, rows, hc * n),
