@@ -2376,12 +2376,13 @@ static void attn_mixed_step_case(const Plugin& pl) {
 
 /* The windowed kernels' other masks, against an f64 oracle with a negative control (libr2d's own
  * check: r4d_selftest has none for these). `form`: 's' attn_paged_sink (a logit a head, no value),
- * 'a' attn_paged_(qrow_)ahead (non-causal, the window bounding the keys behind only), 'w'
- * attn_paged_anchor_window (the sequence's first query anchors every row's causal limit and
- * window), 't' attn_paged_qrow_tree (a tree verify: a row inside the block sees itself and its
- * ancestors, its window measured from the block's first position plus its depth). `kv_dtype` bf16
- * or i8; one sequence, two kv heads. q_len 64 and up takes the WMMA kernel where the form allows
- * it (sink, ahead), below it the scalar kernel and its split-KV. */
+ * 'a' attn_paged_(qrow_)ahead (non-causal, the window bounding the keys behind only), 'b' the
+ * plain row non-causal (the window bounding both sides), 'w' attn_paged_anchor_window (the
+ * sequence's first query anchors every row's causal limit and window), 't' attn_paged_qrow_tree (a
+ * tree verify: a row inside the block sees itself and its ancestors, its window measured from the
+ * block's first position plus its depth). `kv_dtype` bf16 or i8; one sequence, two kv heads. q_len
+ * 64 and up takes the WMMA kernel where the form allows it (sink, ahead, two-sided), below it the
+ * scalar kernel and its split-KV. */
 static void attn_window_form_case(const Plugin& pl, const char* name, char form, int64_t head_dim,
                                   int64_t gqa, int64_t q_len, const char* kv_dtype, int window,
                                   int64_t ctx) {
@@ -2393,7 +2394,7 @@ static void attn_window_form_case(const Plugin& pl, const char* name, char form,
     const bool i8 = !std::strcmp(kv_dtype, "i8");
     const int kvq = i8 ? 3 : 0;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq), ew = i8 ? 1 : 2;
-    const int causal = form == 'a' ? 0 : 1;
+    const int causal = form == 'a' || form == 'b' ? 0 : 1;
     const double scale = 1.0 / std::sqrt((double)head_dim);
 
     std::vector<uint16_t> qh((size_t)(q_len * q_heads * head_dim));
@@ -2443,6 +2444,7 @@ static void attn_window_form_case(const Plugin& pl, const char* name, char form,
             return window <= 0 || tbase - j < window;
         }
         if (form == 'a') return j < ctx && (window <= 0 || pos - j < window);
+        if (form == 'b') return j < ctx && (window <= 0 || (pos - j < window && j - pos < window));
         if (j > pos) return false;
         int64_t wq = pos;
         if (form == 't' && par[(size_t)i] != -2 && i < 64) {
@@ -40224,6 +40226,42 @@ static void device_phase(const Plugin& pl) {
                 attn_varlen_numeric_case(pl, w256.c_str(), 256, 2, kvd, win, { 129, 5, 70, 40 },
                                          { 1300, 5, 70, 211 }, hole);
         }
+        /* A key tile skips the mask when it lies inside every row of the query tile's window.
+         * The exact fits, window 32, q_len 66 (the last tile two positions, ctx-2 and ctx-1): at
+         * ctx 193 the tile at 160 is one key too old for the last row (192 - 160 == 32) and must
+         * stay masked; at ctx 192 it is just inside (191 - 160 < 32) and takes the shortcut. */
+        for (const int64_t c : { (int64_t)193, (int64_t)192 })
+            attn_numeric_case(pl, w256.c_str(), 256, 2, 66, kvd, 32, c);
+    }
+    /* The same fits at h256's other gqas, whose 8-bit caches take the same LDS layouts: gqa 4
+     * and 8 end q_len 66 on a two-position tile as gqa 2 does; gqa 1 holds all 66 positions in
+     * one query tile (127..192 at ctx 193) and needs window 96 for the tile at 96 to be the
+     * edge. */
+    for (const char* kvd : { "fp8_e4m3", "i8" }) {
+        const char* kn = !std::strcmp(kvd, "i8") ? "i8kv" : "fp8kv";
+        for (const int64_t g : { (int64_t)1, (int64_t)4, (int64_t)8 }) {
+            const std::string n = fmt("attn_window_h256_gqa%lld_%s", (long long)g, kn);
+            for (const int64_t c : { (int64_t)193, (int64_t)192 })
+                attn_numeric_case(pl, n.c_str(), 256, g, 66, kvd, g == 1 ? 96 : 32, c);
+        }
+    }
+    /* The same two fits for the open-ended window (non-causal, bounded behind only), and the
+     * two-sided window (form 'b', as Gemma 4's image spans run it). At gqa 8, 16 positions a
+     * query tile: at ctx 79 (positions 15..78) the tile at 16 ends one key past the first row's
+     * window (31 - 15 == 16) and must stay masked; at ctx 80 it lies inside it. At gqa 2, one
+     * 64-position tile, window 48: at ctx 159 (95..158) the tile at 128 ends exactly 48 past 95;
+     * at ctx 160 it lies inside. */
+    for (const char* kvd : { "bf16", "i8" }) {
+        const char* kn = !std::strcmp(kvd, "i8") ? "i8kv" : "bf16kv";
+        const std::string a = fmt("attn_ahead_h256_gqa2_%s", kn);
+        const std::string b = fmt("attn_window_h256_gqa8_%s", kn);
+        const std::string b2 = fmt("attn_window_h256_gqa2_%s", kn);
+        for (const int64_t c : { (int64_t)193, (int64_t)192 })
+            attn_window_form_case(pl, a.c_str(), 'a', 256, 2, 66, kvd, 32, c);
+        for (const int64_t c : { (int64_t)79, (int64_t)80 })
+            attn_window_form_case(pl, b.c_str(), 'b', 256, 8, 64, kvd, 16, c);
+        for (const int64_t c : { (int64_t)159, (int64_t)160 })
+            attn_window_form_case(pl, b2.c_str(), 'b', 256, 2, 64, kvd, 48, c);
     }
     /* LFM3: 16 query heads over 4 kv heads at head_dim 128, full and with its 256-token window; the
      * rows take what the decode leg's band (q_len <= 16) leaves. Launches, then numeric checks, the
