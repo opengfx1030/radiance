@@ -1040,7 +1040,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool vit = vit_weights && !why_not;
     s.mrope = vit;
     RAD_ARCH_TRY(buffers(b, m));
-    m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec, s.hc);
     m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
     m.embed = mk(b, "embed_lookup",

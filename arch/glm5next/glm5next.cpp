@@ -739,7 +739,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.expand = copy(b, g, m.x, m.h0);
     m.cvec = ctx->cvec;
     if (m.cvec) {
-        m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
+        m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec, 4);
         m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
     }
     m.layers.resize(45);

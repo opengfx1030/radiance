@@ -997,17 +997,21 @@ struct HcProject {
         return false;
     }
 
+    static bool width_matches(const Geom& g, const RadControlVector* cv, int64_t hc_streams) {
+        if (!cv || !cv->dir) return true;
+        const bool widened = (hc_streams > 1 && !cv->per_stream &&
+                              cv->n_embd == g.n_embd * hc_streams);
+        return widened || cv->n_embd == g.n_embd;
+    }
+
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
-                                const RadControlVector* cv) {
+                                const RadControlVector* cv, int64_t hc_streams = 1) {
         if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
         if (!cv || (!cv->dir && !cv->tgate_tbl) || cv->n_layers <= 0) return 0;
-        const bool valid_width = (cv->n_embd == g.n_embd) ||
-                                 (cv->n_embd > g.n_embd && (cv->n_embd % g.n_embd) == 0 &&
-                                  (cv->n_embd / g.n_embd) <= 8);
-        if (!valid_width) {
+        if (!width_matches(g, cv, hc_streams)) {
             fprintf(stderr, "radiance: %s: the control vector is %lld wide and this model's "
-                            "residual streams are %lld; not steering it\n",
-                    name, (long long) cv->n_embd, (long long) g.n_embd);
+                            "residual streams are %lld (hc=%lld); not steering it\n",
+                    name, (long long) cv->n_embd, (long long) g.n_embd, (long long) hc_streams);
             return 0;
         }
         RadBufDecl d{};
@@ -1029,7 +1033,14 @@ struct HcProject {
     int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
                 int64_t k = 0, rad_buf row_gates = 0) {
-        if (!b || !mask || !stream || !cv || hc_streams < 1) return RAD_OK;
+        if (!b || !stream || !cv || hc_streams < 1) return RAD_OK;
+        if (!width_matches(g, cv, hc_streams)) {
+            fprintf(stderr, "radiance: %s: control vector width %lld does not match residual "
+                            "width %lld (hc=%lld)\n",
+                    name, (long long) cv->n_embd, (long long) g.n_embd, (long long) hc_streams);
+            return RAD_E_INVAL;
+        }
+        if (!mask) return RAD_OK;
         if (layer < 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
 
         if (cv->mode == RAD_CVEC_MODE_CAST) {

@@ -1269,12 +1269,6 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
 int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried) {
     const std::string arch = meta_.arch_id ? meta_.arch_id : "";
     const int n = cfg_.control_vector_slots;
-    if (!CvecSlots::fits(n, meta_.n_layers, meta_.n_embd)) {
-        RAD_ERR("--control-vector-slots %d: a table of %d x %lld x %lld elements is past what a "
-                "row's int32 switch can address", n, n, (long long)meta_.n_layers,
-                (long long)meta_.n_embd);
-        return RAD_E_INVAL;
-    }
     /* No file is required unless the default is to start on; one that is found must load, and
      * fills slot 0. */
     if (file.empty() && cfg_.control_vector == "on") {
@@ -1296,17 +1290,25 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                 "supported with --control-vector-slots", file.c_str());
         return RAD_E_UNSUPPORTED;
     }
-    /* The whole table, each layer above 0 declared with the found file's scale where it steers and
-     * 1 elsewhere: what a slot holds is folded into its rows against these
-     * (control_vector_fold), and an empty slot's rows are zero. */
+    const int64_t slot_embd = !file.empty() ? cv.n_embd : meta_.n_embd;
+    if (!CvecSlots::fits(n, meta_.n_layers, slot_embd)) {
+        RAD_ERR("--control-vector-slots %d: a table of %d x %lld x %lld elements is past what a "
+                "row's int32 switch can address", n, n, (long long)meta_.n_layers,
+                (long long)slot_embd);
+        return RAD_E_INVAL;
+    }
+    cfg_.cvec_slot_embd = slot_embd;
+    /* The whole table, each layer above 0 declared with the found file's scale where it steers
+     * and 1 elsewhere (empty tables start with layer 0 disabled so unsteered slots keep layer 0
+     * unhooked, while a GLP startup file with direction.0 arms layer 0 for every slot). */
     std::vector<float> base = control_vector_base_scales(cv);
     if (base.empty()) {
         base.assign((size_t)meta_.n_layers, 1.0f);
         base[0] = 0.0f;
     }
-    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base);
+    auto slots = std::make_unique<CvecSlots>(n, arch, slot_embd, meta_.n_layers, base);
     ControlVector table;
-    table.n_embd = meta_.n_embd;
+    table.n_embd = slot_embd;
     table.n_layers = meta_.n_layers;
     table.first = (cv.is_glp && !base.empty() && base[0] != 0.0f) ? 0 : 1;
     table.last = (int)meta_.n_layers - 1;
@@ -1944,7 +1946,17 @@ int Engine::declare() {
             return RAD_E_INVAL;
         }
     }
-    if (cvec_.loaded()) {
+    if (cvec_.loaded() && !cvec_slots_ && cvec_.is_noop()) {
+        RAD_INFO("control vectors: %s (GLP v%u, alpha=0 no-op): leaving model bit-identical to "
+                 "unsteered stock", cvec_.path.c_str(), cvec_.glp_spec_version);
+        cvec_views_.clear();
+        cvec_salt_ = 0;
+        cvec_default_.store(false);
+        cvec_set_cast_mode(&cvec_cast_, false);
+        cvec_ = ControlVector{};
+        decide("control vectors", "noop (alpha=0)",
+               "GLP alpha=0 no-op; no steering hooks declared");
+    } else if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
         /* With slots each request carries its slot's salt (Request::cvec_salt). */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
@@ -2035,7 +2047,17 @@ int Engine::declare() {
             /* This rank's copy of the control vector's directions, on the device the thread has
              * just bound. Uploaded outside the program's arena: it is not a weight (it is not in
              * the container) and not an activation (it lives for the deployment). */
-            if (cvec_.loaded()) {
+            if (cvec_.loaded() && !cvec_slots_ && cvec_.is_noop()) {
+        RAD_INFO("control vectors: %s (GLP v%u, alpha=0 no-op): leaving model bit-identical to "
+                 "unsteered stock", cvec_.path.c_str(), cvec_.glp_spec_version);
+        cvec_views_.clear();
+        cvec_salt_ = 0;
+        cvec_default_.store(false);
+        cvec_set_cast_mode(&cvec_cast_, false);
+        cvec_ = ControlVector{};
+        decide("control vectors", "noop (alpha=0)",
+               "GLP alpha=0 no-op; no steering hooks declared");
+    } else if (cvec_.loaded()) {
                 const float* d = control_vector_upload(cvec_, ri);
                 if (!d) {
                     st[(size_t)ri] = RAD_E_DEVICE;

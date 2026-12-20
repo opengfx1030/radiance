@@ -2075,4 +2075,118 @@ TEST(glp_widened_hc_stream_and_qwen4_exp_hint) {
     CHECK(load(w_mix, n_embd, 4, "glp-widened-mix.gguf", "", "qwen4exp").rc < 0);
 }
 
+TEST(glp_stage1_spec_conformance_fixes) {
+    const int64_t n = 16;
+
+    /* 1. Missing glp.spec_version on a glp.* file must fail closed. */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.tensors.push_back({ "direction.1", make_unit_dir(n, 1) });
+        CHECK(load(w, n, 4, "glp-no-specver.gguf").rc < 0);
+    }
+
+    /* 2. Companion JSON must not override glp.alpha_default or tensor layer_range. */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 1 });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.floats.push_back({ "glp.alpha_default", 2.5f });
+        w.strs.push_back({ "glp.derived_at", "ffn_out_pre_residual" });
+        w.tensors.push_back({ "direction.1", make_unit_dir(n, 1) });
+        w.tensors.push_back({ "direction.2", make_unit_dir(n, 2) });
+        const Loaded l = load(w, n, 4, "glp-json-override.gguf",
+                              R"({"mode":"project","scale":9.0,"layer_range":[2,2]})");
+        REQUIRE_OK(l.rc);
+        CHECK_NEAR(l.cv.user_scale, 2.5f, 1e-5);
+        CHECK_EQ(l.cv.first, 1);
+        CHECK_EQ(l.cv.last, 2);
+        CHECK_EQ(l.cv.glp_derived_at, std::string("ffn_out_pre_residual"));
+    }
+
+    /* 3. F16 direction tensors are rejected for GLP files (must be F32). */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 1 });
+        w.strs.push_back({ "glp.mode", "project" });
+        std::vector<uint16_t> f16((size_t)n, half_of_1024ths(256));
+        w.tensors.push_back({ "direction.1", {}, 1, 1 /* F16 */, std::move(f16) });
+        CHECK(load(w, n, 4, "glp-f16.gguf").rc < 0);
+    }
+
+    /* 4. Rule 10: alpha=0 is accepted as a valid bit-identical no-op. */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 1 });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.floats.push_back({ "glp.alpha_default", 0.0f });
+        w.tensors.push_back({ "direction.1", make_unit_dir(n, 1) });
+        const Loaded l = load(w, n, 4, "glp-alpha0.gguf");
+        REQUIRE_OK(l.rc);
+        CHECK(l.cv.is_noop());
+        CHECK_EQ(rad::control_vector_salt(l.cv), 0ull);
+        std::vector<float> rows;
+        std::string why;
+        CHECK_OK(rad::control_vector_fold(l.cv, &rows, &why));
+        for (float v : rows) CHECK_EQ(v, 0.0f);
+    }
+
+    /* 5. dir_scales[0] is preserved through control_vector_fold and CvecSlots::retune. */
+    {
+        GgufWriter w;
+        w.strs.push_back({ "general.architecture", "controlvector" });
+        w.uints.push_back({ "glp.spec_version", 2 });
+        w.strs.push_back({ "glp.mode", "project" });
+        w.floats.push_back({ "glp.alpha_default", 2.0f });
+        w.strs.push_back({ "glp.dir_scales", "0.25" });
+        w.strs.push_back({ "glp.layer_scales", "0:2.0" });
+        w.tensors.push_back({ "direction.0", make_unit_dir(n, 0) });
+        const Loaded l = load(w, n, 4, "glp-dirscale0.gguf");
+        REQUIRE_OK(l.rc);
+        CHECK_NEAR(l.cv.scales[0], 1.0f, 1e-5); /* 2.0 * 0.25 * 2.0 */
+
+        std::vector<float> base(4, 1.0f);
+        std::vector<float> folded;
+        std::string err;
+        CHECK_OK(rad::control_vector_fold(l.cv, &folded, &err, &base));
+        double ss = 0.0;
+        for (int64_t i = 0; i < n; ++i) ss += (double)folded[(size_t)i] * folded[(size_t)i];
+        CHECK_NEAR(ss, 1.0, 1e-5);
+
+        rad::CvecSlots slots(2, "qwen35", n, 4, base, true);
+        CHECK_OK(slots.seed("default", l.cv, &err));
+        rad::CvecTune up;
+        up.strength = 4.0f;
+        std::vector<float> written;
+        CHECK_OK(slots.retune("default", up, [&](int, const std::vector<float>& r, std::string*) {
+            written = r;
+            return (int)RAD_OK;
+        }, &err));
+        double ss2 = 0.0;
+        for (int64_t i = 0; i < n; ++i) ss2 += (double)written[(size_t)i] * written[(size_t)i];
+        CHECK_NEAR(ss2, 2.0, 1e-5); /* sqrt(4.0 * 0.25 * 2.0 / 1.0)^2 = 2.0 */
+
+        /* Retune GLP slot to strength 0.0 -> valid no-op with salt 0 / noop lease. */
+        rad::CvecTune z;
+        z.strength = 0.0f;
+        CHECK_OK(slots.retune("default", z, [&](int, const std::vector<float>& r, std::string*) {
+            written = r;
+            return (int)RAD_OK;
+        }, &err));
+        rad::CvecSlots::Lease lease;
+        CHECK_OK(slots.acquire("default", &lease, &err));
+        CHECK(lease.noop);
+        CHECK_EQ(lease.salt, 0ull);
+
+        /* Uploading a layer-0 GLP vector into a slot table whose layer 0 is unarmed (base[0]==0)
+         * fails closed instead of silently dropping direction.0. */
+        std::vector<float> no_l0 = { 0.0f, 1.0f, 1.0f, 1.0f };
+        CHECK(rad::control_vector_fold(l.cv, &folded, &err, &no_l0) < 0);
+    }
+}
+
 RAD_TEST_MAIN()

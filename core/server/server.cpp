@@ -681,19 +681,29 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             Request rq;
             rq.prompt = r.prompts[p].tokens;
             rq.sp = r.sp;
-            rq.sp.use_control_vector = projection_on;
-            rq.cvec_offset = cvec.offset;
-            rq.cvec_salt = cvec2.hold ? control_vector_combine_salt(cvec.salt, cvec2.salt)
-                                      : cvec.salt;
-            rq.cvec_add = projection_on &&
-                          (deps_.control_vector.acquire
-                               ? cvec.mode == CvecMode::Add
-                               : (deps_.control_vector.is_add && deps_.control_vector.is_add()));
-            rq.cvec_hold = cvec.hold;
-            rq.cvec_on2 = (bool)cvec2.hold;
-            rq.cvec_offset2 = cvec2.offset;
-            rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
-            rq.cvec_hold2 = cvec2.hold;
+            const bool active1 = projection_on && !(deps_.control_vector.acquire && cvec.noop);
+            const bool active2 = projection_on && (bool)cvec2.hold && !cvec2.noop;
+            if (!active1 && active2) {
+                rq.sp.use_control_vector = true;
+                rq.cvec_offset = cvec2.offset;
+                rq.cvec_salt = cvec2.salt;
+                rq.cvec_add = cvec2.mode == CvecMode::Add;
+                rq.cvec_hold = cvec2.hold;
+            } else {
+                rq.sp.use_control_vector = active1;
+                rq.cvec_offset = active1 ? cvec.offset : 0;
+                rq.cvec_salt = active2 ? control_vector_combine_salt(cvec.salt, cvec2.salt)
+                                       : (active1 ? cvec.salt : 0);
+                rq.cvec_add = active1 &&
+                              (deps_.control_vector.acquire
+                                   ? cvec.mode == CvecMode::Add
+                                   : (deps_.control_vector.is_add && deps_.control_vector.is_add()));
+                rq.cvec_hold = active1 ? cvec.hold : nullptr;
+                rq.cvec_on2 = active2;
+                rq.cvec_offset2 = active2 ? cvec2.offset : 0;
+                rq.cvec_add2 = active2 && cvec2.mode == CvecMode::Add;
+                rq.cvec_hold2 = active2 ? cvec2.hold : nullptr;
+            }
             rq.reasoning_effort = r.reasoning_effort;
             rq.has_tools = r.tools_present;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the

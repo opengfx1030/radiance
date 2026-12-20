@@ -885,7 +885,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The control vector's per-token switch and CAST row-gates, declared once. All zeros is the
      * stock model, so a request that does not ask for the vector is unaffected (HcProject). */
     m.cvec = ctx->cvec;
-    m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
+    m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec, kStreams);
     m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
     RAD_ARCH_TRY(block_wires(b, m));
     RAD_ARCH_TRY(calib_begin(b, m, ctx));

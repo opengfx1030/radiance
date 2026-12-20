@@ -190,12 +190,13 @@ struct ControlVector {
     CvecMode mode = CvecMode::Project;
     std::string path;
 
-    /* GLP (GGUF Layer Projection, weightle.ss) v1/v2 metadata & per-(layer, dir) scales. */
+    /* GLP (GGUF Layer Projection, weightle.ss) metadata & per-(layer, dir) scales. */
     bool                 is_glp = false;
-    uint32_t             glp_spec_version = 0;   /* 0 for legacy non-GLP, 1..2 for GLP */
+    uint32_t             glp_spec_version = 0;   /* 0 for legacy non-GLP, 1..4 for GLP */
     std::string          glp_base_model;
     std::string          glp_content_sha256;
     std::string          glp_contrast;
+    std::string          glp_derived_at;
     std::vector<float>   rank_scales;            /* [n_layers * rank] effective alpha_{L,j} */
     std::vector<float>   layer_scales;           /* [n_layers] multiplier per layer (default 1.0) */
     std::vector<float>   dir_scales;             /* [rank] multiplier per direction (default 1.0) */
@@ -246,6 +247,14 @@ struct ControlVector {
     std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort;
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
+    bool is_noop() const {
+        if (!loaded() || !is_glp || is_cast() || has_token_gates()) return false;
+        for (float s : scales)
+            if (s != 0.0f) return false;
+        for (float s : rank_scales)
+            if (s != 0.0f) return false;
+        return true;
+    }
     bool is_cast() const { return loaded() && mode == CvecMode::Cast && cast_n_routes > 0; }
     bool has_token_gates() const { return loaded() && tgate_n_gates > 0; }
     bool has_think_exit() const {
@@ -399,6 +408,7 @@ public:
         uint64_t              salt = 0;
         CvecMode              mode = CvecMode::Project;
         std::shared_ptr<void> hold;
+        bool                  noop = false;
     };
 
     /* Whether an [n, n_layers, n_embd] table can be addressed by a row's int32 switch. */

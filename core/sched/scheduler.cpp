@@ -697,7 +697,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * its offset names, so it is refused here whichever route built it. */
     {
         const int64_t n_slots = cfg_.control_vector_slots;
-        const int64_t block = prog_->meta.n_layers * prog_->meta.n_embd;
+        const int64_t slot_embd = cfg_.cvec_slot_embd > 0 ? cfg_.cvec_slot_embd : prog_->meta.n_embd;
+        const int64_t block = prog_->meta.n_layers * slot_embd;
         const bool slotted = n_slots > 0 && r->sp.use_control_vector;
         const int64_t off = r->cvec_offset;
         const int64_t off2 = r->cvec_offset2;

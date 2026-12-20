@@ -68,7 +68,6 @@ using namespace rad::arch;
 struct Layer {
     AttnQ     attn;
     MlpQ      mlp;
-    HcProject proj{};
 };
 
 struct Model {
@@ -123,7 +122,8 @@ struct Model {
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_loop_copy = 0,
            op_gather = 0, op_logits = 0;
 
-    std::vector<Layer> layers;
+    std::vector<Layer>     layers;
+    std::vector<HcProject> logical_projs;
 };
 
 static Model g_model[MAX_SLOTS];
@@ -549,17 +549,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             tap_phys[n_tap_phys++] = p;
     }
 
+    m.logical_projs.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_phys; ++l) {
         Layer& lay = m.layers[(size_t)l];
         /* Residual fold and collective placement: rad_linear.h, layer_fold. */
         LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys,
                                  m.n_loops == 1 && m.op_embed_ar != 0);
         if (proj_on && ctx->cvec) {
-            if (l > 0 && HcProject::layer_active(ctx->cvec, l - 1)) {
+            bool prev_steered = false;
+            bool cur_steered = false;
+            for (int64_t loop = 0; loop < m.n_loops; ++loop) {
+                const int64_t logical = loop * m.n_phys + l;
+                if (HcProject::layer_active(ctx->cvec, logical)) cur_steered = true;
+                if (logical > 0 && (l > 0 || !m.loop_final_norm) &&
+                    HcProject::layer_active(ctx->cvec, logical - 1))
+                    prev_steered = true;
+            }
+            if (prev_steered) {
                 f.mix_fold = false;
                 f.mix_ar_in = kArNone;
             }
-            if (HcProject::layer_active(ctx->cvec, l))
+            if (cur_steered)
                 f.mlp_ar_out = false;
         }
 
@@ -580,8 +590,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
-        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      proj_on, m.b_x, 1, 0, row_gates));
+        for (int64_t loop = 0; loop < m.n_loops; ++loop) {
+            const int64_t logical = loop * m.n_phys + l;
+            RAD_ARCH_TRY(m.logical_projs[(size_t)logical].declare(
+                b, nm.f("blk.%lld.proj", (long long)logical), g, logical, ctx->cvec,
+                proj_on, m.b_x, 1, 0, row_gates));
+        }
     }
 
     m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -695,7 +709,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             const int logical = (int)(loop * m.n_phys + (int64_t)li);
             m.layers[li].attn.step(c, batch, logical);
             m.layers[li].mlp.step(c, batch);
-            m.layers[li].proj.step(c, batch, 0, batch->n_tok);
+            if ((size_t)logical < m.logical_projs.size())
+                m.logical_projs[(size_t)logical].step(c, batch, 0, batch->n_tok);
             /* The tap, into its column slice. Runs on prefill and decode alike: the drafter
              * conditions on every committed token's residual stream. */
             for (int t = 0; t < m.n_taps; ++t) {
