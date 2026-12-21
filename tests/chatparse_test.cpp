@@ -3467,6 +3467,73 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
 }
 
+/* A reply that calls a tool without reasoning opens on that tool's channel instead of `to=self`
+ * or `to=user`. That header is framing like the other two, not content. */
+TEST(a_muse_tool_call_without_reasoning_drops_its_channel_header) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    for (const char* head : { " to=read<|message|>", "to=read<|message|>", "\n to=read<|message|>\n" }) {
+        const std::string reply =
+            std::string(head) + "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        if (m.content != "" || m.reasoning != "" || m.calls.size() != 1 ||
+            m.calls[0].name != "read" || m.calls[0].arguments != "{\"path\":\"a.txt\"}")
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls");
+        const std::string e = stream_all(*rp, reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + ": " + e);
+        ++::radtest::checks();
+    }
+}
+
+/* Chained assistant messages in one turn: the separator and each channel header are framing,
+ * whether the channels are tools, commentary, or reasoning then a tool. */
+TEST(a_muse_turn_with_several_messages_keeps_only_their_bodies_and_calls) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string read_call =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string bash_call =
+        "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    struct Case { std::string reply, content, reasoning; std::vector<std::string> calls; };
+    const std::vector<Case> cases = {
+        { " to=read<|message|>" + read_call + "<|eom|><|start|>assistant to=bash<|message|>" +
+              bash_call + "<|eot|>",
+          "", "", { "read", "bash" } },
+        { " to=self<|message|>think<|eom|><|start|>assistant to=read<|message|>" + read_call +
+              "<|eom|><|start|>assistant to=bash<|message|>" + bash_call + "<|eot|>",
+          "", "think", { "read", "bash" } },
+        { " to=commentary<|message|>Working.<|eom|><|start|>assistant to=read<|message|>" +
+              read_call + "<|eot|>",
+          "Working.", "", { "read" } },
+        { " to=self<|message|>think<|eom|><|start|>assistant to=commentary<|message|>Working."
+              "<|eom|><|start|>assistant to=read<|message|>" + read_call + "<|eot|>",
+          "Working.", "think", { "read" } },
+        { " to=read<|message|>to=read<|message|>" + read_call + "<|eot|>",
+          "", "", { "read" } },
+    };
+    for (const Case& c : cases) {
+        const ReplyMessage m = reply_parse(*rp, c.reply);
+        bool ok = m.content == c.content && m.reasoning == c.reasoning &&
+                  m.calls.size() == c.calls.size();
+        for (size_t i = 0; ok && i < c.calls.size(); ++i) ok = m.calls[i].name == c.calls[i];
+        if (!ok)
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls");
+        const std::string e = stream_all(*rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+}
+
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
  * from a struct that ends before it, and a format without one reads a reply as it always did. */
 TEST(the_content_header_is_declared_through_the_abi_struct) {
