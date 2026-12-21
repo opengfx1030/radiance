@@ -743,6 +743,11 @@ private:
     uint16_t                        ts_ = 0;
 };
 
+/* A function name the grammar does not know is still read as a call, up to this long. */
+constexpr size_t kMaxLooseName = 1024;
+/* And what a loose opener may hold in all before it is known to be a call. */
+constexpr size_t kMaxLooseHold = 2 * kMaxLooseName;
+
 }  /* namespace */
 
 /* ================================================================== the compiled format */
@@ -766,6 +771,7 @@ struct ReplyFormat::Impl {
     bool chan_on = false;
     std::string chan_prefix, chan_suffix, chan_sep;
     size_t chan_sep_hit = (size_t)-1;
+    Dfa chan_text;
     /* What ends an argument name: arg_name_suffix and arg_value_prefix, back to back. With
      * typed tags (arg_json_value_prefix) also `name_end_json`, which opens a JSON value; the
      * arg_name automata report it as pattern 1. */
@@ -857,7 +863,9 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         size_t suf = 0;
         while (suf < m.open_core.size() - pre && suf < co.size() - pre &&
                m.open_core[m.open_core.size() - 1 - suf] == co[co.size() - 1 - suf]) ++suf;
-        if (pre > 0 && suf > 0 && m.open_core.size() > pre + suf && co.size() > pre + suf) {
+        if (pre > 0 && suf > 0 && m.open_core.size() > pre + suf && co.size() > pre + suf &&
+            m.open_core.substr(pre, m.open_core.size() - pre - suf) == "self" &&
+            co.substr(pre, co.size() - pre - suf) == "user") {
             size_t a = 0, b = m.close_core.size() - co.size();
             while (a < b && is_ws((unsigned char)m.close_core[a])) ++a;
             while (b > a && is_ws((unsigned char)m.close_core[b - 1])) --b;
@@ -888,6 +896,7 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     if (m.chan_on) {
         m.chan_sep_hit = m.text_markers.size();
         m.text_markers.push_back(m.chan_sep);
+        m.chan_text.build({ m.chan_sep });
     }
     m.name_end = f.arg_name_suffix + f.arg_value_prefix;
     if (f.typed_tags()) m.name_end_json = f.arg_name_suffix + f.arg_json_value_prefix;
@@ -1228,8 +1237,11 @@ size_t ReplyParser::hold_bound() const {
                             std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
     }
     const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
-    return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
+    const size_t chan_hold = F.chan_on
+                                 ? F.chan_prefix.size() + kMaxLooseName + F.chan_suffix.size()
+                                 : 0;
+    return std::max(F.longest, chan_hold) + frame + std::max(term, kFenceOpen.size()) +
+           ValueOut::kHead + 1 + 3 * 3 + ValueOut::kScalar + look + think_hold_cap;
 }
 
 bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
@@ -1469,10 +1481,6 @@ enum class St : uint8_t {
     ObjEnd,       /* after the object: whitespace, then call_end */
 };
 
-/* A function name the grammar does not know is still read as a call, up to this long. */
-constexpr size_t kMaxLooseName = 1024;
-/* And what a loose opener may hold in all before it is known to be a call. */
-constexpr size_t kMaxLooseHold = 2 * kMaxLooseName;
 }  /* namespace */
 
 struct ReplyStream::Impl {
@@ -1490,6 +1498,8 @@ struct ReplyStream::Impl {
         } else if (P.calls) {
             text_dfa = &F.text;
             n_open = F.openers.size();
+        } else if (F.chan_on) {
+            text_dfa = &F.chan_text;
         }
     }
 
@@ -1951,7 +1961,7 @@ struct ReplyStream::Impl {
     void open_section() {
         if (section_active) { lenient(); return; }
         section_active = true;
-        section_leading = true;
+        section_leading = F.chan_on;
         section_calls_at_open = calls;
     }
 
@@ -2959,6 +2969,10 @@ struct ReplyStream::Impl {
             }
             p = scan(*text_dfa, p, e, &hit, [this](const char* q, size_t n) { text_out(q, n); });
             if (hit < 0) return p;
+            if (F.chan_on && !P.calls && !P.anywhere) {
+                if (hit == 0) start_channel();
+                return p;
+            }
             if (F.chan_sep_hit != (size_t)-1 && (size_t)hit == F.chan_sep_hit) {
                 start_channel();
                 return p;

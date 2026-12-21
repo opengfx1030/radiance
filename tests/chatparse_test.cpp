@@ -3534,6 +3534,21 @@ TEST(a_muse_turn_with_several_messages_keeps_only_their_bodies_and_calls) {
     }
 }
 
+/* Chained channels are framing even when the request offers no tools. */
+TEST(a_muse_chained_channels_without_tools_drop_every_header) {
+    const auto rp = muse_parser(false);
+    muse_reads(rp, " to=commentary<|message|>Working.<|eom|><|start|>assistant "
+                   "to=user<|message|>Done.<|eot|>", "Working.Done.");
+}
+
+/* A long pseudo-header that never closes its suffix stays content, and the bytes held while it
+ * is decided stay within the parser's bound. */
+TEST(a_muse_long_pseudo_header_stays_content_within_the_hold_bound) {
+    const auto rp = muse_parser(true);
+    const std::string reply = "to=" + std::string(600, 'x') + " text";
+    muse_reads(rp, reply, reply);
+}
+
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
  * from a struct that ends before it, and a format without one reads a reply as it always did. */
 TEST(the_content_header_is_declared_through_the_abi_struct) {
