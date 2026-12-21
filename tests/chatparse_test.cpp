@@ -3427,7 +3427,8 @@ TEST(a_muse_reply_that_only_starts_like_the_content_header_is_unchanged) {
         for (const char* r : { "to=users are asked to wait", "to=user", "to=user<|message", "to=",
                                "to=user<|message|", "to=user <|message|>x", "to=use", "t",
                                "to=user<|messages|>x", "to=self", "to=sel", "x to=user<|message|>y",
-                               "to=user to=user<|message|>y" })
+                               "to=user to=user<|message|>y", "to=<|message|>",
+                               "to=<|message|>x" })
             muse_reads(rp, r, r);
         muse_reads(rp, "to=users are asked to wait<|eot|>", "to=users are asked to wait");
         muse_reads(rp, "to=user\n<|message|>x", "to=user\n<|message|>x");
@@ -3532,6 +3533,24 @@ TEST(a_muse_turn_with_several_messages_keeps_only_their_bodies_and_calls) {
         if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
         ++::radtest::checks();
     }
+}
+
+/* Junk in a tool channel is recovery, not framing: it is content before the call, and the
+ * reply is read leniently. */
+TEST(a_muse_junk_in_a_tool_channel_is_lenient_content_before_the_call) {
+    const auto rp = muse_parser(true);
+    const std::string reply =
+        " to=bash<|message|>oops <atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    bool strict = true;
+    const ReplyMessage m = reply_parse(*rp, reply, &strict);
+    CHECK_EQ(m.content, std::string("oops"));
+    CHECK(!strict);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    if (!m.calls.empty()) CHECK_EQ(m.calls[0].name, std::string("bash"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + ": " + e);
 }
 
 /* Chained channels are framing even when the request offers no tools. */

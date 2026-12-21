@@ -2973,7 +2973,8 @@ struct ReplyStream::Impl {
                 if (hit == 0) start_channel();
                 return p;
             }
-            if (F.chan_sep_hit != (size_t)-1 && (size_t)hit == F.chan_sep_hit) {
+            if (F.chan_sep_hit != (size_t)-1 && (size_t)hit == F.chan_sep_hit &&
+                (P.calls || !P.anywhere)) {
                 start_channel();
                 return p;
             }
@@ -4278,6 +4279,8 @@ struct ReplyStream::Impl {
             lhold.clear();
             rerun();
         }
+        /* Terminates because a partial header cannot hold the whole separator: prefix and
+         * recipient have no '<', and the suffix is not the separator. */
         while (!lhold.empty() &&
                (st == St::ChanPre || st == St::ChanName || st == St::ChanSuf ||
                 st == St::ChanTool || st == St::ChanSec)) {
