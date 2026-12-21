@@ -1428,7 +1428,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The control vector's per-token switch, when this deployment found one (HcProject). All zeros
      * is the stock model, so a request that does not ask for the vector is unaffected. */
-    const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec,
+                                                    m.hccfg.hc);
     const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 
     /* ---- the layers.

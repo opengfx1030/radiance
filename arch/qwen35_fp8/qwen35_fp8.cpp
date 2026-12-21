@@ -1774,6 +1774,7 @@ static const int32_t* pipe_ready(RadCtx* c, const RadBatch* batch, Model& m, boo
     if (!batch->positions) return serial("no positions");
     if (rope_mixed(batch) || batch->n_mm_rows > 0) return serial("media rows in the step");
     if (dbg_resid_on()) return serial("residual debugging is on");
+    if (batch->control_vector) return serial("control vector is active");
     int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
     if (!d) {
         /* Not a rank-local fallback to the serial step: the other rank would pipeline, and the two

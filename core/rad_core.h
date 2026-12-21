@@ -1230,6 +1230,9 @@ struct Config {
     /* --control-vector-slots: 0 is the one vector found at startup; N holds N vectors on each
      * card, uploaded and replaced while serving (core/cvec.h, CvecSlots). */
     int control_vector_slots = 0;
+    /* Width (in floats) of one layer row in the control-vector slot table (0 => meta.n_embd;
+     * hc * n_embd for widened multi-copy HC tables). */
+    int64_t cvec_slot_embd = 0;
     /* --control-vector-variant NAME: a second name for this model, listed as MODEL:NAME the way an
      * adapter is, whose requests run with the vector on whatever the default; the model's own name
      * keeps the default. Empty -- the default -- lists nothing, so a deployment that does not pick

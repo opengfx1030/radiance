@@ -48,6 +48,7 @@ inline bool write_gguf(const std::string& path, const std::vector<GKv>& kvs,
         else if (kv.type == 5) { const int32_t v = (int32_t)kv.num; put_bytes(&b, &v, 4); }
         else if (kv.type == 10) { const int64_t v = (int64_t)kv.num; put_bytes(&b, &v, 8); }
         else if (kv.type == 6) { const float v = (float)kv.num; put_bytes(&b, &v, 4); }
+        else if (kv.type == 7) { const uint8_t v = kv.num != 0.0 ? 1 : 0; put_bytes(&b, &v, 1); }
         else if (kv.type == 8) put_str(&b, kv.strs.at(0));
         else if (!kv.ints.empty()) {
             const uint32_t et = 11;                    /* GGUF_TYPE_INT64 */

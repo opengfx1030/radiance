@@ -9337,6 +9337,248 @@ static void hc_project_case(const Plugin& pl) {
     }
 }
 
+/* hc_glp_bf16 against f64 reference math across all four stream conventions (single, mean,
+ * per_stream, concat), additive and projective modes, rank-k stacking, ReLU half-space clamping
+ * with tau, oblique (W, b) probe/bias projection, wide M > 65535 grid chunking, and bit-exact
+ * switched-off rows (on[r] == 0). */
+static void hc_glp_case(const Plugin& pl) {
+    const char* what = "hc_glp_bf16 vs f64 oracle across conventions/clamp/oblique/wide-M";
+    const RadKernelInfo* r = find(pl, "hc_glp_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+
+    struct Cfg {
+        const char* tag;
+        int64_t M, n, hc, rank, mode, stream_conv, clamp;
+        double tau;
+        bool oblique;
+    };
+    const Cfg cfgs[] = {
+        { "single_proj",     5, 2560, 4, 1, 0, 0, 0, 0.0,  false },
+        { "mean_rank4_relu", 4, 128,  4, 4, 0, 1, 1, 0.25, true  },
+        { "per_stream_relu", 4, 128,  4, 2, 0, 2, 1, 0.1,  false },
+        { "concat_proj",     3, 128,  4, 2, 0, 3, 0, 0.0,  true  },
+        { "affine_orth",     4, 128,  4, 2, 0, 1, 1, 0.0,  false },
+        { "mean_add",        4, 128,  4, 3, 1, 1, 0, 0.0,  false },
+        { "wide_m_proj", 70000, 64,   2, 2, 0, 1, 1, 0.0,  false },
+    };
+
+    for (const Cfg& cfg : cfgs) {
+        const bool has_bias = cfg.oblique || !std::strcmp(cfg.tag, "affine_orth");
+        const int64_t M = cfg.M, n = cfg.n, hc = cfg.hc, W = hc * n, rank = cfg.rank;
+        const int64_t vw = (cfg.stream_conv == 3) ? W : n;
+        std::vector<float> v((size_t)(rank * vw));
+        std::vector<float> w_probe;
+        std::vector<float> biases((size_t)rank, 0.0f);
+        std::vector<float> scales((size_t)rank);
+        for (int64_t j = 0; j < rank; ++j) {
+            double nn = 0.0;
+            for (int64_t i = 0; i < vw; ++i) {
+                const float x = (float)std::sin(0.31 * (double)i + 1.3 * (double)(j + 1));
+                v[(size_t)(j * vw + i)] = x;
+                nn += (double)x * x;
+            }
+            for (int64_t i = 0; i < vw; ++i)
+                v[(size_t)(j * vw + i)] = (float)((double)v[(size_t)(j * vw + i)] / std::sqrt(nn));
+            scales[(size_t)j] = 0.6f + 0.35f * (float)j;
+            if (has_bias) biases[(size_t)j] = 0.5f - 0.3f * (float)j;
+        }
+        if (cfg.oblique) {
+            w_probe.resize((size_t)(rank * vw));
+            for (int64_t j = 0; j < rank; ++j) {
+                for (int64_t i = 0; i < vw; ++i)
+                    w_probe[(size_t)(j * vw + i)] = 1.4f * v[(size_t)(j * vw + i)] +
+                                                    0.08f * (float)std::cos(0.19 * (double)i + j);
+            }
+        }
+
+        std::vector<uint16_t> h((size_t)(M * W));
+        double hmax = 0.0;
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t c = 0; c < hc; ++c) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const double sign = ((m + c) % 3 == 0) ? -1.0 : 1.0;
+                    const double x = sign * (1.2 + 0.4 * (double)c) *
+                                         std::sin(0.31 * (double)((cfg.stream_conv == 3 ? c * n : 0) + i) + 1.3) +
+                                     0.4 * std::cos(0.07 * (double)(m * 7 + c * 13 + i));
+                    h[(size_t)(m * W + c * n + i)] = h_to_bf16((float)x);
+                    hmax = std::max(hmax, std::fabs(x));
+                }
+            }
+        }
+        std::vector<int32_t> on((size_t)M);
+        for (int64_t m = 0; m < M; ++m) on[(size_t)m] = (m % 5 == 1) ? 0 : 1;
+
+        std::vector<double> want((size_t)(M * W));
+        for (int64_t m = 0; m < M; ++m) {
+            const size_t mb = (size_t)(m * W);
+            for (int64_t j = 0; j < W; ++j) want[mb + j] = (double)h_bf16(h[mb + j]);
+            if (!on[(size_t)m]) continue;
+
+            if (cfg.mode == 1) {
+                if (cfg.stream_conv == 1) {
+                    for (int64_t i = 0; i < n; ++i) {
+                        double dlt = 0.0;
+                        for (int64_t j = 0; j < rank; ++j)
+                            dlt += (double)scales[(size_t)j] * v[(size_t)(j * vw + i)];
+                        for (int64_t c = 0; c < hc; ++c) want[mb + (size_t)(c * n + i)] += dlt;
+                    }
+                } else if (cfg.stream_conv == 0 || cfg.stream_conv == 3) {
+                    for (int64_t i = 0; i < vw; ++i) {
+                        double dlt = 0.0;
+                        for (int64_t j = 0; j < rank; ++j)
+                            dlt += (double)scales[(size_t)j] * v[(size_t)(j * vw + i)];
+                        want[mb + (size_t)i] += dlt;
+                    }
+                } else {
+                    for (int64_t c = 0; c < hc; ++c)
+                        for (int64_t i = 0; i < n; ++i) {
+                            double dlt = 0.0;
+                            for (int64_t j = 0; j < rank; ++j)
+                                dlt += (double)scales[(size_t)j] * v[(size_t)(j * vw + i)];
+                            want[mb + (size_t)(c * n + i)] += dlt;
+                        }
+                }
+                continue;
+            }
+
+            const std::vector<float>& wsrc = cfg.oblique ? w_probe : v;
+            if (cfg.stream_conv == 0) {
+                std::vector<double> coeff((size_t)rank, 0.0);
+                for (int64_t j = 0; j < rank; ++j) {
+                    double dot = 0.0;
+                    for (int64_t i = 0; i < n; ++i)
+                        dot += want[mb + (size_t)i] * wsrc[(size_t)(j * vw + i)];
+                    const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
+                    const double c = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
+                    coeff[(size_t)j] = (double)scales[(size_t)j] * c;
+                }
+                for (int64_t i = 0; i < n; ++i) {
+                    double dlt = 0.0;
+                    for (int64_t j = 0; j < rank; ++j)
+                        dlt += coeff[(size_t)j] * v[(size_t)(j * vw + i)];
+                    want[mb + (size_t)i] -= dlt;
+                }
+            } else if (cfg.stream_conv == 1) {
+                std::vector<double> hmean((size_t)n, 0.0);
+                for (int64_t i = 0; i < n; ++i) {
+                    double ssum = 0.0;
+                    for (int64_t c = 0; c < hc; ++c) ssum += want[mb + (size_t)(c * n + i)];
+                    hmean[(size_t)i] = ssum / (double)hc;
+                }
+                std::vector<double> coeff((size_t)rank, 0.0);
+                for (int64_t j = 0; j < rank; ++j) {
+                    double dot = 0.0;
+                    for (int64_t i = 0; i < n; ++i)
+                        dot += hmean[(size_t)i] * wsrc[(size_t)(j * vw + i)];
+                    const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
+                    const double c = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
+                    coeff[(size_t)j] = (double)scales[(size_t)j] * c;
+                }
+                for (int64_t i = 0; i < n; ++i) {
+                    double dlt = 0.0;
+                    for (int64_t j = 0; j < rank; ++j)
+                        dlt += coeff[(size_t)j] * v[(size_t)(j * vw + i)];
+                    for (int64_t c = 0; c < hc; ++c) want[mb + (size_t)(c * n + i)] -= dlt;
+                }
+            } else if (cfg.stream_conv == 2) {
+                for (int64_t c = 0; c < hc; ++c) {
+                    std::vector<double> coeff((size_t)rank, 0.0);
+                    for (int64_t j = 0; j < rank; ++j) {
+                        double dot = 0.0;
+                        for (int64_t i = 0; i < n; ++i)
+                            dot += want[mb + (size_t)(c * n + i)] * wsrc[(size_t)(j * vw + i)];
+                        const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
+                        const double cl = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
+                        coeff[(size_t)j] = (double)scales[(size_t)j] * cl;
+                    }
+                    for (int64_t i = 0; i < n; ++i) {
+                        double dlt = 0.0;
+                        for (int64_t j = 0; j < rank; ++j)
+                            dlt += coeff[(size_t)j] * v[(size_t)(j * vw + i)];
+                        want[mb + (size_t)(c * n + i)] -= dlt;
+                    }
+                }
+            } else {
+                std::vector<double> coeff((size_t)rank, 0.0);
+                for (int64_t j = 0; j < rank; ++j) {
+                    double dot = 0.0;
+                    for (int64_t i = 0; i < vw; ++i)
+                        dot += want[mb + (size_t)i] * wsrc[(size_t)(j * vw + i)];
+                    const double u = dot - (has_bias ? (double)biases[(size_t)j] : 0.0);
+                    const double c = cfg.clamp ? std::max(0.0, u - cfg.tau) : u;
+                    coeff[(size_t)j] = (double)scales[(size_t)j] * c;
+                }
+                for (int64_t i = 0; i < vw; ++i) {
+                    double dlt = 0.0;
+                    for (int64_t j = 0; j < rank; ++j)
+                        dlt += coeff[(size_t)j] * v[(size_t)(j * vw + i)];
+                    want[mb + (size_t)i] -= dlt;
+                }
+            }
+        }
+
+        void* d_h = dalloc(h.size() * 2);
+        void* d_v = dalloc(v.size() * 4);
+        void* d_s = dalloc(scales.size() * 4);
+        void* d_on = dalloc(on.size() * 4);
+        void* d_w = cfg.oblique ? dalloc(w_probe.size() * 4) : nullptr;
+        void* d_b = has_bias ? dalloc(biases.size() * 4) : nullptr;
+        if (!d_h || !d_v || !d_s || !d_on || (cfg.oblique && !d_w) || (has_bias && !d_b)) {
+            ok(what, false, "hipMalloc failed"); return;
+        }
+        st_memcpy(d_h, h.data(), h.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_v, v.data(), v.size() * 4, hipMemcpyHostToDevice);
+        st_memcpy(d_s, scales.data(), scales.size() * 4, hipMemcpyHostToDevice);
+        fill_i32(d_on, on);
+        if (cfg.oblique) st_memcpy(d_w, w_probe.data(), w_probe.size() * 4, hipMemcpyHostToDevice);
+        if (has_bias)    st_memcpy(d_b, biases.data(), biases.size() * 4, hipMemcpyHostToDevice);
+
+        std::vector<RadTensor> ts = {
+            T(d_h, RAD_BF16, { M, W }),
+            T(d_v, RAD_F32, { rank, vw }),
+            T(d_s, RAD_F32, { rank }),
+            T(d_on, RAD_I32, { M }),
+            T(d_w, RAD_F32, { rank, vw }),
+            T(d_b, RAD_F32, { rank }),
+        };
+        std::vector<RadParam> ps = {
+            PI("M", M), PI("n", n), PI("hc", hc), PI("rank", rank),
+            PI("mode", cfg.mode), PI("stream_conv", cfg.stream_conv),
+            PI("clamp", cfg.clamp), PF("tau", cfg.tau), PS("dtype", "bf16"),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) {
+            ok(what, false, std::string(cfg.tag) + " launch rc=" + std::to_string(rc));
+            return;
+        }
+
+        std::vector<uint16_t> got(h.size());
+        st_memcpy(got.data(), d_h, got.size() * 2, hipMemcpyDeviceToHost);
+        double worst = 0.0;
+        int64_t bad = 0, touched = 0;
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t j = 0; j < W; ++j) {
+                const size_t k = (size_t)(m * W + j);
+                if (!on[(size_t)m] || (cfg.stream_conv == 0 && j >= n)) {
+                    touched += got[k] != h[k];
+                    continue;
+                }
+                const double e = std::fabs((double)h_bf16(got[k]) - want[k]);
+                worst = std::max(worst, e);
+                if (e > 1.5e-2 * std::fabs(want[k]) + 2.5e-3 * hmax) ++bad;
+            }
+        }
+        ok(what, bad == 0 && touched == 0,
+           std::string(cfg.tag) + " worst_abs=" + std::to_string(worst) +
+           " bad=" + std::to_string(bad) + " untouched_changed=" + std::to_string(touched));
+    }
+}
+
 /* rmsnorm_p, against an f64 evaluation of the weightless normalisation.
  *
  * Two eps values: the model's (Gemma 4 issues 1e-6) and 1e-2, so a hard-wired 1e-6 or a dropped
@@ -42298,6 +42540,11 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe control vector's projection, against the formula it "
                                  "implements\n");
         hc_project_case(pl);
+    }
+
+    if (sel("hc_glp_bf16")) {
+        if (!g_case) std::printf("\nGLP rank-k / stream / clamp / oblique projection, against f64\n");
+        hc_glp_case(pl);
     }
 
     if (sel("gelu_mul_bf16")) {

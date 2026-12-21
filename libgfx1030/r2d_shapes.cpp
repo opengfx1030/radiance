@@ -386,6 +386,25 @@ extern "C" int r2d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOp
     R2D_PICK(l);
 }
 
+/* hc_glp's six: bf16 stream (in place), f32 directions [rank, vw], f32 scales [rank], i32
+ * per-row switch, optional f32 read probes [rank, vw], optional f32 biases [rank]. */
+extern "C" int r2d_shape_hc_glp(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t r  = pi(p, n_p, "rank"), sc = pi(p, n_p, "stream_conv");
+    if (M <= 0 || n <= 0 || hc < 1 || r < 1 || sc < 0 || sc > 3) return RAD_E_UNSUPPORTED;
+    const int64_t vw = (sc == 3) ? (hc * n) : n;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),               /* h, in place */
+        opd((uint32_t)RAD_F32, r, vw),   /* v */
+        opd((uint32_t)RAD_F32, r),       /* scales */
+        opd_idx(M, 1, 2, -1),            /* on: 0 or 1 */
+        opd((uint32_t)RAD_F32, r, vw),   /* w? */
+        opd((uint32_t)RAD_F32, r),       /* b? */
+    };
+    R2D_PICK(l);
+}
+
 /* hc_project's three: the bf16 stream (in place), the layer's unit f32 direction, and the int32
  * per-row switch. The switch is an index domain: 0 or 1. */
 extern "C" int r2d_shape_hc_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

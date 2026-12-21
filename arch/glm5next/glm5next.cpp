@@ -21,6 +21,7 @@
  * order is the recorded pass, so both are kept as they read here. This plugin uses only the
  * public ABI and the installed common headers. */
 #include <arch/rad_block_glm_mhc.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_glm_kda.h>
 #include "rad_block_glm_mla.h"
 #include "rad_block_glm_indexer.h"
@@ -44,6 +45,8 @@ struct Layer {
     GlmIndexer index{};
     MlpQ dense{};
     MoeQ moe{};
+    HcProject attn_proj{};
+    HcProject proj{};
 };
 struct Model {
     Names nm{};
@@ -99,6 +102,8 @@ struct Model {
     bool media = false;
     GlmVision vit{};
     MediaRows mrows{};
+    const RadControlVector* cvec = nullptr;
+    rad_buf proj_on = 0, row_gates = 0;
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
@@ -487,6 +492,9 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
     }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
     if (!draft) {
+        if (m.cvec && m.proj_on)
+            RAD_ARCH_TRY(lay.attn_proj.declare_attn_writer(b, nm.f("blk.%d.attn_proj", l), g, l,
+                                                           m.cvec, m.proj_on, m.y));
         RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
         ManifoldConn::Wire f{ m.h1, m.x, m.act.x, m.h0, m.post, m.comb };
         ManifoldConn::Src fs{ nm.ckpt("%s.hc_ffn_fn", pre), nm.ckpt("%s.hc_ffn_scale", pre),
@@ -516,7 +524,21 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         mg.n_ff_all = GlmTp::expert_width(1);
         RAD_ARCH_TRY(lay.moe.declare(b, nm, mg, l, w, s, false, draft));
     }
-    if (!draft) RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
+    if (!draft) {
+        RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
+        if (m.cvec && m.proj_on) {
+            RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, m.cvec,
+                                          m.proj_on, m.h0, 4, 0, m.row_gates,
+                                          /*allow_hc_fold=*/true));
+            if (m.cvec->glp_hook_point == RAD_GLP_HOOK_HC_FOLD &&
+                HcProject::layer_active(m.cvec, l) &&
+                (!lay.proj.steered() || !lay.attn_proj.steered())) {
+                fprintf(stderr, "radiance: glm5next: layer %d failed atomic pairing of fold and "
+                                "companion attention writer\n", l);
+                return RAD_E_INVAL;
+            }
+        }
+    }
     return RAD_OK;
 }
 
@@ -727,6 +749,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, 4096, m.x));
     m.embed_ar = GlmTp::reduce(b, g, m.x, true);
     m.expand = copy(b, g, m.x, m.h0);
+    m.cvec = ctx->cvec;
+    if (m.cvec) {
+        m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec, 4);
+        m.row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, m.cvec);
+    }
     m.layers.resize(45);
     for (int l = 0; l < 45; ++l) RAD_ARCH_TRY(layer(b, m, m.layers[l], nm, l, false));
     // Every rank computes the whole normed latent and pools into the whole index cache
@@ -820,6 +847,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         auto& l = m.layers[i];
         l.attn_hc.read(c, T);
         attention(c, l, batch);
+        if (l.attn_proj.steered()) l.attn_proj.step(c, batch, 0, T);
         l.attn_hc.write(c, T);
         l.ffn_hc.read(c, T);
         if (i < 3)
@@ -827,6 +855,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else
             l.moe.step(c, batch);
         l.ffn_hc.write(c, T);
+        if (l.proj.steered()) l.proj.step(c, batch, 0, T);
     }
     RAD_ISSUE_N(c, m.contract, T, brows(m.h0, T), brows(m.x, T));
     RAD_ISSUE_N(c, m.norm, T, brows(m.x, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
@@ -849,6 +878,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     out->shape_probe_ok = 1;
+    out->control_vector_ok = 1;
     out->tp_attn_rows_ok = 1;
     /* --state-cache-dtype f16: the KDA state group is declared at RadBuildCtx::state_dtype and
      * kda_update reads that width (kv_groups, rad_block_glm_kda.h). Lossy: the live state is

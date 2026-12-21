@@ -401,6 +401,23 @@ enum {
     RAD_CVEC_MODE_CAST    = 2
 };
 
+enum {
+    RAD_GLP_HOOK_POST_LAYER = 0,
+    RAD_GLP_HOOK_HC_FOLD    = 1
+};
+
+enum {
+    RAD_GLP_CLAMP_NONE = 0,
+    RAD_GLP_CLAMP_RELU = 1
+};
+
+enum {
+    RAD_GLP_STREAM_SINGLE     = 0,
+    RAD_GLP_STREAM_MEAN       = 1,
+    RAD_GLP_STREAM_PER_STREAM = 2,
+    RAD_GLP_STREAM_CONCAT     = 3
+};
+
 typedef struct RadControlVector {
     const float* dir;        /* device, [n_layers, rank, n_embd] f32; unit rows for project, raw for add/cast */
     const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale (project) or user scale (add/cast); 0 = not steered */
@@ -453,6 +470,15 @@ typedef struct RadControlVector {
     int32_t        tgate_gate_layers[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]; /* per-gate eval layer */
     int32_t        tgate_gate_first[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];  /* per-gate first layer */
     int32_t        tgate_gate_last[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];   /* per-gate last layer */
+    /* ---- appended in ABI 52 (GLP v2..v4) */
+    const float*   rank_scales;     /* device, [n_layers * rank] f32 alpha_{L,j} (never folded into dir) */
+    const float*   probes;          /* device, [n_layers * rank * dir_width] f32 read probes, or NULL */
+    const float*   biases;          /* device, [n_layers * rank] f32 layer biases, or NULL */
+    int32_t        glp_hook_point;  /* RAD_GLP_HOOK_* */
+    int32_t        glp_clamp;       /* RAD_GLP_CLAMP_* */
+    int32_t        glp_stream_conv; /* RAD_GLP_STREAM_* */
+    float          glp_clamp_tau;   /* half-space clamp threshold tau (default 0.0f) */
+    const float*   glp_layer_taus;  /* host, [n_layers] optional per-layer tau override, or NULL */
 } RadControlVector;
 
 /* ================================================================== weights */
