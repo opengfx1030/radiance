@@ -51,6 +51,7 @@
 #include "rad_yarn.h"
 #include "rad_kv_i4r.h"
 #include "rad_kv_fp8.h"
+#include "r2d_attn_paged_window_pick.h"   /* attn_window_verify_pick: the decode / verify kernel rule */
 #include "r2d_ds41_walk.h"   /* R2D_DS41_WALK_SLOT: the DSpark walk's key slot */
 
 #include <dlfcn.h>
@@ -39869,6 +39870,137 @@ static void embed_attn_h128_numeric(const Plugin& pl, const std::vector<int>& se
     ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
 }
 
+/* A decode-sized step padded to a bucket: one sequence of Q tokens through cu_seqlens in a launch of P > Q
+ * rows (q_len P), after a launch of P real tokens on the same scratch. The split-KV merge reads the tile
+ * table for every tile of the P rows, so each launch has to write all of them (npos 0 past its tokens); a
+ * slot left from the first launch makes the merge write its old partials over the padding rows. Checks
+ * the Q rows against the oracle (with K and V descales other than 1) and that the padding rows keep
+ * the value they were filled with. */
+static void attn_verify_pad_case(const Plugin& pl, const char* name, const char* kv_dtype, int64_t Q,
+                                 int64_t P, int64_t ctx) {
+    if (!sel(name)) return;
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok(name, false, "row absent"); return; }
+    const int64_t head_dim = 512, gqa = 8, kv_heads = 2, bs = 16, q_heads = kv_heads * gqa;
+    const int64_t max_blocks = (ctx + bs - 1) / bs, hw = q_heads * head_dim;
+    const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
+    const int kvq = kvq_of(kv_dtype);
+    const uint32_t kvdt = kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const int ew = kv_is_fp8 ? 1 : 2;
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq), nelem = max_blocks * kv_heads * bs * rowe;
+    std::vector<uint16_t> qh((size_t)(P * hw));
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i + 11u);
+    std::vector<uint8_t> kv((size_t)nelem * ew);
+    for (int64_t e = 0; e < nelem; ++e) {
+        const size_t bo = (size_t)e * ew;
+        if (kv_is_fp8) kv[bo] = st_rand_e4m3((uint32_t)e);
+        else { const uint16_t h = st_rand_bf16((uint32_t)e); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+    }
+    if (kvq) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+    const std::vector<int32_t> bt = iota_i32(max_blocks);
+    void* d_q = dalloc(qh.size() * 2);
+    void* d_kv = dalloc(kv.size());
+    void* d_out = dalloc(qh.size() * 2);
+    if (!d_q || !d_kv || !d_out) { ok(name, false, "hipMalloc failed"); return; }
+    st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
+    /* non-unit descales: the split form moves vds from the normalisation into the partials */
+    const float kds = kvdt == RAD_BF16 ? 1.0f : 0.75f, vds = kvdt == RAD_BF16 ? 1.0f : 1.5f;
+    void* scr = nullptr;
+    int64_t scr_bytes = 0;
+    auto launch = [&](int64_t tokens, int64_t used) {
+        std::vector<RadTensor> ts = {
+            T(d_q,   RAD_BF16, { P, q_heads, head_dim }),
+            T(d_kv,  kvdt,     { max_blocks, kv_heads, bs, rowe }),
+            TI32({ 1, max_blocks }, bt),
+            TI32({ 1 }, { (int32_t)used }),
+            TF32({ 1, kv_heads }, kds),
+            TF32({ 1, kv_heads }, vds),
+            TI32({ 2 }, { 0, (int32_t)tokens }),
+            T(d_out, RAD_BF16, { P, q_heads, head_dim }),
+        };
+        if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
+        std::vector<RadParam> ps = {
+            PI("q_len", P), PI("head_dim", head_dim), PI("gqa", gqa), PI("block_size", bs),
+            PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        if (r->scratch && !scr) {
+            scr_bytes = r->scratch(&a);
+            if (scr_bytes > 0) scr = dalloc((size_t)scr_bytes);
+        }
+        a.scratch = scr; a.scratch_bytes = scr ? scr_bytes : 0;
+        const int rc = r->launch(&a, nullptr);
+        return rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+    };
+    const uint16_t fill = h_to_bf16(9.0f);
+    std::vector<uint16_t> oh(qh.size(), fill);
+    bool ran = launch(P, ctx);                               /* P real tokens: every tile slot written */
+    st_memcpy(d_out, oh.data(), oh.size() * 2, hipMemcpyHostToDevice);
+    ran = ran && launch(Q, ctx);                             /* Q tokens in a launch of P rows */
+    st_memcpy(oh.data(), d_out, oh.size() * 2, hipMemcpyDeviceToHost);
+    const std::string nm = fmt("%s padded verify (%lld of %lld rows, ctx %lld)", name, (long long)Q,
+                               (long long)P, (long long)ctx);
+    if (!ran) { ok(nm.c_str(), false, "launch failed"); return; }
+    const float abs_tol = 1e-3f, rel_tol = 2e-2f, scale = 1.0f / std::sqrt((float)head_dim);
+    float max_err = 0.0f; int nbad = 0, npad = 0;
+    for (int64_t t = 0; t < Q; ++t)
+        for (int64_t h = 0; h < q_heads; ++h) {
+            float o[512];
+            attn_oracle_one(&qh[(size_t)((t * q_heads + h) * head_dim)], kv.data(), kv_is_fp8, head_dim,
+                            kv_heads, bs, h / gqa, bt.data(), max_blocks, (int)ctx, kds, vds, 1, 0, scale,
+                            Q, t, o, kvq);
+            for (int64_t d = 0; d < head_dim; ++d) {
+                const float diff = std::fabs(h_bf16(oh[(size_t)((t * q_heads + h) * head_dim + d)]) - o[d]);
+                if (diff > abs_tol + rel_tol * std::fabs(o[d])) ++nbad;
+                if (diff > max_err) max_err = diff;
+            }
+        }
+    for (size_t i = (size_t)(Q * hw); i < oh.size(); ++i) npad += oh[i] != fill;
+    ok(nm.c_str(), nbad == 0 && npad == 0,
+       fmt("max_err=%.5g bad=%d padding rows changed: %d values", max_err, nbad, npad));
+}
+
+/* attn_window_verify_pick: the rule that sends a decode or verify step of the windowed attention to the
+ * split-KV WMMA kernel (r2d_attn_paged_window_pick.h), at each of its boundaries. The base case is Gemma 4's
+ * global layer at an MTP 2 verify: head_dim 512, gqa 8, int8 cache, one sequence of 3 tokens, split. */
+static void attn_window_verify_pick_case() {
+    const char* nm = "attn_window_verify_pick";
+    if (!sel(nm)) return;
+    const R2dWinVerify base = { 512, 8, 2, false, false, 1, 3, 2, 48, true };
+    struct Probe { const char* what; R2dWinVerify v; bool want; };
+    auto with = [&](auto f) { R2dWinVerify v = base; f(v); return v; };
+    const Probe probes[] = {
+        { "gemma4 verify",      base,                                                  true  },
+        { "fp8 cache",          with([](R2dWinVerify& v) { v.kv8 = 1; }),               true  },
+        { "bf16 cache",         with([](R2dWinVerify& v) { v.kv8 = 0; }),               false },
+        { "1 row (decode)",     with([](R2dWinVerify& v) { v.rows = 1; }),              false },
+        { "2 rows",             with([](R2dWinVerify& v) { v.rows = 2; }),              true  },
+        { "8 rows (one tile)",  with([](R2dWinVerify& v) { v.rows = 8; v.n_tiles = 4; }), true  },
+        { "8 rows, 3 merge tiles", with([](R2dWinVerify& v) { v.rows = 8; v.n_tiles = 3; }), false },
+        { "3 rows, 1 merge tile", with([](R2dWinVerify& v) { v.n_tiles = 1; }),          false },
+        { "9 rows (two tiles)", with([](R2dWinVerify& v) { v.rows = 9; v.n_tiles = 5; }), false },
+        { "2 sequences",        with([](R2dWinVerify& v) { v.n_seq = 2; }),             false },
+        { "unsplit",            with([](R2dWinVerify& v) { v.n_split = 1; }),           false },
+        { "2 splits",           with([](R2dWinVerify& v) { v.n_split = 2; }),           true  },
+        { "head_dim 256",       with([](R2dWinVerify& v) { v.head_dim = 256; }),        false },
+        { "gqa 4",              with([](R2dWinVerify& v) { v.gqa = 4; }),               false },
+        { "gqa 16",             with([](R2dWinVerify& v) { v.gqa = 16; }),              false },
+        { "tree",               with([](R2dWinVerify& v) { v.tree = true; }),           false },
+        { "shared anchor",      with([](R2dWinVerify& v) { v.shared = true; }),         false },
+        { "unaligned",          with([](R2dWinVerify& v) { v.aligned = false; }),       false },
+    };
+    int bad = 0;
+    std::string d;
+    for (const Probe& p : probes)
+        if (r2d_win_verify_wmma(p.v) != p.want) { ++bad; d += std::string(" ") + p.what; }
+    ok(nm, bad == 0, bad ? "wrong:" + d : "18 probes");
+}
+
 static void device_phase(const Plugin& pl) {
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n < 1) {
@@ -40224,6 +40356,26 @@ static void device_phase(const Plugin& pl) {
                 attn_varlen_numeric_case(pl, w256.c_str(), 256, 2, kvd, win, { 129, 5, 70, 40 },
                                          { 1300, 5, 70, 211 }, hole);
         }
+    }
+    /* Decode and verify steps of one sequence at h512 gqa 8 (Gemma 4's global layers): 2 to 8 rows of
+     * an 8-bit cache take the split-KV WMMA kernel (attn_window_verify_pick), 1 row and 9 rows and
+     * the bf16 cache the scalar one, all against the oracle. The contexts split the keys: 300 into
+     * 10 splits with a partial last block, 68 so that the last split (keys 64-67) holds no key
+     * visible to the rows at positions 60-63, 4100 into 48 splits (split 42 short, 43-47 empty), and
+     * 300 with the window of 64. One sequence through cu_seqlens, with and without an absent block,
+     * and 3 tokens in a launch of 8 rows on a scratch a launch of 8 tokens left behind. */
+    attn_window_verify_pick_case();
+    for (const char* kvd : { "fp8_e4m3", "i8", "bf16" }) {
+        const char* kn = !std::strcmp(kvd, "bf16") ? "bf16kv" : !std::strcmp(kvd, "i8") ? "i8kv" : "fp8kv";
+        const std::string w512 = fmt("attn_window_h512_gqa8_%s", kn);
+        for (const int64_t q : { 1, 2, 3, 8, 9 })
+            attn_numeric_case(pl, w512.c_str(), 512, 8, q, kvd, 0, 300);
+        attn_numeric_case(pl, w512.c_str(), 512, 8, 8, kvd, 0, 68);
+        attn_numeric_case(pl, w512.c_str(), 512, 8, 3, kvd, 0, 4100);
+        attn_numeric_case(pl, w512.c_str(), 512, 8, 3, kvd, 64, 300);
+        for (const bool hole : { false, true })
+            attn_varlen_numeric_case(pl, w512.c_str(), 512, 8, kvd, 0, { 3 }, { 300 }, hole);
+        attn_verify_pad_case(pl, w512.c_str(), kvd, 3, 8, 300);
     }
     /* LFM3: 16 query heads over 4 kv heads at head_dim 128, full and with its 256-token window; the
      * rows take what the decode leg's band (q_len <= 16) leaves. Launches, then numeric checks, the
