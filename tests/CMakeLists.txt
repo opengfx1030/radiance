@@ -382,7 +382,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|join_deep|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -754,6 +754,17 @@ endfunction()
 # sconv_res (and sconv_res_add), l2_clip, and posemb_resample / grid_embed_hw on the card.
 rad_plugin_device_test(sconv_device_test  USE_GENERIC GEN_ARGS gen HALO_ARGS halo)
 rad_plugin_device_test(l2clip_device_test USE_GENERIC GEN_ARGS gen_rad_l2_clip HALO_ARGS halo_rad_l2_clip)
+# Gemma 4's sandwich joins and expert_scale at decode heights (the 1024-thread and chained forms)
+# against libgeneric's own 256-thread kernels, byte for byte; libgeneric only.
+if(RAD_HIP_FOUND AND TARGET libgeneric)
+  add_executable(join_deep_device_test ${CMAKE_CURRENT_SOURCE_DIR}/join_deep_device_test.cpp)
+  set_target_properties(join_deep_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(join_deep_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(join_deep_device_test libgeneric)
+  add_test(NAME join_deep_device_test_card COMMAND join_deep_device_test ${RAD_PLUGIN_OUT}/kernels/libgeneric.so)
+  set_tests_properties(join_deep_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
 rad_plugin_device_test(posemb_device_test NEEDS_LIBREF
   R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
   HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
