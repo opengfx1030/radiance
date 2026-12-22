@@ -249,7 +249,9 @@ __global__ __launch_bounds__(kThreads) void join_add_scale_kernel(NormArgs A) {
  * are taken by threads 0..255 from LDS in exactly the 256-thread kernel's order: thread t adds the squares of
  * elements t, t + 256, ... one after another (zero past n), then the same 32-lane tree and the same in-order sum
  * of the 8 wave partials. Every output is the 256-thread kernel's (a max is order-free; the rest is per element).
- * gfx1030, n = 2816, 6 rows: norm_add_norm_route_i8g 10.9 -> 4.6 us, join_add_scale 11.5 -> 5.6 us. */
+ * Taken on gfx1030 only (gen_decode_forms_gfx1030), where they are measured; other cards keep the 256-thread
+ * kernels. gfx1030, Gemma 4 26B-A4B (n = 2816) decode, in-engine rocprofv3: norm_add_norm_route_i8g
+ * 10.9 -> 6.1 us, join_add_scale 11.5 -> 7.3 us a launch. */
 constexpr int kDeep = 1024;
 constexpr int64_t kDeepRows = 64;      /* launches of at most this many rows take the deep kernels */
 
@@ -475,16 +477,17 @@ __global__ __launch_bounds__(kDeep) void join_add_scale_deep(NormArgs A) {
 #define JOIN_LAUNCH(KERN, DEEP, X, M, n, CHAIN, stream, P)                                               \
     do {                                                                                          \
         const bool narrow_ = (n) <= (int64_t)kThreads * 12;                                       \
-        if ((M) <= kDeepRows && narrow_ && (CHAIN))                                               \
+        const bool deep_ = (M) <= kDeepRows && gen_decode_forms_gfx1030();                         \
+        if (deep_ && narrow_ && (CHAIN))                                                          \
             GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),       \
                         (hipStream_t)(stream), P);                                                \
-        else if ((M) <= kDeepRows && narrow_)                                                     \
+        else if (deep_ && narrow_)                                                                \
             GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, GenUnchained>), dim3((unsigned)(M)), dim3(kDeep),   \
                         (hipStream_t)(stream), P);                                                \
-        else if ((M) <= kDeepRows && (CHAIN))                                                     \
+        else if (deep_ && (CHAIN))                                                                \
             GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),  \
                         (hipStream_t)(stream), P);                                                \
-        else if ((M) <= kDeepRows)                                                                \
+        else if (deep_)                                                                           \
             GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X, GenUnchained>), dim3((unsigned)(M)),           \
                         dim3(kDeep), (hipStream_t)(stream), P);                                   \
         else if (narrow_)                                                                         \

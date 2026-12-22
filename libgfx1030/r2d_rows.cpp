@@ -7315,7 +7315,7 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32", "ngram_ids_i32", "logits_gemm_i8",
         "add_bf16", "mul_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, and its decode
-         * attention and merge at two query heads a KV head */
+         * attention and merge at two query heads a KV head; Gemma 4's drafter's layer scalar */
         "gelu_mul_bf16", "scale_bf16", "kv_store_bf16", "attn_decode_h128_gqa2_bf16kv",
         "attn_decode_h128_gqa2_i8",
         /* the draft head's pass: its entry, the two-bit vocabulary GEMM (the quantiser with the

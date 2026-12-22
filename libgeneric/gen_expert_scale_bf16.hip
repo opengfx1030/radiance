@@ -35,8 +35,8 @@ __device__ __forceinline__ uint16_t f2bf(float f) {
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-/* CH `r4dchain` is the chained form (gen_chain.h), taken at decode heights: it waits for the launch
- * in front inside the kernel, and no thread returns before the completion add. */
+/* CH `r4dchain` is the chained form (gen_chain.h), taken at decode heights (at most 64 rows) on gfx1030:
+ * it waits for the launch in front inside the kernel, and no thread returns before the completion add. */
 template <class CH>
 __global__ __launch_bounds__(256) void expert_scale_kernel(EscaleArgs A) {
     if (CH::on) gen_chain_wait();
@@ -85,7 +85,7 @@ int gen_rad_expert_scale_bf16(const RadArgs* a, RadStream stream) {
     P.ew = (uint16_t*)W->data;       P.ew_ld = lw;
     P.rows = M; P.k = (int)k; P.n_expert = (int)ne;
     const unsigned blocks = (unsigned)((M * k + 255) / 256);
-    if (rad_args_geti_or(a, "chain", 0) != 0 && M <= 64)
+    if (rad_args_geti_or(a, "chain", 0) != 0 && M <= 64 && gen_decode_forms_gfx1030())
         GEN_KLAUNCH(GEN_KNAME(expert_scale_kernel<r4dchain>), dim3(blocks), dim3(256),
                     (hipStream_t)stream, P);
     else

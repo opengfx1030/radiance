@@ -11,7 +11,9 @@
  * rows whose wave partials differ widely (so a changed summation order shows), 1..64 rows, and with and
  * without `chain` (outside the engine
  * the chained form finds no record and runs as the plain one). expert_scale is held to its formula,
- * an out-of-table id included, at 1..65 rows chained and not.
+ * an out-of-table id included, at 1..65 rows chained and not. Every output is checked for writes past
+ * the launch's rows. Off gfx1030 libgeneric keeps the 256-thread kernels at every height, and the test
+ * compares them with themselves.
  *
  * Usage: join_deep_device_test libgeneric.so */
 #include "rad_abi.h"
@@ -71,6 +73,13 @@ bool same_rows(const void* a, const void* b, int64_t M, int64_t cols, int64_t P,
         if (std::memcmp((const char*)a + r * P * es, (const char*)b + r * P * es, (size_t)cols * es)) return false;
     return true;
 }
+/* Every byte from row `from` on is still zero: a launch over `from` rows wrote nothing past them. */
+template <class T>
+bool zero_from(const std::vector<T>& v, int64_t from, int64_t P) {
+    for (size_t i = (size_t)(from * P); i < v.size(); ++i)
+        if (v[i] != T(0)) return false;
+    return true;
+}
 
 /* form 0 norm_add_norm, 1 norm_add_norm_route (E4M3), 2 norm_add_norm_route_i8g */
 void norm_case(Fn fn, int form, int64_t M, int64_t n, int64_t P, bool chain) {
@@ -111,7 +120,8 @@ void norm_case(Fn fn, int form, int64_t M, int64_t n, int64_t P, bool chain) {
              same_rows(tall.q.data(), shrt.q.data(), M, n, P, 1) &&
              same_rows(tall.qs.data(), shrt.qs.data(), M, G, PS, 4);
     /* the short launch wrote nothing past its rows */
-    ok = ok && same_rows(x.data() + M * P, shrt.x.data() + M * P, kTall - M, n, P, 2);
+    ok = ok && same_rows(x.data() + M * P, shrt.x.data() + M * P, kTall - M, n, P, 2) && zero_from(shrt.y, M, P);
+    if (form) ok = ok && zero_from(shrt.rt, M, P) && zero_from(shrt.q, M, P) && zero_from(shrt.qs, M, PS);
     static const char* const names[] = { "norm_add_norm", "norm_add_norm_route", "norm_add_norm_route_i8g" };
     ++cases;
     if (!ok) {
@@ -151,7 +161,7 @@ void join_case(Fn fn, bool next, int64_t M, int64_t n, int64_t P, bool chain) {
     const int rt = run(kTall, false, tx, ty), rs = run(M, chain, sx, sy);
     bool ok = rt == RAD_OK && rs == RAD_OK && same_rows(tx.data(), sx.data(), M, n, P, 2) &&
               (!next || same_rows(ty.data(), sy.data(), M, n, P, 2)) &&
-              same_rows(x.data() + M * P, sx.data() + M * P, kTall - M, n, P, 2);
+              same_rows(x.data() + M * P, sx.data() + M * P, kTall - M, n, P, 2) && zero_from(sy, M, P);
     ++cases;
     if (!ok) {
         ++failures;
@@ -162,10 +172,11 @@ void join_case(Fn fn, bool next, int64_t M, int64_t n, int64_t P, bool chain) {
 
 void escale_case(Fn fn, int64_t M, bool chain) {
     const int64_t k = 8, ne = 128, ld = 11;   /* row pitch past k */
-    std::vector<int32_t> ids((size_t)(M * ld), 0);
-    std::vector<uint16_t> w((size_t)(M * ld), 0), tab((size_t)ne);
+    /* One canary row past M, which the launch must leave as it is. */
+    std::vector<int32_t> ids((size_t)((M + 1) * ld), 0);
+    std::vector<uint16_t> w((size_t)((M + 1) * ld), 0), tab((size_t)ne);
     for (int64_t e = 0; e < ne; ++e) tab[(size_t)e] = bf16(0.25f + 0.0117f * (float)e);
-    for (int64_t r = 0; r < M; ++r)
+    for (int64_t r = 0; r <= M; ++r)
         for (int64_t c = 0; c < k; ++c) {
             ids[(size_t)(r * ld + c)] = (int32_t)((r * 37 + c * 11) % ne);
             w[(size_t)(r * ld + c)] = bf16(val(r, c, 14));
@@ -180,11 +191,11 @@ void escale_case(Fn fn, int64_t M, bool chain) {
     hipcheck(hipDeviceSynchronize());
     const std::vector<uint16_t> got = dw.get();
     bool ok = rc == RAD_OK;
-    for (int64_t r = 0; r < M && ok; ++r)
+    for (int64_t r = 0; r <= M && ok; ++r)
         for (int64_t c = 0; c < ld; ++c) {
             const size_t i = (size_t)(r * ld + c);
-            uint16_t want = w[i];                  /* past k: untouched */
-            if (c < k) {
+            uint16_t want = w[i];                  /* past k, and the canary row: untouched */
+            if (c < k && r < M) {
                 const int32_t id = ids[i];
                 const float s = id >= 0 && id < ne ? rad_bf16_to_f32(tab[(size_t)id]) : 0.0f;
                 want = bf16(rad_bf16_to_f32(w[i]) * s);
@@ -223,8 +234,10 @@ int main(int argc, char** argv) {
                     join_case(fn[3], true, M, n, P, chain);
                     join_case(fn[3], false, M, n, P, chain);
                 }
-            norm_case(fn[0], 0, M, 2900, 2900, chain);   /* ragged: no whole 128-column groups */
+            /* ragged: no whole 128-column groups (the route forms refuse it) */
+            norm_case(fn[0], 0, M, 2900, 2900, chain);
             join_case(fn[3], true, M, 2900, 2900, chain);
+            join_case(fn[3], false, M, 2900, 2900, chain);
         }
     /* Skewed rows: the summation order shows in the bytes. */
     g_skew = true;
