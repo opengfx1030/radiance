@@ -2805,6 +2805,8 @@ TEST(op_vocabulary) {
         "swiglu_oss", "moe_bias_add",
         /* Hy4-Flash ops. */
         "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
+        /* Mistral 5 / NemoChonk ops. */
+        "clamped_relu2", "gdp_conv_step", "gdp_recurrence", "gdp_rmsnorm_gated", "quant_fp8_pow2", "sparse_mqa_attn", "wide_res_init", "wide_res_read_rmsnorm", "wide_res_write",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -14775,6 +14777,24 @@ std::vector<Geo> geometries() {
                                               .d("post_mag", 2.0).s("dtype", "f32")),
         G("swiglu_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 32).d("limit", 0.5).i("group", 16)
                                                    .s("dtype", "f32")),
+        /* Mistral 5 / NemoChonk ops. */
+        G("clamped_relu2", "M", 3, a.i("M", R).i("n", 16).d("clamp_scale", 16.0).s("dtype", "bf16")),
+        G("gdp_conv_step", "M", 4, a.i("M", R).i("channels", 16).i("width", 4).i("seqs", 2)
+                                    .s("dtype", "bf16")),
+        G("gdp_recurrence", "M", 4, a.i("M", R).i("n_heads", 2).i("k_dim", 8).i("v_dim", 8)
+                                     .i("num_householder", 3).i("seqs", 2).i("has_lower_bound", 0)
+                                     .d("lower_bound", -20.0).s("dtype", "bf16")),
+        G("gdp_rmsnorm_gated", "M", 3, a.i("M", R).i("n_heads", 2).i("head_dim", 8).d("eps", 1e-5)
+                                        .s("dtype", "bf16")),
+        G("quant_fp8_pow2", "M", 3, a.i("M", R).i("n", 16).s("dtype", "bf16")),
+        G("sparse_mqa_attn", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 16).i("max_sel", 4)
+                                      .i("block_size", 4).d("scale", 0.25).s("dtype", "bf16")
+                                      .s("kv_dtype", "bf16")),
+        G("wide_res_init", "M", 3, a.i("M", R).i("n", 16).i("streams", 3).s("dtype", "bf16")),
+        G("wide_res_read_rmsnorm", "M", 3, a.i("M", R).i("n", 16).i("streams", 3).d("eps", 1e-5)
+                                            .s("dtype", "bf16")),
+        G("wide_res_write", "M", 3, a.i("M", R).i("n", 16).i("streams", 3).d("max_forget", 0.1)
+                                     .s("dtype", "bf16")),
     };
 }
 #undef G

@@ -966,10 +966,27 @@ private:
     };
     std::list<VisionEntry> vision_rows_;
     size_t vision_bytes_ = 0;
+    /* In-flight single-grid image encodes deduplicated across concurrent requests (or duplicate
+     * placements within one request). Each entry owns one leader queued in enc_want_ (or active in
+     * Engine::run_encodes when in_pass is true) and zero or more waiting followers. Only the
+     * immutable shared_rows buffer is shared on completion; per-request mm::Item instances and
+     * their custom deleters/cancellation state stay isolated. mu_ held. */
+    struct InFlightVision {
+        std::shared_ptr<mm::Item> leader;
+        std::vector<std::shared_ptr<mm::Item>> followers;
+        bool in_pass = false;
+    };
+    std::vector<InFlightVision> enc_inflight_;
     bool vision_cache_enabled() const {
         return cfg_.vision_cache_mib > 0 && !cfg_.kld() && !cfg_.calib();
     }
-    void reuse_vision(mm::Item& it, bool alias_only = false);
+    bool vision_item_eligible(const mm::Item& it) const;
+    bool vision_item_fits_cache(const mm::Item& it, size_t* n_elems = nullptr) const;
+    void reuse_vision(mm::Item& it, bool alias_only = false, bool count_miss = true);
+    bool attach_inflight_vision_locked(const std::shared_ptr<mm::Item>& item);
+    void register_inflight_vision_locked(const std::shared_ptr<mm::Item>& item);
+    void reconcile_inflight_vision_locked();
+    void finish_inflight_vision_locked();
     /* Are the items this request's prefill will read encoded -- every one at or past
      * SchedReq::media_from? The ones that are not are queued for the encoder. */
     bool media_ready(SchedReq& s);

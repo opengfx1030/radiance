@@ -495,6 +495,17 @@ REF_OP_DECL(ref_mla_project_kv);
 REF_OP_DECL(ref_rmsnorm_ihc_junction);
 REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
 
+/* Mistral 5 / NemoChonk ops */
+REF_OP_DECL(ref_clamped_relu2);
+REF_OP_DECL(ref_gdp_conv_step);
+REF_OP_DECL(ref_gdp_recurrence);
+REF_OP_DECL(ref_gdp_rmsnorm_gated);
+REF_OP_DECL(ref_quant_fp8_pow2);
+REF_OP_DECL(ref_sparse_mqa_attn);
+REF_OP_DECL(ref_wide_res_init);
+REF_OP_DECL(ref_wide_res_read_rmsnorm);
+REF_OP_DECL(ref_wide_res_write);
+
 #undef REF_OP_DECL
 
 }  /* extern "C" */
