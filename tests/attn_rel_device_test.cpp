@@ -1,9 +1,9 @@
 /* Inkling 2's attn_paged_rel on the card: libr4d's rows (r4d_attn_rel.hip, reached through the
- * plugin's own launch entries) against libref's launch of the same op, on the cases of
- * tests/r4d_emu/test_rel.cpp plus a ragged prefill of three thousand rows. Both plugins are
- * dlopen'd and each row is found by its name in the plugin's kernel table, so the device answer is
- * the one the engine would reach. Build with hipcc, pass libr4d.so and libref.so; exits 77 when no
- * card is visible. */
+ * plugin's own launch entries), or libhalo's or libgfx1030's, against libref's launch of the same
+ * op, on the cases of tests/r4d_emu/test_rel.cpp plus a ragged prefill of three thousand rows. Both
+ * plugins are dlopen'd and each row is found by its name in the plugin's kernel table, so the device
+ * answer is the one the engine would reach. Build with hipcc, pass the plugin under test (libr4d.so,
+ * libhalo.so or libgfx1030.so), libref.so and its prefix; exits 77 when no card is visible. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "device_test_util.h"
@@ -45,6 +45,7 @@ struct Case {
     int dr = 16;          /* d_rel: 16 takes the kernels' WMMA bias, other widths the scalar one */
     int want_splits_halo = -2;  /* libhalo's count where its split rule differs; -2: want_splits */
     int q_bound = 0;      /* frozen band ceiling for ragged Q, if different from live */
+    int want_splits_r2d = -2;   /* libgfx1030's count where its split rule differs; -2: want_splits */
 };
 
 /* Every operand of one case on the host: the same values feed both plugins. */
@@ -196,13 +197,13 @@ double rel_l2(const std::vector<uint16_t>& ref, const std::vector<uint16_t>& got
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s libr4d.so libref.so [prefix [--no-packed]]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s plugin.so libref.so [r4d|halo|r2d [--no-packed]]\n", argv[0]);
         return 2;
     }
-    /* The scratch hook's and split counter's prefix: `halo` for libhalo. --no-packed names a
-     * library whose verify takes the decode kernel (a port without the packed WMMA verify): the
-     * packed-verify cases still run against libref, but their split counts are the packed
-     * kernel's and are not checked. */
+    /* The scratch hook's and split counter's prefix: `halo` for libhalo, `r2d` for libgfx1030.
+     * --no-packed names a library whose verify takes the decode kernel (a port without the packed
+     * WMMA verify): the packed-verify cases still run against libref, but their split counts are
+     * the packed kernel's and are not checked. */
     const std::string pfx = argc > 3 ? argv[3] : "r4d";
     const bool no_packed = argc > 4 && std::strcmp(argv[4], "--no-packed") == 0;
     if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
@@ -245,7 +246,8 @@ int main(int argc, char** argv) {
          * are rows * kv heads * gqa slots, which bounds the splits (21 here), and the last keys
          * carry the bias. */
         { "packed verify 8 rows, 10000 keys, 8 kv heads, gqa 3, split", { 8 }, { 10000 }, 8, 3, 0, E,
-          false, true, 0, 0, 10000, 262144, 32, 21, true, 16, 39 },
+          false, true, 0, 0, 10000, 262144, 32, 21, true, 16, 39, 0,
+          /* libgfx1030, as libhalo: 625 key tiles / 16 */ 39 },
         { "packed verify int8, 4 and 7 rows, window 1024, split", { 4, 7 }, { 3000, 2500 }, 2, 3,
           1024, E, true, true, 0, 0, 3000, 262144, 32, 4, true },
         { "packed verify 5 rows, gqa 8 (three waves), split", { 5 }, { 4000 }, 1, 8, 0, E,
@@ -256,10 +258,13 @@ int main(int argc, char** argv) {
         /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
         { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
-          true, true, 0, 0, 45000, 262144, 32, 4, true },
+          true, true, 0, 0, 45000, 262144, 32, 4, true, 16, -2, 0,
+          /* libgfx1030's rel_verify_splits: 2048 x 8 parts over 64 rows x 8 heads x 3 */ 10 },
         { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
-          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8 },
+          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8,
+          /* libgfx1030 has no compact band and reads no RADIANCE_REL_VARIANT: its
+           * rel_verify_splits stops at 32 WGPs' fill over 64 blocks, 16 */ 16 },
         /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
          * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
          * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
@@ -330,7 +335,9 @@ int main(int argc, char** argv) {
         const bool packed_case = std::strncmp(c.name, "packed", 6) == 0;
         /* libhalo's packed verify runs smaller blocks and so more splits (halo_attn_rel.hip,
          * rel_verify_splits): where its count differs the case names it. */
-        const int want = (pfx == "halo" && c.want_splits_halo != -2) ? c.want_splits_halo : c.want_splits;
+        const int want = (pfx == "halo" && c.want_splits_halo != -2) ? c.want_splits_halo
+                       : (pfx == "r2d" && c.want_splits_r2d != -2) ? c.want_splits_r2d
+                                                                   : c.want_splits;
         if (want >= 0 && !(no_packed && packed_case)) {
             auto last = r4d.sym<int (*)()>((pfx + "_attn_rel_last_splits").c_str());
             splits = last ? last() : -1;

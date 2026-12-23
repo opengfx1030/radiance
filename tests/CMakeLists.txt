@@ -588,6 +588,17 @@ foreach(t ${RAD_TESTS})
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
+    # ...and libgfx1030's (r2d_attn_rel.hip), its own split counts where they differ.
+    if(RAD_HIP_FOUND AND TARGET libgfx1030 AND TARGET libref)
+      add_dependencies(${n} libgfx1030 libref)
+      add_test(NAME ${n}_gfx1030 COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libgfx1030.so
+                                        ${RAD_PLUGIN_OUT}/kernels/libref.so r2d)
+      set_tests_properties(${n}_gfx1030 PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
   else()
     if(DEFINED RAD_TEST_SHARDS_${n})
       math(EXPR last "${RAD_TEST_SHARDS_${n}} - 1")
