@@ -200,7 +200,7 @@ struct MoeQ {
          * The arm runs behind the routed stages on the same queue (see pass()), filling compute
          * units a routed GEMM's tail leaves idle. */
         int64_t shared_lo = 0, shared_hi = 0;
-        int     norm_topk    = 1;   /* renormalise the kept routing weights to sum to one */
+        int     norm_topk    = 1;   /* renormalise kept weights: 0 off, 1 all top_k, >1 first N */
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
         int     sigmoid_router = 0;

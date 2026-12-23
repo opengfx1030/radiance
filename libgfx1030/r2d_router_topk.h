@@ -165,7 +165,10 @@ __device__ __forceinline__ void router_topk_row(
     const float    p  = __expf(bf16_to_f32(topk_key_raw(mykey)) - mx) * inv;
     const uint16_t pb = f32_to_bf16(p);
     float wsum = 0.0f;
-    for (uint32_t r = 0; r < nsel; ++r)
+    /* `norm == 1` renormalises over every selected expert, as before. A larger `norm` renormalises
+     * over that many leading selected experts (widened routing keeps the trained top-10 mass). */
+    const uint32_t denom = norm > 1 && (uint32_t)norm < nsel ? (uint32_t)norm : nsel;
+    for (uint32_t r = 0; r < denom; ++r)
         wsum += __builtin_bit_cast(float,
                     __builtin_amdgcn_readlane(__builtin_bit_cast(int, p), (int)r));
     if (lane < nsel) {

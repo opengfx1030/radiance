@@ -676,6 +676,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)(mc.n_ff_shared / RAD_SCALE_GROUP), (long long)nb);
         }
         mc.norm_topk   = 1;
+        /* Opt-in target widening for the 512-expert checkpoint. The trained top-10 weights
+         * (router denominator and MTP drafter) stay unchanged unless explicitly widened. */
+        if (const char* width_env = std::getenv("RADIANCE_QWEN4EXP_TOP_K");
+            width_env && *width_env) {
+            char* end = nullptr;
+            const long width = std::strtol(width_env, &end, 10);
+            if (end == width_env || *end || (width != 10 && width != 16 && width != 20)) {
+                std::fprintf(stderr, "radiance: qwen4exp: RADIANCE_QWEN4EXP_TOP_K must be "
+                                     "10, 16 or 20 (got '%s')\n", width_env);
+                return RAD_E_INVAL;
+            }
+            if (mc.n_expert != 512 || mc.top_k != 10) {
+                std::fprintf(stderr, "radiance: qwen4exp: widened routing requires the "
+                                     "512-expert/top-10 checkpoint (got %lld experts, top_k %lld)\n",
+                             (long long)mc.n_expert, (long long)mc.top_k);
+                return RAD_E_INVAL;
+            }
+            if (width != 10) {
+                mc.top_k     = width;
+                mc.norm_topk = 10;  /* renormalise over the trained top-ten probability mass */
+                rad_note(b, "qwen4exp: routing widened to top-%ld over the 512 experts, "
+                            "renormalised over the trained top-10 denominator", width);
+            }
+        }
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */
@@ -2019,6 +2043,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
 
         ts.mlp.cfg             = m.moecfg;
+        /* The MTP head was trained at top-10 even when the target is widened. Its 10-column
+         * routing scratch cannot borrow the wider target matrices: brow_slice only offsets and
+         * slices rows, and r2d_rows_pitch derives row pitch from the trailing width. */
+        static constexpr int64_t kDraftTopK = 10;
+        ts.mlp.cfg.top_k       = kDraftTopK;
+        ts.mlp.cfg.norm_topk   = 1;
+        if (m.moecfg.top_k != kDraftTopK) {
+            tw.mlp.ids = decl_b(b, nm.f("mtp_moe_ids"), RAD_I32, {T, kDraftTopK});
+            tw.mlp.ew  = decl_b(b, nm.f("mtp_moe_ew"),  g.act_dtype, {T, kDraftTopK});
+            if (!tw.mlp.ids || !tw.mlp.ew) return RAD_E_INVAL;
+            if (mw.ids_part) {
+                const int64_t part_rows = m.moecfg.rows / g.world;
+                tw.mlp.ids_part = decl_b(b, nm.f("mtp_moe_ids_part"), RAD_I32,
+                                         {part_rows, kDraftTopK});
+                tw.mlp.ew_part  = decl_b(b, nm.f("mtp_moe_ew_part"),  g.act_dtype,
+                                         {part_rows, kDraftTopK});
+                if (!tw.mlp.ids_part || !tw.mlp.ew_part) return RAD_E_INVAL;
+            }
+        }
         ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer) &&
                                  calib_ctx_layer(ctx, g.n_layer);
         ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
