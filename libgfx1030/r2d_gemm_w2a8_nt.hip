@@ -242,64 +242,72 @@ void r2d_gemm_w2a8_gemv_kernel(
 #pragma unroll
   for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
-  uint4 cur_wlo{}, cur_whi{};
-  unsigned cur_d = 0;
-  if (live && kpb > 0) {
-    cur_d = Ws[((size_t)(t * kpb)) * 16 + r];
-    loadW2(Wq, t, 0, r, kpb, cur_wlo, cur_whi);
-  }
-
-  for (int kb = 0; kb < kpb; ++kb) {
-    if constexpr (USE_LDS) {
-      if (tid < MT * 8) {
-        const int m = tid >> 3;
-        const int u = tid & 7;
-        if (m < M)
-          s_A[m][u] = *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+  /* KU 128-K groups' codes and scale words are loaded before any of them is used, so a thread
+   * keeps KU groups of bytes in flight; the groups are still summed one by one in order, so the
+   * result is unchanged. In a part-filled last batch the slots past the last group reload it
+   * (clamped) and are skipped. */
+  constexpr int KU = 8;
+  for (int kb0 = 0; kb0 < kpb; kb0 += KU) {
+    unsigned dq[KU];
+    uint4 wq_lo[KU], wq_hi[KU];
+#pragma unroll
+    for (int i = 0; i < KU; ++i) {
+      dq[i] = 0;
+      wq_lo[i] = uint4{};
+      wq_hi[i] = uint4{};
+      if (live) {
+        const int kb = min(kb0 + i, kpb - 1);
+        dq[i] = Ws[((size_t)(t * kpb + kb)) * 16 + r];
+        loadW2(Wq, t, kb, r, kpb, wq_lo[i], wq_hi[i]);
       }
-      __syncthreads();
     }
-
-    uint4 nxt_wlo{}, nxt_whi{};
-    unsigned nxt_d = 0;
-    if (live && kb + 1 < kpb) {
-      nxt_d = Ws[((size_t)(t * kpb + kb + 1)) * 16 + r];
-      loadW2(Wq, t, kb + 1, r, kpb, nxt_wlo, nxt_whi);
-    }
-
-    if (live) {
-      const float sc = __half2float(__ushort_as_half((unsigned short)(cur_d & 0xffffu)));
-      const int zero = (int)(-__half2float(__ushort_as_half((unsigned short)(cur_d >> 16))) - 1024.0f);
-      const unsigned zb = 0x80808080u - (unsigned)zero * 0x01010101u;
-
-      int g_acc[MT];
 #pragma unroll
-      for (int m = 0; m < MT; ++m) g_acc[m] = 0;
+    for (int i = 0; i < KU; ++i) {
+      const int kb = kb0 + i;
+      if (kb >= kpb) break;
+      if constexpr (USE_LDS) {
+        if (tid < MT * 8) {
+          const int m = tid >> 3;
+          const int u = tid & 7;
+          if (m < M)
+            s_A[m][u] = *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+        }
+        __syncthreads();
+      }
+
+      if (live) {
+        const unsigned d = dq[i];
+        const float sc = __half2float(__ushort_as_half((unsigned short)(d & 0xffffu)));
+        const int zero =
+            (int)(-__half2float(__ushort_as_half((unsigned short)(d >> 16))) - 1024.0f);
+        const unsigned zb = 0x80808080u - (unsigned)zero * 0x01010101u;
+
+        int g_acc[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) g_acc[m] = 0;
 
 #pragma unroll
-      for (int u = 0; u < 8; ++u) {
-        const v4i bfrag = fragW2(cur_wlo, cur_whi, u, zb);
+        for (int u = 0; u < 8; ++u) {
+          const v4i bfrag = fragW2(wq_lo[i], wq_hi[i], u, zb);
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-          if (m < M) {
-            const uint4 av = USE_LDS
-                ? s_A[m][u]
-                : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
-            g_acc[m] = __builtin_amdgcn_sdot4((int)av.x, bfrag[0], g_acc[m], false);
-            g_acc[m] = __builtin_amdgcn_sdot4((int)av.z, bfrag[1], g_acc[m], false);
-            g_acc[m] = __builtin_amdgcn_sdot4((int)av.y, bfrag[2], g_acc[m], false);
-            g_acc[m] = __builtin_amdgcn_sdot4((int)av.w, bfrag[3], g_acc[m], false);
+          for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+              const uint4 av = USE_LDS
+                  ? s_A[m][u]
+                  : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+              g_acc[m] = __builtin_amdgcn_sdot4((int)av.x, bfrag[0], g_acc[m], false);
+              g_acc[m] = __builtin_amdgcn_sdot4((int)av.z, bfrag[1], g_acc[m], false);
+              g_acc[m] = __builtin_amdgcn_sdot4((int)av.y, bfrag[2], g_acc[m], false);
+              g_acc[m] = __builtin_amdgcn_sdot4((int)av.w, bfrag[3], g_acc[m], false);
+            }
           }
         }
-      }
 #pragma unroll
-      for (int m = 0; m < MT; ++m)
-        if (m < M) acc[m] = fmaf((float)g_acc[m], sc, acc[m]);
+        for (int m = 0; m < MT; ++m)
+          if (m < M) acc[m] = fmaf((float)g_acc[m], sc, acc[m]);
+      }
+      if constexpr (USE_LDS) __syncthreads();
     }
-    if constexpr (USE_LDS) __syncthreads();
-    cur_wlo = nxt_wlo;
-    cur_whi = nxt_whi;
-    cur_d = nxt_d;
   }
   if (live) {
 #pragma unroll
