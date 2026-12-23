@@ -28461,6 +28461,125 @@ static void paged_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
     dfree_all();
 }
 
+/* --perfrelattn Q CTX [iters]: attn_paged_rel at Inkling 2 Mini's geometry (head_dim 128, 24 query
+ * heads over 8 KV heads, gqa 3, d_rel 16, 16-token blocks), int8 and bf16 cache: one sequence whose
+ * last Q of CTX tokens are the queries, causal, on a full layer (window 0, extent 1024) and a
+ * sliding one (window 1024, extent 1024). A long prompt's prefill step is this at Q = the chunk
+ * and CTX = the tokens so far. Bounded random contents, warm; the rate is 4 head_dim heads FLOPs
+ * per visible (query, key) pair, and the hash (FNV-1a over the output's bytes) tells a change
+ * that keeps the answer bit for bit from one that does not. */
+static void rel_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters, bool i8) {
+    if (iters <= 0) iters = 10;
+    if (Q < 1 || CTX < Q) { std::printf("--perfrelattn: need 1 <= Q <= CTX\n"); return; }
+    const int64_t hd = 128, gqa = 3, kvh = 8, bs = 16, nh = kvh * gqa, dr = 16, ext = 1024;
+    /* An int8 slot is K and V then an f16 scale of each; a bf16 slot is K and V. */
+    const int64_t max_blocks = (CTX + bs - 1) / bs, slot = i8 ? 2 * hd + 4 : 4 * hd;
+    const char* row = i8 ? "attn_rel_h128_gqa3_i8kv" : "attn_rel_h128_gqa3_bf16kv";
+    const RadKernelInfo* r = find(pl, row);
+    if (!r) { std::printf("--perfrelattn: %s absent\n", row); return; }
+    dfree_all();
+    std::vector<uint16_t> qh((size_t)(Q * nh * hd)), rh((size_t)(Q * nh * dr)), rph((size_t)(dr * ext));
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i);
+    for (size_t i = 0; i < rh.size(); ++i) rh[i] = st_rand_bf16((uint32_t)(i + 0x9e3779b9u));
+    for (size_t i = 0; i < rph.size(); ++i)
+        rph[i] = rad_f32_to_bf16(0.3f * rad_bf16_to_f32(st_rand_bf16((uint32_t)(i + 0x7f4a7c15u))));
+    std::vector<float> skh((size_t)(Q * nh));
+    for (size_t i = 0; i < skh.size(); ++i) skh[i] = 1.5f * rad_bf16_to_f32(st_rand_bf16((uint32_t)(i + 77)));
+    const int64_t nslots = max_blocks * kvh * bs;
+    std::vector<uint8_t> kv((size_t)(nslots * slot));
+    for (int64_t s = 0; s < nslots; ++s) {
+        uint8_t* p = &kv[(size_t)(s * slot)];
+        if (!i8) {
+            for (int64_t k = 0; k < 2 * hd; ++k) {
+                const uint16_t v = st_rand_bf16((uint32_t)(s * 2 * hd + k + 0x51ed27u));
+                std::memcpy(p + 2 * k, &v, 2);
+            }
+            continue;
+        }
+        for (int64_t k = 0; k < 2 * hd; ++k)
+            p[k] = (uint8_t)(int8_t)((int)(((uint32_t)(s * 2 * hd + k) * 2654435761u) >> 24) % 255 - 127);
+        for (int half = 0; half < 2; ++half) {
+            const uint16_t sc = rad_f32_to_f16(0.008f + 0.002f * (float)((s + half) % 7));
+            std::memcpy(p + 2 * hd + 2 * half, &sc, 2);
+        }
+    }
+    void* d_q = dalloc(qh.size() * 2);
+    void* d_kv = dalloc(kv.size());
+    void* d_r = dalloc(rh.size() * 2);
+    void* d_rp = dalloc(rph.size() * 2);
+    void* d_sk = dalloc(skh.size() * 4);
+    void* d_out = dalloc(qh.size() * 2);
+    if (!d_q || !d_kv || !d_r || !d_rp || !d_sk || !d_out) {
+        std::printf("--perfrelattn: hipMalloc failed\n"); dfree_all(); return;
+    }
+    st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_kv, kv.data(), kv.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_r, rh.data(), rh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_rp, rph.data(), rph.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_sk, skh.data(), skh.size() * 4, hipMemcpyHostToDevice);
+    std::printf("attn_paged_rel (%s), %lld query rows at the end of %lld tokens, "
+                "%lld q heads / %lld kv heads x %lld, d_rel %lld, %d launches each\n", row, (long long)Q,
+                (long long)CTX, (long long)nh, (long long)kvh, (long long)hd, (long long)dr, iters);
+    for (const int64_t window : { (int64_t)0, (int64_t)1024 }) {
+        double pairs = 0;
+        for (int64_t i = 0; i < Q; ++i) {
+            const int64_t vis = CTX - Q + i + 1;
+            pairs += (double)(window > 0 ? std::min(vis, window) : vis);
+        }
+        const double flop = 4.0 * (double)hd * (double)nh * pairs;
+        RadTensor none = T(nullptr, RAD_F32, { 1 });
+        absent(none);
+        std::vector<RadTensor> ts = {
+            T(d_q, RAD_BF16, { Q, nh, hd }),
+            i8 ? T(d_kv, RAD_I8, { max_blocks, kvh, bs, slot })
+               : T(d_kv, RAD_BF16, { max_blocks, kvh, bs, 2 * hd }),
+            TI32({ 1, max_blocks }, iota_i32(max_blocks)),
+            TI32({ 1 }, rep_i32(1, (int32_t)CTX)),
+            none, none,
+            TI32({ 2 }, { 0, (int32_t)Q }),
+            T(d_r, RAD_BF16, { Q, nh, dr }),
+            T(d_rp, RAD_BF16, { dr, ext }),
+            T(d_sk, RAD_F32, { Q, nh }),
+            T(d_out, RAD_BF16, { Q, nh, hd }),
+        };
+        std::vector<RadParam> ps = {
+            PI("q_len", Q), PI("head_dim", hd), PI("gqa", gqa), PI("block_size", bs), PI("causal", 1),
+            PI("window", window), PS("q_dtype", "bf16"), PS("kv_dtype", i8 ? "i8" : "bf16"),
+            PF("scale", 1.0 / std::sqrt((double)hd)), PI("n_head", nh), PI("max_seqs", 1),
+            PI("d_rel", dr), PI("extent", ext),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        void* scr = nullptr;
+        if (r->scratch) {
+            const int64_t need = r->scratch(&a);
+            if (need > 0) { scr = dalloc((size_t)need); a.scratch = scr; a.scratch_bytes = need; }
+        }
+        const char* nm = window ? "window 1024" : "full";
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { std::printf("  %-12s rc %d\n", nm, rc); continue; }
+        std::vector<uint16_t> oh(qh.size());
+        st_memcpy(oh.data(), d_out, oh.size() * 2, hipMemcpyDeviceToHost);
+        uint64_t hash = 1469598103934665603ull;
+        for (uint16_t v : oh) {
+            hash = (hash ^ (v & 0xffu)) * 1099511628211ull;
+            hash = (hash ^ (v >> 8)) * 1099511628211ull;
+        }
+        int bad = RAD_OK;
+        const double us = st_time_us([&](int) {
+            const int lrc = r->launch(&a, nullptr);
+            if (lrc != RAD_OK) bad = lrc;
+        }, iters, nullptr);
+        if (bad != RAD_OK) { std::printf("  %-12s timed launch rc %d\n", nm, bad); continue; }
+        std::printf("  %-12s %9.3f ms  %7.2f TFLOP/s  hash %016llx\n", nm, us / 1000.0, flop / (us * 1e6),
+                    (unsigned long long)hash);
+    }
+    dfree_all();
+}
+
 /* --perfattn M HEADS [iters]: one long non-causal sequence of M rows through the head-128 dense
  * attention at HEADS heads -- attn_dense, and attn_prefix_self without a prefix at bf16 and int8
  * scores -- with q, k and v as columns of one fused projection, as a DiT step issues them. */
@@ -43818,6 +43937,10 @@ static void usage(void) {
                 "  --perfpaged Q CTX [iters]:  the paged prefill attention rows (head 256, gqa 6) at\n"
                 "                       Qwen3.8's TP2 rank, Q query rows ending a CTX-token context,\n"
                 "                       every KV layout.\n"
+                "  --perfrelattn Q CTX [iters]:  attn_paged_rel at Inkling 2 Mini's geometry (gqa 3,\n"
+                "                       int8 and bf16 cache), Q query rows ending a CTX-token context,\n"
+                "                       full and window 1024: ms, TFLOP/s and an output hash. Q of 32\n"
+                "                       or more takes the WMMA prefill; fewer, the verify or decode kernel.\n"
                 "  --perfattn M HEADS [iters]:  the head-128 dense attention over one M-row\n"
                 "                       sequence: attn_dense and attn_prefix_self without a prefix at\n"
                 "                       bf16 and int8 scores, bf16 and fp8 P.V, and quant_cols_fp8\n"
@@ -43944,6 +44067,9 @@ int main(int argc, char** argv) {
     int attn_it = 5;
     long long pg_q = 0, pg_ctx = 0;
     int pg_it = 10;
+    long long rel_q = 0, rel_ctx = 0;
+    int rel_it = 10;
+    bool rel_mode = false;
     int vsa_it = 0;
     bool vsa_local = false;
     const char* video_sec = nullptr;
@@ -44237,6 +44363,12 @@ int main(int argc, char** argv) {
             pg_q = std::strtoll(argv[++i], nullptr, 0);
             pg_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != '-') pg_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfrelattn")) {
+            if (i + 2 >= argc) { usage(); return 2; }
+            rel_mode = true;
+            rel_q = std::strtoll(argv[++i], nullptr, 0);
+            rel_ctx = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != '-') rel_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfattn")) {
             if (i + 2 >= argc) { usage(); return 2; }
             attn_m = std::strtoll(argv[++i], nullptr, 0);
@@ -44284,6 +44416,16 @@ int main(int argc, char** argv) {
         paged_perf(pl, pg_q, pg_ctx, pg_it);
 #else
         skip("paged attention timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (rel_mode) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        rel_perf(pl, rel_q, rel_ctx, rel_it, true);
+        rel_perf(pl, rel_q, rel_ctx, rel_it, false);
+#else
+        skip("relative-bias attention timing", "built without HIP");
 #endif
         return 0;
     }
