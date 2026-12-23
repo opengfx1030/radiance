@@ -7,5 +7,7 @@
 #define G8_BLOCK_SIZE 4
 #define G8_SYM_TAG    _bs4
 #define R2D_ATTN_GQ   1
+// QSA prefill chunks of 64 or more rows take the union form (g8_union_i8_launch).
+#define G8_UNION      1
 
 #include "r2d_attn_paged_gqa8.hip"
