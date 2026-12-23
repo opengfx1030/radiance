@@ -255,6 +255,16 @@ int main(int argc, char** argv) {
         /* Over 64 columns: the packed verify's largest block where a library sizes it to them. */
         { "packed verify 12 rows, gqa 8 (96 columns), split", { 12 }, { 3000 }, 1, 8, 0, E,
           true, true, 0, 0, 3000, 262144, 32, -1, true },
+        /* The other cache type at each block size, and an int8 verify on the scalar bias: the K
+         * staging loop's trip count follows the cache type and the block's thread count. At 8 KV
+         * heads over 20000 keys libgfx1030's packed split (rel_verify_splits) differs from its decode
+         * kernel's (13, 6 and 11), so a case that left the packed kernel would fail. */
+        { "packed verify int8, 5 rows, gqa 8 (40 columns), split", { 5 }, { 20000 }, 8, 8, 0, E,
+          true, true, 0, 0, 20000, 262144, 32, -1, true, 16, -2, 0, /* 2048 x 8 / 320 slots */ 51 },
+        { "packed verify bf16, 12 rows, gqa 8 (96 columns), split", { 12 }, { 20000 }, 8, 8, 0, E,
+          false, true, 0, 0, 20000, 262144, 32, -1, true, 16, -2, 0, /* 2048 x 8 / 768 slots */ 21 },
+        { "packed verify int8, 6 rows, d_rel 8, gqa 3, split", { 6 }, { 20000 }, 8, 3, 0, E,
+          true, true, 0, 0, 20000, 262144, 32, -1, true, 8, -2, 0, /* 1250 tiles / 16 */ 78 },
         /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
         { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
