@@ -69,8 +69,9 @@ using std::max;
 #ifndef R2D_ATTN_GQ
 #define R2D_ATTN_GQ 0
 #endif
-/* The union form of the gated decode rows at prefill (g8_union_launch below), off unless the
- * including unit serves the QSA sparse attention (gqa12 over 4-token pages). */
+/* The union form of the gated decode rows at prefill (g8_union_launch and g8_union_i8_launch
+ * below), off unless the including unit serves the QSA sparse attention (gqa12, and gqa 8, 6, 4
+ * and 3 over 4-token pages). */
 #ifndef G8_UNION
 #define G8_UNION 0
 #endif
@@ -360,8 +361,13 @@ enum { AP_GQ_G = AP_OUT + 1, AP_GQ_Q, AP_GQ_S };
  *
  * A row's softmax runs over its selected keys in union order rather than table order, so the bits
  * differ from the per-row form within rounding; the set, the scale and the epilogue are the same.
- * The page ids need not be ordered (a pool's free list need not be): the union is by lookup. */
-constexpr int kG8UnionR = (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) ? 8 : 5;
+ * The page ids need not be ordered (a pool's free list need not be): the union is by lookup.
+ *
+ * At gqa 8, 6 and 4 over 4-token pages, the int8, i4r and i6r caches' gated rows take
+ * r2d_attn_qsa_union_i8_kernel instead (g8_union_i8_launch, below; at gqa 3 the int8 cache only,
+ * its plain decode row too): eight rows a group, a wave a row, the gate and quantiser in its own
+ * epilogue, so no separate merge. */
+constexpr int kG8UnionR = (G8_GQA == 8 || G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) ? 8 : 5;
 constexpr int kG8UnionMinRows = 64;     /* below this the per-row form (decode) */
 constexpr int kG8UnionMaxSp = 520;      /* the selection's pitch it plans for (topk + 1 = 513) */
 constexpr int kG8UnionHashBits = (kG8UnionR > 5) ? 13 : 12;
@@ -561,7 +567,7 @@ static int g8_union_launch(const R2dArgs* a, long long scratch_bytes, RadStream 
     return 0;
 }
 
-#if (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
+#if (G8_GQA == 8 || G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
 /* Phase 4 toggle: RDNA2-native v_dot8_i32_i4 (sdot8, i4r) and v_dot4c_i32_i8 (sdot4, i6r) QK
  * acceleration with 4 KiB / 8 KiB compressed sK LDS and algebraic midrise offset factoring. */
 #ifndef R2D_KVR_INT_QK
@@ -719,8 +725,8 @@ __device__ __forceinline__ void r2d_sk_store(SkT (&sK)[2][16][32], uint16_t (&sK
     }
 }
 
-/* Native non-DPP i8/i4r/i6r union kernel for gfx1030 (gqa6 or gqa4, bs4, head_dim 256):
- * 8 waves per 8-row group = 1 token per wave, R_QH = G8_GQA/2 Q-heads per half-wave,
+/* Native non-DPP i8/i4r/i6r union kernel for gfx1030 (gqa 8, 6, 4 or 3, bs4, head_dim 256):
+ * 8 waves per 8-row group = 1 token per wave, R_QH = ceil(G8_GQA / 2) Q-heads per half-wave,
  * lane owns 16 dims of head_dim=256 so Q rotation, O un-rotation, gate, FWHT and quant run
  * directly in registers. */
 template <int GQ, int GQA = G8_GQA, int KVB = 0>
@@ -1078,8 +1084,12 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
             copy_acc(std::integral_constant<int, 1>{});
         } else if (r == 1) {
             copy_acc(std::integral_constant<int, 1>{});
-        } else {
+        } else if constexpr (R_QH == 3) {
             copy_acc(std::integral_constant<int, 2>{});
+        } else if (r == 2) {   /* R_QH 4: gqa 8 */
+            copy_acc(std::integral_constant<int, 2>{});
+        } else {
+            copy_acc(std::integral_constant<int, 3>{});
         }
         if constexpr (KVB != 0) {
             if (a.i4r_rot & 2) r2d_i4r::unrot256_half16(of0, of1, l16);
@@ -2306,7 +2316,7 @@ extern "C" int GQ_SYM(r2d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
 template <int KVB = 0>
 static inline int g8_maybe_union_i8_launch(const R2dArgs* a, long long scratch_bytes,
                                            RadStream s, const R2dGateQuant* gq) {
-#if G8_UNION && R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
+#if G8_UNION && R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 8 || G8_GQA == 6 || G8_GQA == 4 || G8_GQA == 3) && G8_BLOCK_SIZE == 4
     if constexpr (G8_GQA == 3 && KVB != 0) return 1;
     else return g8_union_i8_launch<KVB>(a, scratch_bytes, s, gq);
 #else

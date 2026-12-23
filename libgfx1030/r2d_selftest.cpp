@@ -4933,7 +4933,7 @@ static void kv_store_i8_case(const Plugin& pl) {
 }
 
 /* Rotated int4 / int6 KV stores (plain + streamed) byte-for-byte against abi/rad_kv_i4r.h,
- * plus QSA union numeric verification for i4r / i6r on gqa6_bs4 and gqa4_bs4. */
+ * (the QSA union cases for i4r / i6r are attn_qsa_union_kvr_case, run from device_phase). */
 static void kv_store_i4r_case(const Plugin& pl) {
     for (int bits : { 4, 6 })
     for (int streamed = 0; streamed < 2; ++streamed) {
@@ -5033,19 +5033,28 @@ static void kv_store_i4r_case(const Plugin& pl) {
     }
 }
 
-/* Native gfx1030 QSA union numeric verification for i4r and i6r (gqa6_bs4 and gqa4_bs4, S = 130):
- * runs attn_decode_ghq_h256_<geom>_<dt> (which takes r2d_attn_qsa_union_i8_kernel<3, GQA, KVB>)
- * and checks bf16 gated output against attn_oracle_one + sigmoid gate, and int8 rotated codes /
- * scales byte-for-byte against host FWHT128 over the device's own bf16 gated output. */
+/* Native gfx1030 QSA union numeric verification for i8, i4r and i6r (gqa 4, 6 and 8 at bs4, S rows;
+ * `sp` selected pages a row, out of a pool of 128 pages, or 4 sp when sp is past 65). `qmode` 3
+ * runs attn_decode_ghq_h256_<geom>_<dt> (r2d_attn_qsa_union_i8_kernel<3, GQA, KVB>: int8 codes of
+ * the FWHT128-rotated output); 2 and 1 run attn_decode_gq_h256_<geom>_<dt> with int8 or E4M3 codes
+ * (the kernel's GQ 2 and 1). `disjoint` gives each row of a group pages no other row of it selects
+ * (a union of 8 sp pages: the plan's masks past its LDS). Checks that the union form ran (the
+ * plan's row offsets in the scratch), the bf16 gated output of every row of the first and last
+ * groups and the padded row against attn_oracle_one + sigmoid gate, and the scales and codes of
+ * every row against the device's own bf16 gated output (int8 byte for byte, E4M3 to its
+ * rounding). */
 static void attn_qsa_union_kvr_case(const Plugin& pl, const char* geom, int64_t gqa,
-                                    const char* dt, int kvq, int64_t S = 130) {
-    const std::string rn = fmt("attn_decode_ghq_h256_%s_%s", geom, dt);
+                                    const char* dt, int kvq, int64_t S = 130, int64_t sp_arg = 65,
+                                    int qmode = 3, bool disjoint = false) {
+    const bool rot = qmode == 3, ci8 = qmode != 1;
+    const std::string rn = fmt("attn_decode_%s_h256_%s_%s", rot ? "ghq" : "gq", geom, dt);
     if (!sel(rn.c_str()) && !(g_case && !std::strcmp(g_case, "kv_i4r"))) return;
     const RadKernelInfo* rk = find(pl, rn.c_str());
     if (!rk) { ok(rn.c_str(), false, "row absent"); return; }
-    const int64_t nkv = 2, nq = nkv * gqa, hd = 256, bs = 4, sp = 65;
-    const int64_t nb = 128, rowb = kvq_row_bytes(hd, kvq);
-    const uint32_t kvdt = kvq == 5 ? (uint32_t)RAD_I6R : (uint32_t)RAD_I4R;
+    const int64_t nkv = 2, nq = nkv * gqa, hd = 256, bs = 4, sp = sp_arg;
+    const int64_t nb = disjoint ? 8 * sp_arg + 8 : sp_arg > 65 ? 4 * sp_arg : 128;
+    const int64_t rowb = kvq_row_bytes(hd, kvq);
+    const uint32_t kvdt = kvq == 5 ? (uint32_t)RAD_I6R : kvq == 3 ? (uint32_t)RAD_I8 : (uint32_t)RAD_I4R;
     uint32_t st = 0x5EED1234u ^ (uint32_t)(gqa * 31 + kvq * 7);
     auto rnd = [&](float span) {
         st = st * 1664525u + 1013904223u;
@@ -5054,11 +5063,11 @@ static void attn_qsa_union_kvr_case(const Plugin& pl, const char* geom, int64_t 
     std::vector<int32_t> table((size_t)(S * sp), -1), used((size_t)S, 0);
     for (int64_t r = 0; r < S; ++r) {
         const int64_t n = (r % 17 == 3) ? 8 : (sp - 1);
-        const int64_t base_pg = (r / 4) * 3;
+        const int64_t base_pg = disjoint ? (r % 8) * sp : (r / 4) * 3, step = disjoint ? 1 : 5;
         for (int64_t j = 0; j < n; ++j)
-            table[(size_t)(r * sp + j)] = (int32_t)((base_pg + j * 5 + 1) % nb);
+            table[(size_t)(r * sp + j)] = (int32_t)((base_pg + j * step + 1) % nb);
         const int64_t tail = (r % 4) + 1;
-        table[(size_t)(r * sp + n)] = (int32_t)((base_pg + n * 5 + 1) % nb);
+        table[(size_t)(r * sp + n)] = (int32_t)((base_pg + n * step + 1) % nb);
         used[(size_t)r] = (int32_t)(n * bs + tail);
     }
     used[(size_t)(S / 2)] = 0;   /* padded row */
@@ -5087,7 +5096,7 @@ static void attn_qsa_union_kvr_case(const Plugin& pl, const char* geom, int64_t 
         RadTensor{}, RadTensor{}, RadTensor{},
         T(d_o, RAD_BF16, { S, nq * hd }),
         gate,
-        T(d_q8, RAD_I8, { S, nq * hd }),
+        T(d_q8, ci8 ? RAD_I8 : RAD_F8E4M3, { S, nq * hd }),
         T(d_s, RAD_F32, { S, nq * 2 }),
     };
     std::vector<RadParam> ps = {
@@ -5096,7 +5105,32 @@ static void attn_qsa_union_kvr_case(const Plugin& pl, const char* geom, int64_t 
         PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", sp * bs),
         PI("group", 128), PS("act", "sigmoid"),
     };
-    run_case(rk, ts, ps);
+    /* Launched as run_case does, keeping the scratch: the union's plan sits at its start
+     * (g8_union_plan: pages and masks, G * up ints each, then G contexts, then the row offsets
+     * cu[g] = 8 g and cu[G] = S). The per-row form leaves the sentinel there. */
+    RadArgs la;
+    std::memset(&la, 0, sizeof(la));
+    la.t = ts.data(); la.n_t = (int)ts.size();
+    la.p = ps.data(); la.n_p = (int)ps.size();
+    la.world_size = 1;
+    const int64_t G = (S + 7) / 8, up = (8 * sp + 7) & ~7LL, cu_off = (2 * G * up + G) * 4;
+    const int64_t need = rk->scratch ? rk->scratch(&la) : 0;
+    if (need < cu_off + (G + 1) * 4) {
+        ok(rn.c_str(), false, fmt("scratch %lld below the union plan", (long long)need));
+        return;
+    }
+    la.scratch = dalloc((size_t)need); la.scratch_bytes = need;
+    if (!la.scratch) { ok(rn.c_str(), false, "hipMalloc failed"); return; }
+    st_memset(la.scratch, 0xFF, (size_t)need);
+    const int lrc = rk->launch(&la, (RadStream) nullptr);
+    if (lrc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(rn.c_str(), false, "rc=" + std::to_string(lrc));
+        return;
+    }
+    std::vector<int32_t> cu((size_t)(G + 1));
+    st_memcpy(cu.data(), (char*)la.scratch + cu_off, cu.size() * 4, hipMemcpyDeviceToHost);
+    bool planned = cu[(size_t)G] == (int32_t)S;
+    for (int64_t g = 0; g < G; ++g) planned = planned && cu[(size_t)g] == (int32_t)(8 * g);
     std::vector<uint16_t> got_o(hq.size());
     std::vector<uint8_t> got_q8(q8b);
     std::vector<float> got_s((size_t)(S * nq * 2));
@@ -5105,7 +5139,10 @@ static void attn_qsa_union_kvr_case(const Plugin& pl, const char* geom, int64_t 
     st_memcpy(got_s.data(), d_s, sb, hipMemcpyDeviceToHost);
     const float scale = 1.0f / std::sqrt((float)hd);
     double sum_err2 = 0.0, sum_ref2 = 0.0, max_abs = 0.0;
-    for (int64_t r : { (int64_t)0, (int64_t)3, (int64_t)7, S / 2, S - 1 }) {
+    std::vector<int64_t> orows;
+    for (int64_t r = 0; r < S; ++r)
+        if (r < 8 || r >= (G - 1) * 8 || r == S / 2) orows.push_back(r);
+    for (int64_t r : orows) {
         for (int64_t h = 0; h < nq; ++h) {
             float ref[256] = {};
             if (used[(size_t)r] > 0)
@@ -5129,23 +5166,34 @@ static void attn_qsa_union_kvr_case(const Plugin& pl, const char* geom, int64_t 
         for (int64_t g0 = 0; g0 < hd; g0 += 128) {
             float v[128];
             for (int k = 0; k < 128; ++k) v[k] = h_bf16(got_o[(size_t)(r * hd + g0 + k)]);
-            for (int h = 1; h < 128; h <<= 1)
-                for (int j = 0; j < 128; ++j)
-                    if (!(j & h)) { const float a = v[j], b = v[j + h]; v[j] = a + b; v[j + h] = a - b; }
+            if (rot)
+                for (int h = 1; h < 128; h <<= 1)
+                    for (int j = 0; j < 128; ++j)
+                        if (!(j & h)) { const float a = v[j], b = v[j + h]; v[j] = a + b; v[j + h] = a - b; }
             float m = 0.0f;
             for (int k = 0; k < 128; ++k) m = std::fmax(m, std::fabs(v[k]));
-            const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+            const float sc = m > 0.0f ? m * (1.0f / (ci8 ? 127.0f : 448.0f)) : 1.0f, inv = 1.0f / sc;
             if (got_s[(size_t)(r * 2 + g0 / 128)] != sc) ++bad_ep;
             for (int k = 0; k < 128; ++k) {
-                const uint8_t qc = (uint8_t)(int)std::rint(std::fmin(std::fmax(v[k] * inv, -127.0f), 127.0f));
-                if (got_q8[(size_t)(r * hd + g0 + k)] != qc) ++bad_ep;
+                const uint8_t code = got_q8[(size_t)(r * hd + g0 + k)];
+                if (ci8) {
+                    const uint8_t qc =
+                        (uint8_t)(int)std::rint(std::fmin(std::fmax(v[k] * inv, -127.0f), 127.0f));
+                    if (code != qc) ++bad_ep;
+                } else if (std::fabs(h_e4m3(code) * sc - v[k]) >
+                           std::fabs(v[k]) * 0.0625f + sc * 1e-3f) {
+                    ++bad_ep;   /* E4M3: half a step of 3 mantissa bits, plus a floor near zero */
+                }
             }
         }
     }
     const double rel_l2 = sum_ref2 > 0.0 ? std::sqrt(sum_err2 / sum_ref2) : 0.0;
-    ok(fmt("%s QSA union (%lld rows)", rn.c_str(), (long long)S).c_str(),
-       rel_l2 <= 5e-3 && bad_ep == 0,
-       fmt("rel_l2=%.3e max_abs=%.3e epilogue_diffs=%lld", rel_l2, max_abs, (long long)bad_ep));
+    const char* codes = rot ? "" : ci8 ? ", int8 codes" : ", E4M3 codes";
+    ok(fmt("%s QSA union (%lld rows%s%s)", rn.c_str(), (long long)S, codes,
+           disjoint ? ", disjoint pages" : "").c_str(),
+       planned && rel_l2 <= 5e-3 && bad_ep == 0,
+       fmt("%s rel_l2=%.3e max_abs=%.3e epilogue_diffs=%lld",
+           planned ? "union ran," : "UNION DID NOT RUN,", rel_l2, max_abs, (long long)bad_ep));
 }
 
 /* kv_store, both widths, against an exactly representable set so the check is equality: halves
@@ -39714,8 +39762,20 @@ static void device_phase(const Plugin& pl) {
     kv_store_case(pl, "kv_store_fp8",  "fp8_e4m3");
     kv_store_i8_case(pl);
     kv_store_i4r_case(pl);
+    /* The int8 cache's QSA union form (r2d_attn_qsa_union_i8_kernel<.., KVB 0>) at gqa 4, 6 and 8. */
+    for (const auto& g : std::initializer_list<std::pair<const char*, int64_t>>{
+            { "gqa4_bs4", 4 }, { "gqa6_bs4", 6 }, { "gqa8_bs4", 8 } })
+        attn_qsa_union_kvr_case(pl, g.first, g.second, "i8", kvq_of("i8"), 130);
+    /* gqa 8 at Qwen4's selection size: 513 pages a row (topk + 1, the pitch the union plans for). */
+    attn_qsa_union_kvr_case(pl, "gqa8_bs4", 8, "i8", kvq_of("i8"), 256, 513);
+    /* ...and gqa 8's plain gated rows, int8 and E4M3 codes (the kernel's GQ 2 and 1). */
+    attn_qsa_union_kvr_case(pl, "gqa8_bs4", 8, "i8", kvq_of("i8"), 130, 65, 2);
+    attn_qsa_union_kvr_case(pl, "gqa8_bs4", 8, "i8", kvq_of("i8"), 130, 65, 1);
+    /* ...and a group whose rows share no page: a union of 4104 pages, past the plan's LDS. */
+    attn_qsa_union_kvr_case(pl, "gqa8_bs4", 8, "i8", kvq_of("i8"), 64, 513, 3, true);
     /* Rotated int4 (i4r) and int6 (i6r) paged attention across all four bs=4 geometries:
-     * gqa 4, 6, 8, 12 at head_dim 256 (native fdot2/sdot on gqa4/6 + generic on gqa8/12). */
+     * gqa 4, 6, 8, 12 at head_dim 256 (native fdot2/sdot on gqa4/6 + generic on gqa8/12; the
+     * gated rows' union form at 64+ rows is native on gqa 4, 6 and 8). */
     for (const char* dt : { "i4r", "i6r" }) {
         const int kvq = kvq_of(dt);
         for (const auto& g : std::initializer_list<std::pair<const char*, int64_t>>{
@@ -39758,6 +39818,10 @@ static void device_phase(const Plugin& pl) {
                 attn_gq_fold_case(pl, 3, false, true,  kvq, g.first, false, 8);
                 attn_gq_fold_case(pl, 3, false, true,  kvq, g.first, true,  8);
                 attn_qsa_union_kvr_case(pl, g.first, g.second, dt, kvq, 130);
+            }
+            if (g.second == 8) {
+                attn_qsa_union_kvr_case(pl, g.first, g.second, dt, kvq, 130);
+                attn_qsa_union_kvr_case(pl, g.first, g.second, dt, kvq, 130, 65, 2);
             }
             if (kvr_all) g_case = saved_case;
         }
