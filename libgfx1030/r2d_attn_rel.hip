@@ -840,16 +840,6 @@ __device__ __forceinline__ void kv8x4(unsigned w, float (&f)[4]) {
         f[3] = (float)(signed char)(w >> 24);
     }
 }
-__device__ __forceinline__ void i8x16_bf16(const uint4 w, unsigned (&h)[16]) {
-    const unsigned in[4] = { w.x, w.y, w.z, w.w };
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        float f[4];
-        kv8x4<true>(in[q], f);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) h[q * 4 + e] = __float_as_uint(f[e]) >> 16;
-    }
-}
 
 __device__ void find_rel_tile(const int32_t* cu, int n_seq, int tile, int* s_scan, int* s_res,
                               int& s_out, int& lt_out) {
@@ -1354,7 +1344,8 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
     constexpr int ESZ = I8 ? 1 : 2;
     constexpr int SLOT = 2 * kHd * ESZ + (I8 ? 4 : 0);
     constexpr int CW = 16 / ESZ;
-    /* gfx1151: Q, K, r and rel_proj enter the WMMA as bf16, P and V as f16 (r2d_dt16.h). */
+    /* r and rel_proj enter the bias WMMA as bf16; Q, K, P and V enter theirs as f16, converted as
+     * in rel_wmma_kernel (see there for the range). */
     typedef DT16<0> WQ;
     typedef DT16<1> WP;
     constexpr int NCH = kHd / CW;
@@ -1436,7 +1427,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         __syncthreads();
     }
 
-    WQ::frag qf[kHd / 16];
+    WP::frag qf[kHd / 16];
     {
         const uint16_t* qp = (const uint16_t*)A.q + (long long)(tok0 + prow) * A.q_rs +
                              (long long)head * A.q_hs;
@@ -1444,8 +1435,10 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         for (int kc = 0; kc < kHd / 16; ++kc) {
             const uint4 u0 = rval ? ld_u4(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
             const uint4 u1 = rval ? ld_u4(qp + kc * 16 + 8) : make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
-            qf[kc] = WQ::mk(w8);
+            const uint32_t w8[8] = { WP::from_bf16w(u0.x), WP::from_bf16w(u0.y), WP::from_bf16w(u0.z),
+                                     WP::from_bf16w(u0.w), WP::from_bf16w(u1.x), WP::from_bf16w(u1.y),
+                                     WP::from_bf16w(u1.z), WP::from_bf16w(u1.w) };
+            qf[kc] = WP::mk(w8);
         }
     }
     v8f oacc[kHd / 16];
@@ -1509,7 +1502,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         const bool tok = pre_ok;
         lds_barrier();
 
-        /* Stage K: [key][dim] as bf16 */
+        /* Stage K: [key][dim] as f16 */
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
             const int idx = tid + j * VT;
@@ -1519,15 +1512,22 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 const bool keep = tok && kk >= lo && kk < hi;
                 const uint4 w = keep ? pk[j] : make_uint4(0u, 0u, 0u, 0u);
                 if constexpr (I8) {
-                    unsigned hb[16];
-                    i8x16_bf16(w, hb);
+                    const unsigned in4[4] = { w.x, w.y, w.z, w.w };
+                    unsigned d8[8];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float f[4];
+                        kv8x4<true>(in4[q], f);
+                        d8[2 * q] = WP::pk(f[0], f[1]);
+                        d8[2 * q + 1] = WP::pk(f[2], f[3]);
+                    }
                     uint4* dst = (uint4*)(kb + key * kWKS + ch * 32);
-                    dst[0] = make_uint4(hb[0] | (hb[1] << 16), hb[2] | (hb[3] << 16),
-                                        hb[4] | (hb[5] << 16), hb[6] | (hb[7] << 16));
-                    dst[1] = make_uint4(hb[8] | (hb[9] << 16), hb[10] | (hb[11] << 16),
-                                        hb[12] | (hb[13] << 16), hb[14] | (hb[15] << 16));
+                    dst[0] = make_uint4(d8[0], d8[1], d8[2], d8[3]);
+                    dst[1] = make_uint4(d8[4], d8[5], d8[6], d8[7]);
                 } else {
-                    *(uint4*)(kb + key * kWKS + ch * 16) = w;
+                    *(uint4*)(kb + key * kWKS + ch * 16) =
+                        make_uint4(WP::from_bf16w(w.x), WP::from_bf16w(w.y), WP::from_bf16w(w.z),
+                                   WP::from_bf16w(w.w));
                 }
             }
         }
@@ -1653,7 +1653,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 const uint4 u0 = *(const uint4*)(ka + kc * 32);
                 const uint4 u1 = *(const uint4*)(ka + kc * 32 + 16);
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
-                sacc = WQ::wmma(WQ::mk(w8), qf[kc], sacc);
+                sacc = WP::wmma(WP::mk(w8), qf[kc], sacc);
             }
         }
 
@@ -2032,7 +2032,8 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
              * 16-key tile pays a fixed staging cost the decode kernel does not, so a narrow verify
              * (under 12 columns) takes it only over a short span: on an R9700 at gqa 3, 8 rows
              * run 1.8-2.2x faster from 1k to 131k keys and 4 rows 1.0-1.7x, while 2 rows win
-             * 1.7x at 1k keys and lose 0.6x from 32k. */
+             * 1.7x at 1k keys and lose 0.6x from 32k. Not re-measured with gfx1030's emulated
+             * WMMA. */
             const bool packed = R2D_REL_WMMA_VERIFY && wmma_aligned && qmax >= 2 && qmax * gqa <= kWBQ &&
                                 (qmax * gqa >= 12 || span <= 8192);
             long long ns = 1;
