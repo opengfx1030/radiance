@@ -247,7 +247,15 @@ struct AttnGatedQ {
     /* What this step's attention reads of the selection (QsaUse, rad_arch.h); the architecture
      * hands it to the indexer, which runs first, and step() takes its path by the same call. */
     int qsa_use(const RadBatch* batch) const {
-        if (!qsa_sel || !qsa_sequ || op_fill || qsa_eager()) return kQsaSelect;
+        /* Rank-uniform by contract: QsaIndexer::step() makes collective decisions
+         * (will_shard_proj/qsa_proj_shard -> op_gather_k, and the selection gathers)
+         * from this value. The attention-zero rank must therefore compute the same
+         * use as its peers from the shared batch; its attention is op_fill and reads
+         * no selection either way. Forcing kQsaSelect on it here made a prefill of
+         * T >= 256 and T % world == 0 (e.g. 528 tokens at TP3) shard the QSA key
+         * projection on the attention ranks only, leaving them in a 3-rank
+         * all_gather while the attention-zero rank entered the next all_reduce. */
+        if (!qsa_sel || !qsa_sequ || qsa_eager()) return kQsaSelect;
         const RadKVGroupBatch* kvb = kv_batch(batch, kv);
         /* A streamed group may be ring-bound, where every pass is sparse and the resolve rewrites
          * the selection; it keeps the selection at every context. */

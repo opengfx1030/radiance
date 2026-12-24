@@ -2919,6 +2919,43 @@ TEST(qsa_below_the_exact_bound_the_indexer_issues_no_query_score_or_select) {
     }
 }
 
+/* A TP3 prefill within the exactness bound shards the QSA key projection on every rank. The
+ * attention-zero rank must take the same qsa_use path as its peers: forcing kQsaSelect on it
+ * skipped its op_gather_k while ranks 0/1 entered the 3-rank all_gather, so rank 2 waited in the
+ * next all-reduce and the collectives deadlocked. Every rank must issue the same collectives in
+ * the same order. */
+TEST(flashnext_tp3_prefill_issues_the_same_collectives_on_the_attention_zero_rank) {
+    RadModelMeta meta = qwen4exp_meta();
+    const int world = 3;
+    RadBuilder b[world];
+    RadBuildCtx c[world];
+    for (int r = 0; r < world; ++r) {
+        c[r] = qwen4exp_ctx(r, world, 2048, 8, 3, 200000);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b[r], &meta, &c[r]), RAD_OK);
+    }
+    /* T = 528: >= 256, divisible by the world, and its 1056-token reach is within the
+     * 2051-token exactness bound, so the indexer reads no selection but still shards its key
+     * projection (QsaIndexer::will_shard_proj). */
+    std::vector<std::string> coll[world];
+    for (int r = 0; r < world; ++r) {
+        const auto& m = qwen4exp_fp8::g_model[r];
+        int lfull = -1;
+        for (size_t l = 0; l < m.layers.size(); ++l)
+            if (m.layers[l].full && m.layers[l].qsa.on()) { lfull = (int)l; break; }
+        REQUIRE(lfull >= 0);
+        auto k = kit(b[r], {}, { 528 }, 0);
+        CHECK_EQ(m.layers[(size_t)lfull].attn.qsa_use(&k->b), (int)rad::arch::kQsaUnread);
+        RadCtx ctx = step_qwen4exp(b[r], &k->b, r, world);
+        for (const RecIssue& i : ctx.issues) {
+            const RecOp* o = b[r].op_of(i.op);
+            if (o && (o->op == "all_gather" || o->op == "all_reduce"))
+                coll[r].push_back(o->op);
+        }
+    }
+    CHECK(!coll[0].empty());
+    for (int r = 1; r < world; ++r) CHECK(coll[r] == coll[0]);
+}
+
 /* At decode heights the plugin issues a layer's small launches where a recorded pass lets them
  * ride (qwen4exp_fp8.cpp: kVerifyRows, QsaSide): the k and v projections in front of the q|gate
  * projection; the indexer's keys behind the attention's own launches where nothing of the layer
