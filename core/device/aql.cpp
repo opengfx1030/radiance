@@ -542,6 +542,17 @@ bool module_meta(Module* m, const std::vector<std::string>& isas, const void** c
     return true;
 }
 
+/* Every rank's thread resolves and loads a module's code object when a kernel first launches.
+ * Concurrent HSA loads of the same code object across agents have been seen to fail on one agent
+ * ("the code object did not load on gfx1030") while the others succeeded; serialize the HSA
+ * load/freeze across devices and retry once with a fresh reader and executable. */
+std::mutex g_hsa_load_mu;
+
+static std::string hsa_load_status(hsa_status_t st) {
+    const char* m = nullptr;
+    return hsa_status_string(st, &m) == HSA_STATUS_SUCCESS && m ? m : "unknown HSA status";
+}
+
 bool module_load(Module* m, int ord, const void* co, size_t size, std::string* why) {
     if (m->loaded[ord]) {
         if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
@@ -549,21 +560,37 @@ bool module_load(Module* m, int ord, const void* co, size_t size, std::string* w
     }
     m->loaded[ord] = true;
     const Dev& d = G().dev[(size_t)ord];
-    hsa_code_object_reader_t rd;
-    hsa_executable_t ex;
-    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS ||
-        hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, nullptr,
-                                  &ex) != HSA_STATUS_SUCCESS) {
-        m->load_err[ord] = "could not create an executable for the code object";
-    } else if (hsa_executable_load_agent_code_object(ex, d.agent, rd, nullptr, nullptr) !=
-                   HSA_STATUS_SUCCESS ||
-               hsa_executable_freeze(ex, nullptr) != HSA_STATUS_SUCCESS) {
-        m->load_err[ord] = "the code object did not load on " + d.isa;
-    } else {
-        m->exec[ord] = ex;
+    std::lock_guard<std::mutex> lk(g_hsa_load_mu);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        hsa_code_object_reader_t rd{};
+        hsa_executable_t ex{};
+        hsa_status_t st = hsa_code_object_reader_create_from_memory(co, size, &rd);
+        if (st != HSA_STATUS_SUCCESS) {
+            m->load_err[ord] = "could not create a reader for the code object: " +
+                               hsa_load_status(st);
+            continue;
+        }
+        st = hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                       nullptr, &ex);
+        if (st != HSA_STATUS_SUCCESS) {
+            m->load_err[ord] = "could not create an executable for the code object: " +
+                               hsa_load_status(st);
+            (void)hsa_code_object_reader_destroy(rd);
+            continue;
+        }
+        st = hsa_executable_load_agent_code_object(ex, d.agent, rd, nullptr, nullptr);
+        if (st == HSA_STATUS_SUCCESS) st = hsa_executable_freeze(ex, nullptr);
+        if (st == HSA_STATUS_SUCCESS) {
+            m->exec[ord] = ex;
+            m->load_err[ord].clear();
+            return true;
+        }
+        m->load_err[ord] = "the code object did not load on " + d.isa + ": " + hsa_load_status(st);
+        (void)hsa_executable_destroy(ex);
+        (void)hsa_code_object_reader_destroy(rd);
     }
-    if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
-    return true;
+    *why = m->load_err[ord];
+    return false;
 }
 
 /* Kernel objects by name, for the queue dump: a stalled queue is read by what it is stuck on. */
