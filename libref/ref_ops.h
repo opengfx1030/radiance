@@ -394,7 +394,10 @@ REF_OP_DECL(ref_gdn_gated_rmsnorm);
 /* ---- collectives */
 REF_OP_DECL(ref_all_reduce);
 REF_OP_DECL(ref_all_gather);
+REF_OP_DECL(ref_all_gather_pack);
+REF_OP_DECL(ref_ar_reduce_scatter);
 int64_t ref_all_reduce_scratch(const RadArgs*);
+int64_t ref_ar_reduce_scatter_scratch(const RadArgs*);
 int     ref_collective_init(const RadParam*, int, int, int, void**);
 void    ref_collective_fini(void*);
 

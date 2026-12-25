@@ -974,6 +974,10 @@ std::vector<Case> build_cases() {
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
                         HI("min_bytes", 0), HI("hops", 1) });
     add("all_gather", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("row", 0) });
+    add("ar_reduce_scatter", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"),
+                               HI("exact", 1) });
+    add("all_gather_pack", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"),
+                             HI("n_seg", 1) });
 
     /* Sampling. n_vocab 517 exceeds every vector width and is not a multiple of any; n_cand 12 is
      * a realistic candidate set after top-k. */
