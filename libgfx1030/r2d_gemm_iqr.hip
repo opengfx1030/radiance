@@ -105,30 +105,41 @@ int multi_launch(const RadArgs* a, RadStream stream) {
         bool ok = true;
         uint32_t nt = 0u;
         IqrMultiSlices S{};
+        IqrWSlot slots[kIqrMultiMax]{};
         const uint32_t kw0 = kw[0];
-        for (uint32_t i = 0; i < n_slices; ++i) {
-            if (kw[i] != kw0 || (op[i].N % 128) != 0 || (op[i].K % kFK) != 0 ||
-                !op[i].instance) { ok = false; break; }
-            const Ctx c = ctx_of(op[i]);
-            const IqrWSlot slot = iqr_wcache_get(op[i].instance, c, (uint32_t)op[i].N, op[i].K,
+        IqrWCacheInst* inst = a->instance ? static_cast<IqrWCacheInst*>(a->instance) : nullptr;
+        if (inst && iqr_wcache_enabled()) {
+            std::unique_lock<std::mutex> lk(inst->mu);
+            for (uint32_t i = 0; i < n_slices; ++i) {
+                if (kw[i] != kw0 || (op[i].N % 128) != 0 || (op[i].K % kFK) != 0 ||
+                    !op[i].instance) { ok = false; break; }
+                const Ctx c = ctx_of(op[i]);
+                slots[i] = iqr_wcache_get_locked(static_cast<IqrWCacheInst*>(op[i].instance),
+                                                 nullptr, c, stream, (uint32_t)op[i].N, op[i].K,
                                                  op[i].word);
-            if (!slot.ptr) { ok = false; break; }
-            const uint32_t s = S.n++;
-            S.c[s] = c;
-            S.x[s] = (const int8_t*)op[i].a->data;
-            S.xs[s] = (const float*)op[i].as->data;
-            S.y[s] = (uint16_t*)op[i].y->data;
-            S.N[s] = (uint32_t)op[i].N;
-            S.x_ld[s] = (uint32_t)op[i].a_ld;
-            S.xs_ld[s] = (uint32_t)op[i].sa_ld;
-            S.w[s] = slot.ptr;
-            S.wflag[s] = slot.flag;
-            nt += S.N[s] / 128u;
-            S.end_tiles[s] = nt;
-        }
-        if (ok && S.n >= 2u) {
-            const int rc = iqr_multi_form(kw0, S, nt, (uint32_t)M, false, stream);
-            if (rc == RAD_OK) return RAD_OK;
+                if (!slots[i].ptr) { ok = false; break; }
+                const uint32_t s = S.n++;
+                S.c[s] = c;
+                S.x[s] = (const int8_t*)op[i].a->data;
+                S.xs[s] = (const float*)op[i].as->data;
+                S.y[s] = (uint16_t*)op[i].y->data;
+                S.N[s] = (uint32_t)op[i].N;
+                S.x_ld[s] = (uint32_t)op[i].a_ld;
+                S.xs_ld[s] = (uint32_t)op[i].sa_ld;
+                S.w[s] = slots[i].ptr;
+                S.wflag[s] = slots[i].flag;
+                nt += S.N[s] / 128u;
+                S.end_tiles[s] = nt;
+            }
+            if (ok && S.n >= 2u) {
+                const int rc = iqr_multi_form(kw0, S, nt, (uint32_t)M, false, stream);
+                for (uint32_t i = 0; i < n_slices; ++i)
+                    iqr_wcache_finish_locked(slots[i], rc);
+                if (rc == RAD_OK) return RAD_OK;
+            } else {
+                for (uint32_t i = 0; i < n_slices; ++i)
+                    iqr_wcache_finish_locked(slots[i], RAD_E_DEVICE);
+            }
         }
         for (uint32_t i = 0; i < n_slices; ++i) {
             sub_a[i].scratch = a->scratch;
@@ -252,16 +263,22 @@ extern "C" void r2d_fini_iqr_wcache(void* inst_v) {
     auto* inst = static_cast<IqrWCacheInst*>(inst_v);
     if (!inst) return;
     int prev_dev = 0;
-    (void)hipGetDevice(&prev_dev);
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
     {
         std::lock_guard<std::mutex> lk(inst->mu);
         for (const auto& kv : inst->map) {
-            (void)hipSetDevice(kv.second.dev);
-            (void)hipFree(kv.second.ptr);
+            if (kv.second.ptr) {
+                if (kv.second.dev != cur_dev) {
+                    if (hipSetDevice(kv.second.dev) != hipSuccess) continue;
+                    cur_dev = kv.second.dev;
+                }
+                (void)hipFree(kv.second.ptr);
+            }
         }
         inst->map.clear();
     }
-    (void)hipSetDevice(prev_dev);
+    if (have_prev && cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
     delete inst;
 }
 
