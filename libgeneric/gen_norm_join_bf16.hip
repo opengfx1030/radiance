@@ -242,7 +242,6 @@ __global__ __launch_bounds__(kThreads) void join_add_scale_kernel(NormArgs A) {
     }
 }
 
-
 /* ---- Decode heights: the same kernels at 1024 threads a row, byte for byte.
  * One 256-thread block a row leaves a few-row launch on a few CUs, each thread walking its 12 (or 24) elements
  * through a serial chain of loads. Here 1024 threads load the row and do the per-element math, and the row sums
@@ -474,10 +473,10 @@ __global__ __launch_bounds__(kDeep) void join_add_scale_deep(NormArgs A) {
 
 /* Launch the 256-thread KERN<PER, X>, or at decode heights its 1024-thread twin DEEP<PER, X>; PER is the
  * smallest of 12 and kMaxPer that holds n, so both read the same element order. */
-#define JOIN_LAUNCH(KERN, DEEP, X, M, n, CHAIN, stream, P)                                               \
+#define JOIN_LAUNCH(KERN, DEEP, X, M, n, CHAIN, stream, P)                                        \
     do {                                                                                          \
         const bool narrow_ = (n) <= (int64_t)kThreads * 12;                                       \
-        const bool deep_ = (M) <= kDeepRows && gen_decode_forms_gfx1030();                         \
+        const bool deep_ = (M) <= kDeepRows && gen_decode_forms_gfx1030();                        \
         if (deep_ && narrow_ && (CHAIN))                                                          \
             GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),       \
                         (hipStream_t)(stream), P);                                                \

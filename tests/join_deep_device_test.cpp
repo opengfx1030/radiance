@@ -12,8 +12,8 @@
  * without `chain` (outside the engine
  * the chained form finds no record and runs as the plain one). expert_scale is held to its formula,
  * an out-of-table id included, at 1..65 rows chained and not. Every output is checked for writes past
- * the launch's rows. Off gfx1030 libgeneric keeps the 256-thread kernels at every height, and the test
- * compares them with themselves.
+ * the launch's rows. Off gfx1030 libgeneric keeps the 256-thread kernels at every height, where the
+ * comparison would hold the kernel against itself, so the test exits 77 (skipped) there.
  *
  * Usage: join_deep_device_test libgeneric.so */
 #include "rad_abi.h"
@@ -214,6 +214,18 @@ void escale_case(Fn fn, int64_t M, bool chain) {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s libgeneric.so\n", argv[0]); return 77; }
     if (int skip = require_hip_device(argv[1])) return skip;
+    {   /* the deep forms are taken on gfx1030 only (gen_chain.h, gen_decode_forms_gfx1030) */
+        int dev = 0;
+        hipDeviceProp_t pr{};
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&pr, dev) != hipSuccess) return 77;
+        const bool gfx1030 = std::strncmp(pr.gcnArchName, "gfx1030", 7) == 0 &&
+                             (pr.gcnArchName[7] == '\0' || pr.gcnArchName[7] == ':');
+        if (!gfx1030) {
+            std::printf("skipped: %s is not gfx1030, where libgeneric keeps the 256-thread kernels\n",
+                        pr.gcnArchName);
+            return 77;
+        }
+    }
     KernelPlugin plug;
     if (!plug.open_raw(argv[1])) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
     const char* const names[] = { "gen_rad_norm_add_norm_bf16", "gen_rad_norm_add_norm_route_bf16",
@@ -221,7 +233,10 @@ int main(int argc, char** argv) {
                                   "gen_rad_expert_scale_bf16" };
     Fn fn[5];
     for (int i = 0; i < 5; ++i)
-        if (!(fn[i] = plug.sym<Fn>(names[i]))) { std::fprintf(stderr, "dlsym %s: %s\n", names[i], dlerror()); return 1; }
+        if (!(fn[i] = plug.sym<Fn>(names[i]))) {
+            std::fprintf(stderr, "dlsym %s: %s\n", names[i], dlerror());
+            return 1;
+        }
 
     std::printf("sandwich joins and expert_scale at decode heights, against the 256-thread kernels:\n");
     for (const bool chain : { false, true })

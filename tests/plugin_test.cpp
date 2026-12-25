@@ -1715,7 +1715,7 @@ TEST(registry_share_preserves_multi_device_code_filter) {
 /* Gemma 4's decode layer on gfx1030 takes its sandwich joins, expert_scale and the q/k norm from
  * libgeneric, and the drafter's `scale` from libgfx1030. A row missing from its library's
  * rad_kernel_chain runs behind the packet processor's barrier in a chained step, a launch gap a
- * layer each (4-7 us on a V620). Each answers 2: the chained forms wait in gen_chain_wait /
+ * layer each (4-9 us on a V620). Each answers 2: the chained forms wait in gen_chain_wait /
  * r2d_chain_wait, which empty the scalar data cache behind the fence. */
 TEST(gemma4s_decode_rows_chain_on_gfx1030) {
     const std::string gen = home() + "/kernels/libgeneric.so";

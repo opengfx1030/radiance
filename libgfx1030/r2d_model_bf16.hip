@@ -2382,7 +2382,6 @@ extern "C" int r2d_rad_logit_softcap(const RadArgs* a, RadStream s) {
 /* ------------------------------------------------------------------ scale */
 
 extern "C" int r2d_rad_scale(const RadArgs* a, RadStream s) {
-    R2dChainScope r2d_chs_(r2d_chain_small(a, 64));   /* r2d_chain.h */
     const RadTensor* x = r2d_opt(a, 0);
     const RadTensor* sc = r2d_opt(a, 1);
     const RadTensor* y = r2d_opt(a, 2);
@@ -2404,6 +2403,8 @@ extern "C" int r2d_rad_scale(const RadArgs* a, RadStream s) {
     if (x_ld < 0 || y_ld < 0) return R2D_NO(RAD_E_STRIDE);
     if (M <= 0 || My < M) return R2D_NO(RAD_E_SHAPE);
 
+    /* chained at decode heights where the row resolved with `chain` (r2d_chain.h), on M as silu_mul */
+    R2dChainScope r2d_chs_(r2d_geti_or(a, "chain", 0) != 0 && M <= 64);
     return r2d_scale_bf16(r2d_addr(x), r2d_addr(sc), sc->dtype, r2d_addr(y), (int)M, (int)n,
                           (int)x_ld, (int)y_ld,
                           (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
@@ -2434,7 +2435,6 @@ extern "C" int r2d_rad_silu_mul(const RadArgs* a, RadStream s) {
 /* ------------------------------------------------------------------ gelu_mul */
 
 extern "C" int r2d_rad_gelu_mul(const RadArgs* a, RadStream s) {
-    R2dChainScope r2d_chs_(r2d_chain_small(a, 64));   /* r2d_chain.h */
     const RadTensor* gu = r2d_opt(a, 0);
     const RadTensor* y  = r2d_opt(a, 1);
     if (!gu || !y) return R2D_NO(RAD_E_INVAL);
@@ -2449,6 +2449,8 @@ extern "C" int r2d_rad_gelu_mul(const RadArgs* a, RadStream s) {
     if (y_ld < 0 || gu_ld < 0) return R2D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mg < M) return R2D_NO(RAD_E_SHAPE);
 
+    /* chained at decode heights where the row resolved with `chain` (r2d_chain.h), on M as silu_mul */
+    R2dChainScope r2d_chs_(r2d_geti_or(a, "chain", 0) != 0 && M <= 64);
     const int rc = r2d_gelu_mul_bf16(r2d_addr(gu), r2d_addr(y), (int)M, (int)n, (int)gu_ld, (int)y_ld,
                                      (long)(uintptr_t)s);
     return rc == 0 ? RAD_OK : RAD_E_DEVICE;
