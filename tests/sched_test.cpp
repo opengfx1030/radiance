@@ -13011,7 +13011,7 @@ TEST(vision_cache_handles_typed_spans_lru_eviction_and_park_clear) {
     CHECK_EQ(f.sch.metrics().vision_cache_hits, 2ll);
     CHECK_EQ(f.sch.metrics().vision_cache_misses, 5ll);
 
-    /* Concurrent duplicate cold encodes both finish cleanly and deduplicate storage. */
+    /* Concurrent duplicate cold encodes coalesce to one GPU pass and share immutable storage. */
     std::shared_ptr<mm::Item> d1, d2;
     auto init_dup = [&](std::shared_ptr<mm::Item>* out) {
         f.submit_unencoded(64, 1, out);
@@ -13028,16 +13028,17 @@ TEST(vision_cache_handles_typed_spans_lru_eviction_and_park_clear) {
     CHECK(f.sch.step() == nullptr);
     std::vector<std::shared_ptr<mm::Item>> dup_q;
     f.sch.take_encodes(&dup_q);
-    REQUIRE_EQ(dup_q.size(), 2u);
-    for (auto& it : dup_q) {
-        it->embd.assign(4 * 512, 77);
-        it->seg_done = 1;
-        it->encoded = true;
-    }
-    f.sch.encodes_done(2, 8);
+    REQUIRE_EQ(dup_q.size(), 1u);
+    REQUIRE(dup_q[0] == d1);
+    dup_q[0]->embd.assign(4 * 512, 77);
+    dup_q[0]->seg_done = 1;
+    dup_q[0]->encoded = true;
+    f.sch.encodes_done(1, 4);
     REQUIRE(f.sch.step() != nullptr);
+    CHECK(d1->encoded && d2->encoded);
     CHECK(d1->shared_rows != nullptr && d1->shared_rows == d2->shared_rows);
     CHECK(d1->embd.empty() && d2->embd.empty());
+    CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 1ll);
     f.commit_plain();
 
     /* Parking clears the optional vision cache host budget. */
@@ -13609,4 +13610,362 @@ TEST(vision_cache_reuses_pixtral_embed_and_early_lookup_without_prefix_cache) {
     CHECK(f.sch.metrics().vision_cache_bytes > 0);
     CHECK_EQ(f.sch.drop_vram_prefix_cache(), 1ll);
     CHECK_EQ(f.sch.metrics().vision_cache_bytes, 0ll);
+}
+
+TEST(vision_inflight_coalesces_concurrent_burst_and_same_request_duplicates) {
+    /* 4 simultaneous cold requests for the same image (plus an embed/rerank no-prefix-cache run
+     * and a single request containing the same image twice) must each run one GPU encode. */
+    for (bool embed_mode : {false, true}) {
+        Fixture f;
+        f.cfg.prefix_cache = !embed_mode;
+        f.cfg.vision_cache_mib = 4;
+        f.cfg.max_seqs = 8;
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 8;
+        f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1;
+        f.prog.encoder.max_patches = 256;
+        CHECK_OK(f.start());
+
+        auto make_item = [&](uint64_t hi, uint64_t lo, uint16_t pix_fill) {
+            auto it = std::make_shared<mm::Item>();
+            it->kind = mm::Kind::Image;
+            it->key_hi = hi;
+            it->key_lo = lo;
+            it->grid_t = 1;
+            it->grid_h = 2;
+            it->grid_w = 2;
+            it->n_patch = 4;
+            it->patch_dim = 4;
+            it->n_seg = 1;
+            it->seg_rows = 4;
+            it->rows_h = 2;
+            it->rows_w = 2;
+            it->expand.assign(6, 9);
+            it->seg_at = {1};
+            it->pixels.assign(16, pix_fill);
+            return it;
+        };
+
+        std::vector<std::shared_ptr<mm::Item>> items(4);
+        std::vector<uint64_t> ids(4);
+        for (int i = 0; i < 4; ++i) {
+            items[i] = make_item(0x1111, 0x2222, 0x3c00);
+            auto req = f.request(32 + i, 1);
+            req->embed = embed_mode;
+            req->media = std::make_shared<mm::PromptMedia>();
+            req->media->items.push_back(mm::Placed{items[i], 4});
+            req->media->layout();
+            ids[i] = f.add(std::move(req));
+            REQUIRE(ids[i] != 0);
+        }
+
+        CHECK(f.sch.step() == nullptr);
+        std::vector<std::shared_ptr<mm::Item>> q;
+        f.sch.take_encodes(&q);
+        REQUIRE_EQ(q.size(), 1u);
+        REQUIRE(q[0] == items[0]);
+        CHECK_EQ(f.sch.metrics().vision_cache_misses, 1ll);
+
+        std::vector<uint16_t> ref(4 * 8);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = (uint16_t)(0x4000 + i);
+        q[0]->embd = ref;
+        q[0]->seg_done = 1;
+        q[0]->encoded = true;
+        std::vector<uint16_t>().swap(q[0]->pixels);
+        f.sch.encodes_done(1, q[0]->n_patch);
+
+        CHECK_EQ(f.sch.metrics().encode_items, 1ll);
+        CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 3ll);
+        CHECK_EQ(f.sch.metrics().vision_cache_hits, 3ll);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(items[i]->encoded);
+            CHECK(!items[i]->queued);
+            CHECK(items[i]->pixels.empty());
+            CHECK(items[i]->embd.empty());
+            REQUIRE(items[i]->shared_rows != nullptr);
+            CHECK(items[i]->shared_rows == items[0]->shared_rows);
+            CHECK(*items[i]->shared_rows == ref);
+        }
+
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        for (uint64_t id : ids)
+            while (f.sch.find(id)->state != ReqState::Finished) f.step_commit();
+
+        /* Duplicate uncached image placed twice inside one single request also encodes once. */
+        auto d1 = make_item(0x3333, 0x4444, 0x3e00);
+        auto d2 = make_item(0x3333, 0x4444, 0x3e00);
+        auto req_same = f.request(40, 1);
+        req_same->embed = embed_mode;
+        req_same->media = std::make_shared<mm::PromptMedia>();
+        req_same->media->items.push_back(mm::Placed{d1, 2});
+        req_same->media->items.push_back(mm::Placed{d2, 16});
+        req_same->media->layout();
+        const uint64_t sid = f.add(std::move(req_same));
+        REQUIRE(sid != 0);
+        CHECK(f.sch.step() == nullptr);
+        q.clear();
+        f.sch.take_encodes(&q);
+        REQUIRE_EQ(q.size(), 1u);
+        REQUIRE(q[0] == d1);
+        d1->embd.assign(4 * 8, 0x4200);
+        d1->seg_done = 1;
+        d1->encoded = true;
+        f.sch.encodes_done(1, d1->n_patch);
+        CHECK(d1->encoded && d2->encoded);
+        CHECK(d1->shared_rows != nullptr && d1->shared_rows == d2->shared_rows);
+        CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 4ll);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        while (f.sch.find(sid)->state != ReqState::Finished) f.step_commit();
+    }
+}
+
+TEST(vision_inflight_handles_leader_cancel_follower_cancel_requeue_and_guards) {
+    Fixture f;
+    f.cfg.vision_cache_mib = 1;
+    f.cfg.max_seqs = 8;
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.n_embd = 8;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.encoder.merge = 1;
+    f.prog.encoder.max_patches = 256;
+    CHECK_OK(f.start());
+
+    auto submit_img = [&](uint64_t hi, uint64_t lo, uint16_t pix_fill,
+                          std::shared_ptr<mm::Item>* out, uint64_t lora_uid = 0) {
+        auto it = std::make_shared<mm::Item>();
+        it->kind = mm::Kind::Image;
+        it->key_hi = hi;
+        it->key_lo = lo;
+        it->grid_t = 1;
+        it->grid_h = 2;
+        it->grid_w = 2;
+        it->n_patch = 4;
+        it->patch_dim = 4;
+        it->n_seg = 1;
+        it->seg_rows = 4;
+        it->rows_h = 2;
+        it->rows_w = 2;
+        it->expand.assign(6, 9);
+        it->seg_at = {1};
+        it->pixels.assign(16, pix_fill);
+        auto req = f.request(32, 1);
+        req->lora_uid = lora_uid;
+        req->media = std::make_shared<mm::PromptMedia>();
+        req->media->items.push_back(mm::Placed{it, 4});
+        req->media->layout();
+        const uint64_t id = f.add(std::move(req));
+        CHECK(id != 0);
+        *out = std::move(it);
+        return id;
+    };
+
+    /* 1. Leader cancelled BEFORE take_encodes -> follower 1 promoted, follower 2 stays coalesced. */
+    std::shared_ptr<mm::Item> a1, a2, a3;
+    const uint64_t id_a1 = submit_img(0xa1, 1, 0x1001, &a1);
+    const uint64_t id_a2 = submit_img(0xa1, 1, 0x1001, &a2);
+    const uint64_t id_a3 = submit_img(0xa1, 1, 0x1001, &a3);
+    CHECK(f.sch.step() == nullptr);
+    CHECK_OK(f.sch.cancel(id_a1));
+    std::vector<std::shared_ptr<mm::Item>> q;
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == a2);
+    a2->embd.assign(4 * 8, 0x5111);
+    a2->seg_done = 1;
+    a2->encoded = true;
+    f.sch.encodes_done(1, a2->n_patch);
+    CHECK(a2->encoded && a3->encoded);
+    CHECK(a2->shared_rows != nullptr && a2->shared_rows == a3->shared_rows);
+    CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 1ll);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id_a2)->state != ReqState::Finished ||
+           f.sch.find(id_a3)->state != ReqState::Finished) f.step_commit();
+
+    /* 2. Leader cancelled DURING GPU pass and skipped (unencoded) -> follower promoted on done. */
+    std::shared_ptr<mm::Item> b1, b2, b3;
+    const uint64_t id_b1 = submit_img(0xb1, 2, 0x1002, &b1);
+    const uint64_t id_b2 = submit_img(0xb1, 2, 0x1002, &b2);
+    const uint64_t id_b3 = submit_img(0xb1, 2, 0x1002, &b3);
+    CHECK(f.sch.step() == nullptr);
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == b1);
+    CHECK_OK(f.sch.cancel(id_b1));
+    CHECK_OK(f.sch.cancel(id_b2));    /* follower cancelled too -> b3 must be promoted */
+    f.sch.encodes_done(0, 0);
+    CHECK(f.sch.encodes_pending());
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == b3);
+    b3->embd.assign(4 * 8, 0x5222);
+    b3->seg_done = 1;
+    b3->encoded = true;
+    f.sch.encodes_done(1, b3->n_patch);
+    CHECK(b3->encoded && b3->shared_rows != nullptr);
+    CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 1ll); /* cancelled b2 did not count */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id_b3)->state != ReqState::Finished) f.step_commit();
+
+    /* 3. Leader cancelled DURING GPU pass AFTER GPU already finished -> harvest for follower. */
+    std::shared_ptr<mm::Item> c1, c2;
+    const uint64_t id_c1 = submit_img(0xc1, 3, 0x1003, &c1);
+    const uint64_t id_c2 = submit_img(0xc1, 3, 0x1003, &c2);
+    CHECK(f.sch.step() == nullptr);
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == c1);
+    CHECK_OK(f.sch.cancel(id_c1));
+    c1->embd.assign(4 * 8, 0x5333);
+    c1->seg_done = 1;
+    c1->encoded = true;
+    f.sch.encodes_done(1, c1->n_patch);
+    CHECK(!f.sch.encodes_pending());
+    CHECK(c2->encoded && c2->shared_rows != nullptr);
+    CHECK_EQ(c2->embeddings().front(), (uint16_t)0x5333);
+    CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 2ll);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id_c2)->state != ReqState::Finished) f.step_commit();
+
+    /* 4. Multi-item pass with requeue_encodes keeps second item's followers coalesced. */
+    std::shared_ptr<mm::Item> x1, y1, y2;
+    const uint64_t id_x1 = submit_img(0xd1, 4, 0x1004, &x1);
+    const uint64_t id_y1 = submit_img(0xd2, 5, 0x1005, &y1);
+    const uint64_t id_y2 = submit_img(0xd2, 5, 0x1005, &y2);
+    CHECK(f.sch.step() == nullptr);
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 2u);
+    x1->embd.assign(4 * 8, 0x5444);
+    x1->seg_done = 1;
+    x1->encoded = true;
+    std::vector<std::shared_ptr<mm::Item>> rem{y1};
+    f.sch.requeue_encodes(&rem);
+    f.sch.encodes_done(1, x1->n_patch);
+    CHECK(x1->encoded && !y1->encoded && !y2->encoded);
+    CHECK(f.sch.encodes_pending());
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == y1);
+    y1->embd.assign(4 * 8, 0x5555);
+    y1->seg_done = 1;
+    y1->encoded = true;
+    f.sch.encodes_done(1, y1->n_patch);
+    CHECK(y1->encoded && y2->encoded && y1->shared_rows == y2->shared_rows);
+    CHECK_EQ(f.sch.metrics().vision_cache_coalesced, 3ll);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id_x1)->state != ReqState::Finished ||
+           f.sch.find(id_y1)->state != ReqState::Finished ||
+           f.sch.find(id_y2)->state != ReqState::Finished) f.step_commit();
+
+    /* 5. Hash collision with different pixels and LoRA isolation must NOT coalesce. */
+    std::shared_ptr<mm::Item> p1, p2, p3;
+    const uint64_t id_p1 = submit_img(0xe1, 6, 0x1111, &p1);
+    const uint64_t id_p2 = submit_img(0xe1, 6, 0x2222, &p2);      /* same hash, different pixels */
+    const uint64_t id_p3 = submit_img(0xe1, 6, 0x1111, &p3, 99);  /* LoRA bypass */
+    CHECK(f.sch.step() == nullptr);
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 3u);
+    for (auto& it : q) {
+        it->embd.assign(4 * 8, it->pixels.front());
+        it->seg_done = 1;
+        it->encoded = true;
+    }
+    f.sch.encodes_done(3, 12);
+    CHECK_EQ(p1->embeddings().front(), (uint16_t)0x1111);
+    CHECK_EQ(p2->embeddings().front(), (uint16_t)0x2222);
+    CHECK_EQ(p3->embeddings().front(), (uint16_t)0x1111);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id_p1)->state != ReqState::Finished ||
+           f.sch.find(id_p2)->state != ReqState::Finished ||
+           f.sch.find(id_p3)->state != ReqState::Finished) f.step_commit();
+
+    /* 6. Aborted pass without encoding or requeuing releases queued state (no stranded follower). */
+    std::shared_ptr<mm::Item> e1, e2;
+    const uint64_t id_e1 = submit_img(0xf1, 7, 0x1007, &e1);
+    const uint64_t id_e2 = submit_img(0xf1, 7, 0x1007, &e2);
+    CHECK(f.sch.step() == nullptr);
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    f.sch.encodes_done(0, 0);    /* simulated abort without requeue */
+    CHECK(!e1->queued && !e2->queued);
+    CHECK(f.sch.step() == nullptr);
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == e1);
+    e1->embd.assign(4 * 8, 0x5666);
+    e1->seg_done = 1;
+    e1->encoded = true;
+    f.sch.encodes_done(1, e1->n_patch);
+    CHECK(e1->encoded && e2->encoded && e1->shared_rows == e2->shared_rows);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(id_e1)->state != ReqState::Finished ||
+           f.sch.find(id_e2)->state != ReqState::Finished) f.step_commit();
+
+    /* 7. Oversize (> vision_cache_mib) simultaneous duplicates still coalesce into 1 encode
+     * without exceeding the persistent cache budget. */
+    Fixture fo;
+    fo.cfg.vision_cache_mib = 1;
+    fo.cfg.max_seqs = 4;
+    fo.prog.encoder.modalities = RAD_MM_IMAGE;
+    fo.prog.encoder.n_embd = 2048;
+    fo.prog.encoder.patch_dim = 4;
+    fo.prog.encoder.merge = 1;
+    fo.prog.encoder.max_patches = 512;
+    CHECK_OK(fo.start());
+    auto make_big = [&]() {
+        auto it = std::make_shared<mm::Item>();
+        it->kind = mm::Kind::Image;
+        it->key_hi = 0x7777;
+        it->key_lo = 0x8888;
+        it->grid_t = 1;
+        it->grid_h = 16;
+        it->grid_w = 16;
+        it->n_patch = 256;
+        it->patch_dim = 4;
+        it->n_seg = 1;
+        it->seg_rows = 256;
+        it->rows_h = 16;
+        it->rows_w = 16;
+        it->expand.assign(258, 9);
+        it->seg_at = {1};
+        it->pixels.assign(256 * 4, 0x3c00);
+        return it;
+    };
+    auto big1 = make_big(), big2 = make_big();
+    auto rbig1 = fo.request(320, 1);
+    rbig1->media = std::make_shared<mm::PromptMedia>();
+    rbig1->media->items.push_back(mm::Placed{big1, 0});
+    rbig1->media->layout();
+    auto rbig2 = fo.request(320, 1);
+    rbig2->media = std::make_shared<mm::PromptMedia>();
+    rbig2->media->items.push_back(mm::Placed{big2, 0});
+    rbig2->media->layout();
+    const uint64_t bid1 = fo.add(std::move(rbig1));
+    const uint64_t bid2 = fo.add(std::move(rbig2));
+    REQUIRE(bid1 != 0 && bid2 != 0);
+    CHECK(fo.sch.step() == nullptr);
+    q.clear();
+    fo.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    REQUIRE(q[0] == big1);
+    big1->embd.assign(256 * 2048, 0x5777);
+    big1->seg_done = 1;
+    big1->encoded = true;
+    fo.sch.encodes_done(1, big1->n_patch);
+    CHECK(big1->encoded && big2->encoded);
+    CHECK(big1->shared_rows != nullptr && big1->shared_rows == big2->shared_rows);
+    CHECK_EQ(fo.sch.metrics().vision_cache_bytes, 0ll);
+    CHECK_EQ(fo.sch.metrics().vision_cache_coalesced, 1ll);
+    REQUIRE(fo.sch.step() != nullptr);
+    fo.commit_plain();
+    while (fo.sch.find(bid1)->state != ReqState::Finished ||
+           fo.sch.find(bid2)->state != ReqState::Finished) fo.step_commit();
 }
