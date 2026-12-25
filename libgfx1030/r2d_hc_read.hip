@@ -4632,6 +4632,8 @@ __device__ __forceinline__ void hcb_quant_kernel_body(
     const uint2 xv = *(const uint2*)(x + m * xrow + gc);
     const float xf[4] = { bf16w_lo(xv.x), bf16w_hi(xv.x), bf16w_lo(xv.y), bf16w_hi(xv.y) };
 
+    /* The plain and rotated twins are independent optional outputs.  In particular, the
+     * rotated-int8 trunk requests rq/rs without q/qs; do not dereference the absent plain twin. */
     if (q) {
         float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
         am = r2d_wave_max(am);

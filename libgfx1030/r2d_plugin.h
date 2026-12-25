@@ -573,6 +573,12 @@ int r2d_rad_dflash_conv_add_rmsnorm  (const RadArgs*, RadStream);
 /* -- the gated residual (r2d_hc_bf16.hip) -- */
 int     r2d_rad_hc_enter       (const RadArgs*, RadStream);
 int     r2d_rad_hc_project     (const RadArgs*, RadStream);
+int     r2d_rad_hc_cast_route  (const RadArgs*, RadStream);
+int     r2d_rad_hc_cast_add    (const RadArgs*, RadStream);
+int     r2d_rad_hc_token_gate_eval(const RadArgs*, RadStream);
+int     r2d_rad_hc_token_gate_pid(const RadArgs*, RadStream);
+int     r2d_rad_hc_token_gate_add(const RadArgs*, RadStream);
+int     r2d_rad_hc_cast_tgate_add(const RadArgs*, RadStream);
 int r2d_rad_moe_mxfp4(const RadArgs*, RadStream);
 int r2d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                             const RadTensor*, int, RadLayout*);
@@ -983,6 +989,12 @@ int r2d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_gather_write_read(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_cast_route  (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_cast_add    (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_token_gate_eval(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_token_gate_pid(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_token_gate_add(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_cast_tgate_add(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_scatter_rows_bf16(const RadParam*, int, int operand, RadOpdDesc*);

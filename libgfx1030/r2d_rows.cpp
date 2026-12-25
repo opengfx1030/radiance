@@ -81,6 +81,32 @@
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cHcCastRoute[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("max_slots", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcCastAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
+    C_GE("max_slots", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcTokenGate[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcTokenGatePid[] = {
+    C_GE("M", 1), C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_GE("max_slots", 1), C_GE("pid_hist", 1),
+};
+static const RadConstraint cHcCastTgateAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_LE("n_routes", 16), C_GE("n_experts", 1), C_LE("n_experts", 16),
+    C_GE("max_slots", 1),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
+};
 
 /* ---- Mistral 5 / NemoChonk (r2d_nemochonk.hip) ---------------------------------------------- */
 static const RadConstraint cNcWideRes[] = {
@@ -4986,6 +5012,60 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_hc_project, nullptr, nullptr, nullptr,
   r2d_shape_hc_project, nullptr, nullptr,
   RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
+
+{ "hc_cast_route_bf16", "hc_cast_route", "norm",
+  "sequence-latched CAST activation router with optional OOD abstention",
+  "any M, any n, hc 1..8, n_routes 1..16",
+  "bf16 stream, f32 router table, i32 switch/seq_route",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcCastRoute), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_cast_route, nullptr, nullptr, nullptr,
+  r2d_shape_hc_cast_route },
+
+{ "hc_cast_add_bf16", "hc_cast_add", "norm",
+  "sequence-latched CAST expert steering",
+  "any M, any n, hc 1..8, n_routes 1..16, n_experts 1..16",
+  "bf16 stream, f32 expert directions, i32 metadata",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcCastAdd), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_cast_add, nullptr, nullptr, nullptr,
+  r2d_shape_hc_cast_add },
+
+{ "hc_token_gate_eval_bf16", "hc_token_gate_eval", "norm",
+  "per-token multi-gate cosine soft-ramp evaluator",
+  "any M, any n, hc 1..8, n_gates 1..8",
+  "bf16 stream, f32 gate table/cfg/out, i32 switch",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcTokenGate), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_token_gate_eval, nullptr, nullptr, nullptr,
+  r2d_shape_hc_token_gate_eval },
+
+{ "hc_token_gate_pid_f32", "hc_token_gate_pid", "norm",
+  "rollback-exact rolling-window leaky-PID controller",
+  "any M, n_gates 1..8",
+  "f32 row_gates/pid_cfg/gcfg/pid_state, i32 on/cu/num_accepted",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcTokenGatePid), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_token_gate_pid, nullptr, nullptr, nullptr,
+  r2d_shape_hc_token_gate_pid },
+
+{ "hc_token_gate_add_bf16", "hc_token_gate_add", "norm",
+  "per-token multi-gate steering",
+  "any M, any n, hc 1..8, n_gates 1..8",
+  "bf16 stream, f32 directions/gates/gsteer",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcTokenGate), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_token_gate_add, nullptr, nullptr, nullptr,
+  r2d_shape_hc_token_gate_add },
+
+{ "hc_cast_tgate_add_bf16", "hc_cast_tgate_add", "norm",
+  "fused CAST sequence-latched and per-token multi-gate steering",
+  "any M, any n, hc 1..8, n_routes 1..16, n_experts 1..16, n_gates 1..8",
+  "bf16 stream, f32 directions/gates/cfgs, i32 metadata",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcCastTgateAdd), NOTUNE,
+  nullptr, nullptr, r2d_rad_hc_cast_tgate_add, nullptr, nullptr, nullptr,
+  r2d_shape_hc_cast_tgate_add },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
