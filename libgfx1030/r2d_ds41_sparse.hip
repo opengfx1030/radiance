@@ -2443,6 +2443,86 @@ int attn_body(const RadArgs* a, RadStream stream) {
     return ds_chain(a, s.M) ? attn_go<r4dchain>(stream, s, lf8) : attn_go<R2dUnchained>(stream, s, lf8);
 }
 
+
+/* Selected FP8 latent keys widened once per shared index/KV-source run.
+ * One wave owns a complete materialized 512-column entry. Each lane loads 16
+ * consecutive codes and the matching E4M3 scale, using exactly the conversion
+ * words of the original sparse-attention shader. Invalid original keys emit
+ * -1, even if their output row is all zero; valid all-zero keys stay valid. */
+struct DsMatArgs {
+    const unsigned char* cache;
+    const int* table;
+    const int* sel;
+    uint16_t* wide;
+    int* new_table;
+    int* new_sel;
+    long cache_rows, table_cols, sel_stride;
+};
+__global__ __launch_bounds__(256) void ds41_attn_materialize_kernel(DsMatArgs a) {
+    constexpr int top = 512, dim = 512, slots = 5 * top;
+    const int lane = threadIdx.x & 31;
+    const int slot = blockIdx.x * 8 + threadIdx.x / 32;
+    if (slot >= slots) return;
+    const int row = slot / top, k = slot % top;
+    const long c = a.sel[(long)row * a.sel_stride + k];
+    long blk = -1;
+    if (c >= 0 && c < a.table_cols) blk = a.table[c];
+    const bool valid = blk >= 0 && blk < a.cache_rows;
+    uint4 lo = make_uint4(0, 0, 0, 0), hi = lo;
+    if (valid) {
+        const unsigned char* p = a.cache + blk * 544;
+        const uint4 code = ds_gld16(p, lane * 16);
+        const float scale = ds_e4m3s(ds_gld8(p, kDsLatScales + lane));
+        lo = ds_f8x8(code.x, code.y, scale);
+        hi = ds_f8x8(code.z, code.w, scale);
+    }
+    uint4* dest = (uint4*)(a.wide + (long)slot * dim + lane * 16);
+    dest[0] = lo;
+    dest[1] = hi;
+    if (lane == 0) {
+        a.new_table[slot] = slot;
+        a.new_sel[slot] = valid ? slot : -1;
+    }
+}
+
+int attn_materialize_body(const RadArgs* a, RadStream stream) {
+    if (!a || !a->t || a->n_t != 6) return RAD_E_INVAL;
+    const RadTensor& cache = a->t[0];
+    const RadTensor& bt = a->t[1];
+    const RadTensor& sel = a->t[2];
+    const RadTensor& wide = a->t[3];
+    const RadTensor& new_table = a->t[4];
+    const RadTensor& new_sel = a->t[5];
+    constexpr int rows = 5, top = 512, dim = 512, slots = rows * top;
+    const long ratio = r2d_geti_or(a, "ratio", 0);
+    const int lf = rad_kvf_parse(r2d_gets(a, "latent_format"));
+    if (r2d_geti_or(a, "M", 0) != rows || r2d_geti_or(a, "topk", 0) != top ||
+        r2d_geti_or(a, "dim", 0) != dim || (ratio != 1 && ratio != 2) ||
+        lf != RAD_KVF_E4M3_E4M3_16 || ds_chain(a, rows))
+        return R2D_NO(RAD_E_UNSUPPORTED);
+    for (int i = 0; i < 6; ++i)
+        if (!a->t[i].data || !aligned(a->t[i].data, (i == 0 || i == 3) ? 16 : 4))
+            return R2D_NO(RAD_E_ALIGN);
+    if (cache.dtype != RAD_F8E4M3 || cache.rank != 4 || cache.shape[0] < 1 ||
+        cache.shape[1] != 1 || cache.shape[2] != ratio || cache.shape[3] != 544 / ratio ||
+        !rad_tensor_is_contiguous(&cache) || bt.dtype != RAD_I32 || bt.rank != 2 ||
+        bt.shape[0] != 1 || bt.shape[1] < 1 || bt.shape[1] > INT_MAX || bt.stride[1] != 1 ||
+        sel.dtype != RAD_I32 || sel.rank != 2 || sel.shape[0] != rows ||
+        sel.shape[1] != top || sel.stride[1] != 1 || sel.stride[0] < top ||
+        wide.dtype != RAD_BF16 || wide.rank != 4 || wide.shape[0] != slots ||
+        wide.shape[1] != 1 || wide.shape[2] != 1 || wide.shape[3] != dim ||
+        !rad_tensor_is_contiguous(&wide) ||
+        new_table.dtype != RAD_I32 || new_table.rank != 2 || new_table.shape[0] != 1 ||
+        new_table.shape[1] != slots || !rad_tensor_is_contiguous(&new_table) ||
+        new_sel.dtype != RAD_I32 || new_sel.rank != 2 || new_sel.shape[0] != rows ||
+        new_sel.shape[1] != top || !rad_tensor_is_contiguous(&new_sel))
+        return R2D_NO(RAD_E_SHAPE);
+    const DsMatArgs m{(const unsigned char*)cache.data, (const int*)bt.data,
+        (const int*)sel.data, (uint16_t*)wide.data, (int*)new_table.data,
+        (int*)new_sel.data, (long)cache.shape[0], (long)bt.shape[1], (long)sel.stride[0]};
+    return R2D_EMIT(stream, ds41_attn_materialize_kernel, dim3(slots / 8), dim3(256), 0, m);
+}
+
 }  // namespace
 
 extern "C" int r2d_rad_ds41_index_score(const RadArgs* a, RadStream stream) {
@@ -2465,4 +2545,9 @@ extern "C" int64_t r2d_rad_ds41_index_topk_scratch(const RadArgs* a) {
 }
 extern "C" int r2d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream stream) {
     return attn_body(a, stream);
+}
+
+/* Isolated exact gather export; no registered serving row in this component. */
+extern "C" int r2d_rad_ds41_attn_materialize(const RadArgs* a, RadStream stream) {
+    return attn_materialize_body(a, stream);
 }

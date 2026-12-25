@@ -27,6 +27,12 @@ static const RadConstraint cDs41IndexTopk[] = {
     C_LE("topk", 1073741823), C_GE("ratio", 1),
 };
 
+static const RadConstraint cDs41AttnMaterialize[] = {
+    C_P2P, C_EQ("M", 5), C_EQ("dim", 512), C_EQ("topk", 512),
+    C_GE("ratio", 1), C_LE("ratio", 2), C_GE("width", 1), C_LE("width", 1073741823),
+    C_IN("latent_format", "e4m3_e4m3_16"),
+};
+
 #elif defined(R2D_DS41_ROWS)
 
 { "ds41_attn_sparse_sink_d512_bf16", "attn_sparse_sink", "attn",
@@ -65,5 +71,13 @@ static const RadConstraint cDs41IndexTopk[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDs41IndexTopk), NOTUNE,
   nullptr, nullptr, r2d_rad_ds41_index_topk, r2d_rad_ds41_index_topk_scratch, nullptr, nullptr,
   r2d_shape_index_topk },
+
+{ "ds41_attn_materialize_fp8_bf16", "attn_sparse_materialize_fp8_bf16", "attn",
+  "exact selected latent FP8 to canonical BF16 rows and identity/remapped I32 slots",
+  "M5 S1 top512 dim512 original ratio1 or2, one wave per selected slot",
+  "E4M3/E4M3-16 compressed paged cache -> BF16 canonical ratio1, I32 tables and selection",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDs41AttnMaterialize), NOTUNE,
+  nullptr, nullptr, r2d_rad_ds41_attn_materialize, nullptr, nullptr, nullptr,
+  r2d_shape_attn_sparse_materialize },
 
 #endif

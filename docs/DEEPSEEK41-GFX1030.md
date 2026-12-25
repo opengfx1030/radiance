@@ -66,3 +66,33 @@ Across 180 W baseline -> final promoted build, **16K prefill improved `+67.5%` (
 - **Host AVX oracle (`rad-avx-check --op embed_lookup_planes`):** `0.000e+00` worst relative L2 across scalar, AVX, and AVX2 (`4`-thread byte-identical determinism).
 - **`r2d_selftest` on 4× V620 (`gfx1030`, `p2p: off`):** `ds41_attn_sparse_sink_d512_bf16`, `ds41_index_score_d128_bf16`, `ds41_rope_rows_bf16`, `ds41_vit_rope2d_bf16`, `gemm_nt_f32_bf16`, `mhc_post_collapse_rmsnorm_bf16`, `mhc_mix_bf16`, `moe_gemm_mxfp4a8`, `moe_gemm_iqr`, `ar_twoshot_4rank_exact_host`, `ar_twoshot_4rank_exact_lane_host`, `ar_gather_4rank_host`, `--perfar4` (`EXACT`), and `--perfds41` (`attn_sparse_sink` `19.4 ms`, `index_score` `50.3 ms`).
 - **End-to-end 768K gates:** `/health` 200, canary exact-match gate, `VmSwap = 0`, `0.00 GiB` NUMA cross-node spill, `fn-fault = clean`.
+
+## Exact IQR MoE prefill specialization
+
+The IQR MoE prefill kernels take a `CompleteRun` form for the measured DeepSeek V4.1 Flash 1214 projections on gfx1030: complete 128-column tiles within a 256-row B2/L15 trellis run, group128 activations, two equal weight classes, skip-tail (`no_zero_tail`) routing, 78–96 local experts and top6. It is restricted to gate/up `(M=2048, N=4608, K=5120, parts=2)` and sorted down `(M=12288, N=5120, K=2304, parts=1)` (`libgfx1030/r2d_moe_complete_run.h`). In that form every 128-column block holds all eight live weight waves, so the kernel drops the inactive predecessor-sharing LDS branch and the weight-wave boundary checks while keeping the direct predecessor fetch and the arithmetic. Every other shape takes the existing kernels.
+
+An earlier revision of this change also carried an opt-in query-row split of the DeepSeek41 indexer (`RADIANCE_DS41_INDEX_SHARDQ`). Upstream Radiance 2.11 added its own exact split of whole index score runs across the attention ranks for the same single-sequence prefill steps (`distribute` / `i_join` in `arch/deepseek41`), on by default, so that part was removed when merging `gfx1030` at v2.13.0.
+
+### Verification
+
+- `gfx1030_moe_run256` fixture (gate and down at E=90, pinned host and device residency, three synthetic routing distributions): complete BF16 output equality with the control build, unowned rows untouched and activations/scales unchanged. On the `gfx1030` `6b7e23a` base the candidate kernel time was 0.5–2.4% lower than the control.
+- Engine (same base, 4× V620 at 180 W, TP4, P2P, `tp-wire: exact`, DSpark 5 with a fixed draft window, greedy): the MoE specialization alone returned the same token IDs as the control on 9 prompts from 4K to 131K and prefill +0.2–1.3% above it.
+- Full-vocabulary teacher-forced KLD on the earlier matched build (with both changes): 1,201,399,040 raw F32 logits over 9,293 positions, 0 bit-different, argmax 100%, 960 actual `CompleteRun=true` launches per rank.
+- `gfx1030_moe_complete_run_test` checks the selector and tile boundaries on the CPU.
+
+### Reproduce the kernel comparison
+
+Build the control and candidate with identical flags for gfx1030 and point `CONTROL_SO` and `CANDIDATE_SO` at their `libgfx1030.so`. The inputs are seeded synthetic data and need no checkpoint.
+
+```sh
+c++ -std=c++17 -O2 -ffp-contract=off -D__HIP_PLATFORM_AMD__=1 \
+    -Iabi -I/opt/rocm/include tests/benchmarks/gfx1030_moe_run256.cpp \
+    -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lamdhip64 -ldl -o /tmp/gfx1030_moe_run256
+for projection in gate down; do
+    for residency in host device; do
+        /tmp/gfx1030_moe_run256 "$CONTROL_SO" "$CANDIDATE_SO" "$projection" 90 "$residency"
+    done
+done
+```
+
+The fixture aborts on any parity failure and reports five six-launch timing samples for each control/candidate/control arm and routing distribution. Append `--dispatch-only` with `AMD_LOG_LEVEL=4` to see the selected shaders: the 16/32/64-row prefill kernels, with `CompleteRun=true` only in the candidate arm.
