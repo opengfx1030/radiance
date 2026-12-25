@@ -109,7 +109,8 @@ int Engine::run_encodes() {
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
-    const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
+    const bool reuse = cfg_.vision_cache_mib <= 0 && ds41vision::budget() &&
+                       !(dump_dir && *dump_dir) &&
                        prog.encoder.span_rows && prog.encoder.patch_dim == 592;
     if (reuse && !vision_cache_) {
         try { vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget()); }
