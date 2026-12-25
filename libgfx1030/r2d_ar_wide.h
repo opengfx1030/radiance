@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
+#include <atomic>
 #include <cstdint>
 #include <dlfcn.h>
 #include <stdexcept>
@@ -35,6 +36,17 @@ struct R2dArWidePeers {
   S* scratch[NPEERS];
   unsigned int* flags[NPEERS];
   int rank[NPEERS];
+};
+
+/* Scalar view of a four-rank all-reduce instance for a caller that launches its own kernel on
+ * the same handshake/scratch protocol (the fused connection write and read in r2d_hc_read.hip). */
+struct R2dArHcWideInfo {
+  long peer_scratch[3], peer_flags[3];
+  long my_scratch, my_flags, my_seq, gate_ctr, slot16;
+  long peer_scratch_host[3], peer_flags_host[3];
+  long my_scratch_host, my_flags_host, my_seq_host;
+  long host_slot_bytes, host_slot16;
+  int rank, host, shared_host_mb;
 };
 
 __device__ __forceinline__ void r2d_ar_store_sys_rel(unsigned int* p, unsigned int v) {
@@ -113,8 +125,7 @@ __device__ __forceinline__ void r2d_ar_handshake(const R2dArWidePeers<S, NPEERS>
         : &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
     while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
-      if (!shared_mb) __builtin_amdgcn_s_sleep(2);
-      else if (z >= 16) __builtin_amdgcn_s_sleep(1);
+      if (z >= 8) __builtin_amdgcn_s_sleep(1);
       if (++z > R2D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
     }
   }
@@ -130,7 +141,13 @@ template <int WS, typename S, int NPEERS>
 __device__ __forceinline__ void r2d_ar_publish(const R2dArWidePeers<S, NPEERS>& peers, int b,
                                                int rank, unsigned int val, int drain, int pub) {
   r2d_ar_drain(drain);
-  __syncthreads();
+  if (drain == 0 || drain == 2) {
+    __syncthreads();
+  } else {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+  }
   if (threadIdx.x == 0) {
     if (drain == 2) __threadfence_system();
     const bool shared_mb = (NPEERS >= 2) && (peers.flags[0] == peers.flags[1]);
@@ -159,7 +176,8 @@ __device__ __forceinline__ void r2d_ar_publish(const R2dArWidePeers<S, NPEERS>& 
 // ACQUIRE_MEM/RELEASE_MEM around each sub-kernel, while this 1-block barrier issues one Non-Posted
 // PCIe Read per peer (flushing posted BAR writes to peer VRAM before publishing flags), advances
 // seq/parity on PHASE 1 in lockstep with r2d_ar_seq_take, publishes and awaits block 0's flags
-// across all 3 peers, and releases the engine's link gate on PHASE 2.
+// across all 3 peers, and releases the engine's link gate when a non-null `gate` is passed
+// (PHASE 2 for two-shot all-reduce, PHASE 1 for coded coarse reduce-scatter).
 template <int PHASE, typename S>
 __device__ __forceinline__ void r2d_ar_ts4_barrier_body(const R2dArWidePeers<S, 3>& peers,
                                                         unsigned int* __restrict__ my_flags,
@@ -199,11 +217,9 @@ __device__ __forceinline__ void r2d_ar_ts4_barrier_body(const R2dArWidePeers<S, 
     }
   }
   __syncthreads();
-  if constexpr (PHASE == 2) {
-    if (gate && tid == 0u) {
-      const long long w = r2d_ar_link_word(gate, 0u);
-      if (w & 1) __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
+  if (gate && tid == 0u) {
+    const long long w = r2d_ar_link_word(gate, 0u);
+    if (w & 1) __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
 }
 
@@ -222,12 +238,17 @@ __device__ __forceinline__ void r2d_ar_await(const R2dArWidePeers<S, NPEERS>& pe
         : &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
     while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
-      if (shared_mb) __builtin_amdgcn_s_sleep(1);
-      else __builtin_amdgcn_s_sleep(2);
+      if (z >= 8) __builtin_amdgcn_s_sleep(1);
       if (++z > R2D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
     }
   }
-  __syncthreads();
+  if (!shared_mb && acq == 2) {
+    __syncthreads();
+  } else {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+  }
   if (tl && tid == 0) tl[1] = (long long)wall_clock64();
   r2d_ar_acquire(acq);
 }
@@ -307,10 +328,25 @@ __device__ __forceinline__ unsigned int r2d_ar_load_nt_u1(const unsigned int* sr
   return __builtin_nontemporal_load(src);
 }
 
+// Bumped whenever r2d_ar_ipc_free / r2d_ar_host_free releases an allocation so the thread-local
+// extent cache in r2d_ar_check_extent never serves a stale entry across address reuse.
+inline std::atomic<uint64_t>& r2d_ar_extent_epoch() {
+  static std::atomic<uint64_t> epoch{1};
+  return epoch;
+}
+
+
 // Host side: checks stride and grid against the real allocations. Every scratch, flag and seq
 // pointer comes from hipMalloc / hipIpcOpenMemHandle, so the runtime can report its extent; a
 // pointer it cannot size is refused.
 inline void r2d_ar_check_extent(long p, long need, const char* prefix, const char* what) {
+  struct Slot { long p = 0; long avail = -1; int dev = -1; uint64_t epoch = 0; };
+  thread_local Slot cache[64];
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  const uint64_t epoch = r2d_ar_extent_epoch().load(std::memory_order_acquire);
+  Slot& s = cache[((uintptr_t)p >> 8) & 63u];
+  if (s.epoch == epoch && s.dev == dev && s.p == p && s.avail >= need) return;
   hipDeviceptr_t base = nullptr;
   size_t sz = 0;
   hipError_t e = hipMemGetAddressRange(&base, &sz, (hipDeviceptr_t)(uintptr_t)p);
@@ -323,4 +359,8 @@ inline void r2d_ar_check_extent(long p, long need, const char* prefix, const cha
     throw std::runtime_error(std::string(prefix) + ": " + what + " backs " +
                              std::to_string(avail) + " bytes from the given pointer, needs " +
                              std::to_string(need));
+  s.p = p;
+  s.avail = avail;
+  s.dev = dev;
+  s.epoch = epoch;
 }
