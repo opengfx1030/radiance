@@ -16,4 +16,7 @@ int r2d_shape_index_candidates(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_index_topk(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_attn_sparse_sink(const RadParam*, int, int, RadOpdDesc*);
 
+int r2d_rad_ds41_attn_materialize(const RadArgs*, RadStream);
+int r2d_shape_attn_sparse_materialize(const RadParam*, int, int, RadOpdDesc*);
+
 #endif
