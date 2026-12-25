@@ -2297,6 +2297,10 @@ static const RadConstraint cArMhcPost4Exact[] = {
 #include "r2d_ds41_walk.inc"
 #undef R2D_DS41_SPECS
 
+#define R2D_HY4_SPECS
+#include "r2d_hy4_ops.inc"
+#undef R2D_HY4_SPECS
+
 static const RadKernelInfo kKernels[] = {
 { "embed_attn_h64_bf16", "embed_attn", "attn", "One-pass fdot2 FlashAttention (three-pass fallback for unaligned strides)", "head_dim 64, pitched active rows; aligned path assumes BF16 values in FP16 range", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
@@ -7257,6 +7261,9 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cNcSparseMqa), NOTUNE,
   nullptr, nullptr, r2d_rad_sparse_mqa_attn, r2d_rad_sparse_mqa_attn_scratch },
+#define R2D_HY4_ROWS
+#include "r2d_hy4_ops.inc"
+#undef R2D_HY4_ROWS
 };
 
 /* ================================================================================== the exports */

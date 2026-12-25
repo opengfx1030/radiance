@@ -72,6 +72,8 @@
 #include <cstring>
 #include <algorithm>
 #include "r2d_plugin.h"
+#include "r2d_args.h"
+#include "r2d_row_i8_geom.h"
 #include "rad_kv_fp8.h"
 
 namespace {
@@ -1801,3 +1803,5 @@ extern "C" int r2d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p
         return RAD_E_UNSUPPORTED;
     return r2d_shape_mhc_post_collapse_rmsnorm(p, n_p, operand, out);
 }
+
+#include "r2d_hy4_shapes.inc"
