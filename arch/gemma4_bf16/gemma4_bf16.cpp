@@ -1955,6 +1955,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* the last layer of each class that keeps a cache (a KV-shared layer reads another's) */
         for (int64_t l = 0; l < m.n_main; ++l)
             if (kv_src[(size_t)l] < 0) (is_global[(size_t)l] ? last_f : last_s) = (int)l;
+        m.head.coupled = ctx->draft_coupling != 0;
         RAD_ARCH_TRY(m.head.declare(b, nm, meta, g, m.cs, m.cg, m.kv_s, m.kv_g, last_s, last_f,
                                     m.n_main, m.w_tok, m.b_h, m.b_logits));
         m.have_head = true;

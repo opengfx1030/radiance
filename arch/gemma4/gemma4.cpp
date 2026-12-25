@@ -1926,6 +1926,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * class is simply the last sliding / full layer. */
         for (int64_t l = 0; l < m.n_layer; ++l)
             (m.layers[(size_t)l].full ? last_f : last_s) = (int)l;
+        m.head.coupled = ctx->draft_coupling != 0;
         RAD_ARCH_TRY(m.head.declare(b, m.nm, meta, m.g, class_from_kind(m.ks, false), class_from_kind(m.kf, true),
                                     m.ks.kv, m.kf.kv, last_s, last_f, m.n_layer, m.w_tok, m.b_h, m.b_logits));
         m.have_head = true;
