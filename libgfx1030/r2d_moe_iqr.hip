@@ -50,6 +50,7 @@
 #include "r2d_iqr.h"
 #include "r2d_iqr_dec.h"
 #include "r2d_moe_sort.h"
+#include "r2d_moe_complete_run.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -839,7 +840,7 @@ __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
 
 /* 16x128x128 short-run prefill kernel for nrows <= 16: 2M x 4N waves (all 8 waves active for
  * nrows > 8, 4 waves active for nrows <= 8; every wave decodes 16 weight cols into sW). */
-template <class F>
+template <class F, bool CompleteRun = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     using D = Dec<F>;
@@ -885,7 +886,7 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t part = inv_ft ? __umulhi(ty0, inv_ft) : 0u;
     const uint32_t tin0 = ty0 - part * ft;
     const uint32_t j0 = tin0 * 16u;
-    if (j0 >= fc) {
+    if (!CompleteRun && j0 >= fc) {
         zero_rows(rs, re);
         return;
     }
@@ -902,7 +903,7 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     c.tab = nullptr;
     c.N = C.n;
     c.nkb = C.k / kBlock;
-    c.run_tiles = run_tiles;
+    c.run_tiles = CompleteRun ? 16u : run_tiles;
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
@@ -916,8 +917,8 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t ty = lane >> 3, tx = lane & 7u;
     const bool w_act = (wm * 8u < nrows);
     const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
-    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+    const bool w_live = CompleteRun || (j0 + wave * 16u) < fc;
+    const bool sp_ok = !CompleteRun && (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
 
     if (tid < 16u) {
         int32_t tk = -1;
@@ -1130,7 +1131,7 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 
 /* 32x128x128 medium-run prefill kernel for 17 <= nrows <= 32: 4M x 2N waves (4x4 thread tile,
  * every wave decodes 16 weight cols into sW). */
-template <class F>
+template <class F, bool CompleteRun = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     using D = Dec<F>;
@@ -1178,7 +1179,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t part = inv_ft ? __umulhi(ty0, inv_ft) : 0u;
     const uint32_t tin0 = ty0 - part * ft;
     const uint32_t j0 = tin0 * 16u;
-    if (j0 >= fc) {
+    if (!CompleteRun && j0 >= fc) {
         zero_rows(rs, re);
         return;
     }
@@ -1195,7 +1196,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     c.tab = nullptr;
     c.N = C.n;
     c.nkb = C.k / kBlock;
-    c.run_tiles = run_tiles;
+    c.run_tiles = CompleteRun ? 16u : run_tiles;
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
@@ -1209,8 +1210,8 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t ty = lane >> 4, tx = lane & 15u;
     const bool w_act = (wm * 8u < nrows);
     const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
-    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+    const bool w_live = CompleteRun || (j0 + wave * 16u) < fc;
+    const bool sp_ok = !CompleteRun && (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
 
     if (tid < 32u) {
         int32_t tk = -1;
@@ -1424,7 +1425,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
  * 128x128x128 tile (sA[2][32][64], s_tok[128], s_xs[128], ~37,888 B LDS), 256 threads (8x1 waves),
  * amdgpu_waves_per_eu(4, 6), inline 4-row MAD decode straight to sW[32][128],
  * transposed grid (N/128, gx) for L2 activation reuse, wait-free vectorized uint2 stores. */
-template <class F>
+template <class F, bool CompleteRun = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
 void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     using D = Dec<F>;
@@ -1475,7 +1476,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     const uint32_t part = inv_ft ? __umulhi(ty0, inv_ft) : 0u;
     const uint32_t tin0 = ty0 - part * ft;
     const uint32_t j0 = tin0 * 16u;
-    if (j0 >= fc) {
+    if (!CompleteRun && j0 >= fc) {
         zero_rows(rs, re);
         return;
     }
@@ -1492,7 +1493,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     c.tab = nullptr;
     c.N = C.n;
     c.nkb = C.k / kBlock;
-    c.run_tiles = run_tiles;
+    c.run_tiles = CompleteRun ? 16u : run_tiles;
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
@@ -1507,8 +1508,8 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     const bool w_act0 = (wm * 8u < nrows);
     const bool w_act1 = (64u + wm * 8u < nrows);
     const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
-    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+    const bool w_live = CompleteRun || (j0 + wave * 16u) < fc;
+    const bool sp_ok = !CompleteRun && (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
 
     if (tid < 128u) {
         int32_t tk = -1;
@@ -1784,7 +1785,28 @@ struct Launch {
     bool pf_i8;
     bool dot_only;
     bool low_t;
+    bool complete_run;
 };
+
+template <class F, bool CompleteRun>
+int launch_prefill_form(const Launch& g, RadStream stream) {
+    int rc;
+    rc = R2D_EMIT(stream, (moe_iqr_pf_i8_16_kernel<F, CompleteRun>), dim3(g.N / 128u, g.gx_s), dim3(256), 0,
+                  g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
+                  (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
+                  g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
+    if (rc == RAD_OK)
+        rc = R2D_EMIT(stream, (moe_iqr_pf_i8_32_kernel<F, CompleteRun>), dim3(g.N / 128u, g.gx_m),
+                      dim3(256), 0, g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted,
+                      g.off, g.y, (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert,
+                      g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
+    if (rc == RAD_OK)
+        rc = R2D_EMIT(stream, (moe_iqr_pf_i8_kernel<F, CompleteRun>), dim3(g.N / 128u, g.gx_l), dim3(256),
+                      0, g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
+                      (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
+                      g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft, g.gx);
+    return rc;
+}
 
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
@@ -1828,20 +1850,10 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     if (g.map && g.pf_i8) {
-        rc = R2D_EMIT(stream, (moe_iqr_pf_i8_16_kernel<F>), dim3(g.N / 128u, g.gx_s), dim3(256), 0,
-                      g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
-                      (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
-                      g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
-        if (rc == RAD_OK)
-            rc = R2D_EMIT(stream, (moe_iqr_pf_i8_32_kernel<F>), dim3(g.N / 128u, g.gx_m),
-                          dim3(256), 0, g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted,
-                          g.off, g.y, (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert,
-                          g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);
-        if (rc == RAD_OK)
-            rc = R2D_EMIT(stream, (moe_iqr_pf_i8_kernel<F>), dim3(g.N / 128u, g.gx_l), dim3(256),
-                          0, g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
-                          (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
-                          g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft, g.gx);
+        if constexpr (F::B == 2 && F::L == 15) {
+            if (g.complete_run) return launch_prefill_form<F, true>(g, stream);
+        }
+        return launch_prefill_form<F, false>(g, stream);
     } else if (g.map)                       R2D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
     else if (g.dot_only && g.nkb >= 8u && (g.N % 32u) == 0u) R2D_MOEIQR_GO6D(2u, 2u, false, 1u, 1u);
     else if (g.dot_only && wide_k)          R2D_MOEIQR_GOD(4u, 1u, false, 1u, 1u);
@@ -1974,6 +1986,14 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                            r2d_geti_or(a, "skip_tail", 0) != 0;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
              (skip_tail ? 16u : 0u) | (uint32_t)parts << 8;
+    // The measured B2/L15 projections use run256, so every 128-column
+    // output block has eight live waves, and the run128 LDS predecessor
+    // sharing is never active. Keep the original direct predecessor fetch.
+#if defined(R2D_BUILD_TARGET)
+    g.complete_run = r2d_moe_complete_run(R2D_BUILD_TARGET, ncls, Nc[0], Kc[0], Nc[1], Kc[1],
+                                         M, T, parts, n_expert, top_k, a_sorted, skip_tail,
+                                         a_group, wdt);
+#endif
 
     if (band) {
         g.map = nullptr;
