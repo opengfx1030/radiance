@@ -907,8 +907,8 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
      * r2d_attn_paged_window_impl.h's attn_wmma_kernel converts them, an int8 K with WP::pk and a
      * bf16 Q or K with WP::from_bf16w (cvt_pkrtz). An int8 K is exact in f16, and so is a bf16 value
      * of size 2^-14 to 65504; smaller ones lose bits (below 2^-24 they become 0), larger ones become
-     * 65504 and an Inf stays Inf. Inkling's Q and K come from l2_clip, at most 22.6 x its position
-     * tau a head. */
+     * 65504 and an Inf stays Inf. Inkling's Q and K come from l2_clip, whose per-head bound the
+     * model's metadata sets (Q is then scaled by its position tau), far inside that range. */
     typedef DT16<0> WQ;
     typedef DT16<1> WP;
 

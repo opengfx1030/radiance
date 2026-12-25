@@ -220,16 +220,17 @@ int main(int argc, char** argv) {
         { "decode 1500 keys, gqa 8, window 1024", { 1 }, { 1500 }, 1, 8, 1024, E },
         { "decode x2 (1500, 90), gqa 1, 2 kv heads", { 1, 1 }, { 1500, 90 }, 2, 1, 1024, E },
         { "verify 4 and 8 rows, gqa 4, full", { 4, 8 }, { 300, 1500 }, 1, 4, 0, E },
-        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 0, E },
-        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, window 1024", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 1024, E },
+        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* WMMA prefill */ 0 },
+        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, window 1024", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 1024, E, false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* WMMA prefill */ 0 },
         { "int8 cache, gqa 3, full", { 2, 1 }, { 900, 500 }, 1, 3, 0, E, true },
         /* Prefill (the WMMA kernel where a library has one) at the int8 cache, and at widths of
          * r that take the scalar bias rather than the d_rel 16 WMMA one. */
-        { "ragged prefill 700, 300 rows, int8 cache, gqa 3, full", { 700, 300 }, { 900, 400 }, 1, 3, 0, E, true },
+        { "ragged prefill 700, 300 rows, int8 cache, gqa 3, full", { 700, 300 }, { 900, 400 }, 1, 3, 0, E, true, true,
+          0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* WMMA prefill */ 0 },
         { "ragged prefill 1500, 1000, 500 rows, d_rel 32, gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 },
-          1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 32 },
+          1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 32, -2, 0, /* WMMA prefill */ 0 },
         { "ragged prefill 600, 300 rows, d_rel 8, int8 cache, gqa 3, window 1024", { 600, 300 }, { 900, 500 },
-          1, 3, 1024, E, true, true, 0, 0, 0, 0, 0, -1, false, 8 },
+          1, 3, 1024, E, true, true, 0, 0, 0, 0, 0, -1, false, 8, -2, 0, /* WMMA prefill */ 0 },
         { "r as a column slice of a wider row, gqa 3", { 3 }, { 700 }, 1, 3, 0, E, false, true, 5 },
         { "sink far above the scores, gqa 2", { 1, 1 }, { 300, 40 }, 1, 2, 0, E, false, true, 0, 1 },
         /* The model bound is 262144. The split must follow the live bound, and a 10000-key
@@ -290,6 +291,16 @@ int main(int argc, char** argv) {
           true, false, 0, 0, 40001, 262144, 32, -1, true },
         { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
           true, true, 0, 0, 50000, 262144, 32, -1, true, 16, -1, 8 },
+        /* libgfx1030's WMMA prefill guard (qmax >= 32 and at least 16 rows a sequence): its route
+         * reports no split (0), every other route at least one (1 here: no scratch), so a guard
+         * moved either way turns one of these red. Appended last, so the cases above keep their
+         * random operands. */
+        { "prefill guard: 32 rows, one sequence (WMMA prefill)", { 32 }, { 100 }, 1, 1, 0, E,
+          false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* libgfx1030 */ 0 },
+        { "prefill guard: 31 rows, one sequence (below qmax 32)", { 31 }, { 100 }, 1, 1, 0, E,
+          false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* libgfx1030 */ 1 },
+        { "prefill guard: 32, 1, 1 rows (34 rows under 16 a sequence)", { 32, 1, 1 }, { 100, 50, 50 }, 1, 1, 0, E,
+          false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* libgfx1030 */ 1 },
     };
 
     int fails = 0;

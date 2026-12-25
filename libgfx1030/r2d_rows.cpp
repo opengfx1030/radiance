@@ -2662,7 +2662,8 @@ static const RadKernelInfo kKernels[] = {
   "paged attention with a relative-position bias and a sink logit per row; a workgroup a (row, "  \
   "head) pair, one thread a dimension",                                                            \
   "head_dim 128, " #G " queries per kv head, paged block 16, any q_len, varlen, any window",       \
-  "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 math",               \
+  "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 accumulation; "     \
+  "the WMMA prefill and verify take Q, K and V as f16 (magnitudes up to 65504)",                  \
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,                                                               \
   ROW(C), NOTUNE,                                                                                  \
   nullptr, nullptr, r2d_rad_attn_rel_h128_##KVS, r2d_rad_attn_rel_scratch, nullptr, nullptr,   \
