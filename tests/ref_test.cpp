@@ -2716,7 +2716,7 @@ TEST(op_vocabulary) {
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
-        "all_reduce", "all_gather",
+        "all_reduce", "all_gather", "ar_reduce_scatter", "all_gather_pack",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
@@ -8845,6 +8845,123 @@ TEST(op_collectives_world2) {
     CHECK_EQ(g1.at(1), 22.0f); CHECK_EQ(g1.at(3), 22.0f);
 }
 
+TEST(op_ar_reduce_scatter_world2) {
+    T xw1(RAD_F32, {4}); xw1.f({1, 2, 3, 4});
+    T yw1(RAD_F32, {4});
+    CHECK_OK(run("ar_reduce_scatter", A().t(xw1).t(yw1).i("world_size", 1).i("numel", 4).s("dtype", "f32")));
+    check_near(yw1, {1, 2, 3, 4}, 1e-6);
+
+    T x0(RAD_F32, {4}); x0.f({1, 2, 3, 4});
+    T x1(RAD_F32, {4}); x1.f({10, 20, 30, 40});
+    T y0(RAD_F32, {2}), y1(RAD_F32, {2});
+    int st[2] = { 0, 0 };
+    auto worker = [&](int r, T& x, T& y) {
+        st[r] = run("ar_reduce_scatter", A().t(x).t(y).i("world_size", 2).i("numel", 4).s("dtype", "f32"), r, 2);
+    };
+    std::thread t0(worker, 0, std::ref(x0), std::ref(y0));
+    std::thread t1(worker, 1, std::ref(x1), std::ref(y1));
+    t0.join(); t1.join();
+    CHECK_OK(st[0]); CHECK_OK(st[1]);
+    check_near(y0, {11, 22}, 1e-6);
+    check_near(y1, {33, 44}, 1e-6);
+
+    /* Non-positive numel must yield zero scratch rather than a negative size. */
+    const RadKernelInfo* rs = nullptr;
+    for (int i = 0; i < api().kernel_count(); ++i) {
+        const RadKernelInfo* k = api().kernel_at(i);
+        if (k && k->op && std::strcmp(k->op, "ar_reduce_scatter") == 0) { rs = k; break; }
+    }
+    REQUIRE(rs && rs->scratch);
+    RadParam negp[] = { RAD_INT("world_size", 2), RAD_INT("numel", -4) };
+    RadArgs na{}; na.p = negp; na.n_p = 2; na.world_size = 2;
+    CHECK_EQ(rs->scratch(&na), 0LL);
+}
+
+TEST(op_all_gather_pack_world2) {
+    T a0(RAD_F32, {2}); a0.f({1, 2});
+    T a1(RAD_F32, {2}); a1.f({3, 4});
+    T oa0(RAD_F32, {4}), oa1(RAD_F32, {4});
+    T b0(RAD_I32, {3}); b0.n({10, 20, 30});
+    T b1(RAD_I32, {3}); b1.n({40, 50, 60});
+    T ob0(RAD_I32, {6}), ob1(RAD_I32, {6});
+    int st[2] = { 0, 0 };
+    auto worker = [&](int r, T& sa, T& da, T& sb, T& db) {
+        st[r] = run("all_gather_pack", A().t(sa).t(da).t(sb).t(db).i("world_size", 2).i("n_seg", 2), r, 2);
+    };
+    std::thread t0(worker, 0, std::ref(a0), std::ref(oa0), std::ref(b0), std::ref(ob0));
+    std::thread t1(worker, 1, std::ref(a1), std::ref(oa1), std::ref(b1), std::ref(ob1));
+    t0.join(); t1.join();
+    CHECK_OK(st[0]); CHECK_OK(st[1]);
+    check_near(oa0, {1, 2, 3, 4}, 1e-6);
+    check_near(oa1, {1, 2, 3, 4}, 1e-6);
+    CHECK_EQ(ob0.iat(0), 10LL); CHECK_EQ(ob0.iat(3), 40LL);
+    CHECK_EQ(ob1.iat(2), 30LL); CHECK_EQ(ob1.iat(5), 60LL);
+
+    /* Invalid segment 1 must be rejected before mutating segment 0's output. */
+    T oa_guard(RAD_F32, {2}); oa_guard.f({99, 100});
+    T bad_b(RAD_I32, {3}); bad_b.n({1, 2, 3});
+    T bad_ob(RAD_F32, {3});
+    CHECK_EQ(run("all_gather_pack", A().t(a0).t(oa_guard).t(bad_b).t(bad_ob).i("world_size", 1).i("n_seg", 2)),
+             RAD_E_DTYPE);
+    check_near(oa_guard, {99, 100}, 1e-6);
+}
+
+TEST(op_moe_gemm_q_mod4_and_gather_stripped) {
+    const int64_t K = 3, top_k = 2, M = 3, ne = 6, N = 4;
+    const int64_t Nq[4] = { 2, 4, 2, 4 };
+    auto wv = [](int64_t e, int64_t n, int64_t k) { return (float)(e * 100 + n * 10 + k); };
+    std::vector<T> w, ws;
+    w.reserve(4); ws.reserve(4);
+    for (int q = 0; q < 4; ++q) {
+        const int64_t cnt = (ne + 3 - q) / 4;
+        w.emplace_back(RAD_F32, std::vector<int64_t>{ cnt, Nq[q], K });
+        std::vector<float> v;
+        for (int64_t j = 0; j < cnt; ++j)
+            for (int64_t n = 0; n < Nq[q]; ++n)
+                for (int64_t k = 0; k < K; ++k) v.push_back(wv(q + 4 * j, n, k));
+        w.back().f(v);
+        ws.emplace_back(RAD_F32, std::vector<int64_t>{ cnt, 1, 1 });
+        ws.back().f(std::vector<float>((size_t)cnt, 1.0f));
+    }
+    T act(RAD_F32, {M, K}); act.f({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    T as(RAD_F32, {M, 1}); as.f({1, 1, 1});
+    T sorted(RAD_I32, {6}); sorted.n({0, 2, 1, 4, 3, 5});
+    T off(RAD_I32, {ne + 1}); off.n({0, 1, 2, 3, 4, 5, 6});
+    T ew(RAD_F32, {M, top_k}); ew.f({0.5f, 0.5f, 0.25f, 0.75f, 0.6f, 0.4f});
+
+    auto make_mg = [&](T& out) {
+        return A().t(act).t(as).t(w[0]).t(ws[0]).t(sorted).t(off)
+                  .t(w[1]).t(ws[1]).t(w[2]).t(ws[2]).t(w[3]).t(ws[3]).t(out)
+                  .i("M", M).i("N", Nq[0]).i("K", K).i("N_1", Nq[1]).i("K_1", K)
+                  .i("N_2", Nq[2]).i("K_2", K).i("N_3", Nq[3]).i("K_3", K)
+                  .i("n_expert", ne).i("top_k", top_k).s("a_order", "token").s("dtype", "f32");
+    };
+    T ye_full(RAD_F32, {6, N}), y_full(RAD_F32, {M, N});
+    CHECK_OK(run("moe_gemm_q_mod4", make_mg(ye_full)));
+    CHECK_OK(run("moe_gather", A().t(ye_full).t(ew).t(sorted).tnull().tnull().t(y_full)
+        .i("M", M).i("n", N).i("top_k", top_k).s("dtype", "f32")));
+
+    T y_strip(RAD_F32, {M, N});
+    for (int64_t off_c : { 0LL, 2LL }) {
+        T ye_s(RAD_F32, {6, 2});
+        CHECK_OK(run("moe_gemm_q_mod4", make_mg(ye_s).i("col_off", off_c).i("col_n", 2)));
+        CHECK_OK(run("moe_gather", A().t(ye_s).t(ew).t(sorted).tnull().tnull().t(y_strip)
+            .i("M", M).i("n", N).i("top_k", top_k).i("col_off", off_c).i("col_n", 2).s("dtype", "f32")));
+    }
+    for (int64_t i = 0; i < M * N; ++i)
+        CHECK_NEAR(y_strip.at(i), y_full.at(i), 1e-6);
+
+    /* Non-mod4 moe_gemm_q must reject column stripping. */
+    T w0_2(RAD_F32, {3, Nq[0], K}), ws0_2(RAD_F32, {3, 1, 1});
+    T w1_2(RAD_F32, {3, Nq[1], K}), ws1_2(RAD_F32, {3, 1, 1});
+    T ye_bad(RAD_F32, {6, 2});
+    CHECK_EQ(run("moe_gemm_q", A().t(act).t(as).t(w0_2).t(ws0_2).t(sorted).t(off)
+        .t(w1_2).t(ws1_2).t(ye_bad)
+        .i("M", M).i("N", Nq[0]).i("K", K).i("N_odd", Nq[1]).i("K_odd", K)
+        .i("n_expert", ne).i("top_k", top_k).i("col_off", 0).i("col_n", 2)
+        .s("a_order", "token").s("dtype", "f32")), RAD_E_UNSUPPORTED);
+}
+
 /* ================================================================== sampling */
 /* Every scalar is a field of the params row, not a parameter (see SP above and
  * abi/rad_sample.h). These cases check that arithmetic against the schema core/sample/sampler.h
@@ -14502,6 +14619,8 @@ std::vector<Geo> geometries() {
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
+        G("ar_reduce_scatter", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
+        G("all_gather_pack", "numel", 16, a.i("world_size", 1).i("numel", R).i("n_seg", 2).s("dtype", "f32")),
         G("embed_lookup", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20).s("dtype", "f32")),
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
                                     .s("dtype", "fp8_e4m3")),
