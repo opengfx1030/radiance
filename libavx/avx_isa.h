@@ -155,7 +155,7 @@ int         avx_par_force(int threads);
     /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
     X(rda_v_scale)                                                                                       \
     /* ---- collectives */                                                                        \
-    X(all_reduce)           X(all_gather)                                                         \
+    X(all_reduce)           X(all_gather)           X(ar_reduce_scatter)    X(all_gather_pack)    \
     /* ---- image generation */                                                                   \
     X(ln_mod)               X(gate_add)             X(timestep_embed)     \
     X(gather_rows2)         X(lane_gather)          X(lane_store)           X(randn_lanes)        \

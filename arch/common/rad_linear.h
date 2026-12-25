@@ -387,6 +387,8 @@ struct ArPieces {
      * chunk a span of 1 makes, the state carried through the cache) and hand off the first
      * piece's reduction before the second piece's projection. Null for any other step. */
     const int32_t* cu = nullptr;
+    /* Optional, on the card: {rows, ckpt_cut, T} when rows < ckpt_cut < T. */
+    const int32_t* cu_ck = nullptr;
     /* The caller normed each piece's input itself (qwen35_fp8's pipelined prefill, on the second
      * lane behind the previous block's piece), so a block with its own norm takes the piece path
      * as one with an external input does and skips that norm. */
