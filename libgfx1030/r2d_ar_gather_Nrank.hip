@@ -101,15 +101,45 @@ __device__ __forceinline__ void r2d_ar_gather_wide_body(
 
   // Every peer lays its scratch out identically, with one slot per source rank. Our words go into
   // the slot numbered by our rank in every peer's scratch.
+  const bool shared_mb = (peers.scratch[0] == my_base);
+  const size_t my_slot_off = ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+  if constexpr (WS == 4) {
+    if (end - start <= nt) {
+      const int k = start + tid;
+      int4 my_val{};
+      if (k < end) {
+        my_val = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+        if (shared_mb) {
+          peers.scratch[0][my_slot_off + k] = my_val;
+        } else {
+          peers.scratch[0][my_slot_off + k] = my_val;
+          peers.scratch[1][my_slot_off + k] = my_val;
+          peers.scratch[2][my_slot_off + k] = my_val;
+        }
+      }
+      r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+      r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      if (k < end) {
+        const int r0 = peers.rank[0], r1 = peers.rank[1], r2 = peers.rank[2];
+        const int4 p0 = my_base[((size_t)parity * 4 + r0) * (size_t)slot_stride16 + k];
+        const int4 p1 = my_base[((size_t)parity * 4 + r1) * (size_t)slot_stride16 + k];
+        const int4 p2 = my_base[((size_t)parity * 4 + r2) * (size_t)slot_stride16 + k];
+        out4[r2d_g_dst_ws(k, row16, n16, rank, dp16)] = my_val;
+        out4[r2d_g_dst_ws(k, row16, n16, r0, dp16)] = p0;
+        out4[r2d_g_dst_ws(k, row16, n16, r1, dp16)] = p1;
+        out4[r2d_g_dst_ws(k, row16, n16, r2, dp16)] = p2;
+      }
+      return;
+    }
+  }
   int4* ps[NPEERS];
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
-    ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+    ps[p] = peers.scratch[p] + my_slot_off;
 
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once. This rank's
   // own slice is placed after the handshake with all the others, from one src[] table.
   {
-    const bool shared_mb = (peers.scratch[0] == my_base);
     int k = start + tid;
     if (shared_mb) {
       int4* const dst = ps[0];
@@ -277,6 +307,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   }
 
   hipStream_t st = (hipStream_t)stream_i;
+  if (chain) r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
   (chain ? r2d_r4dchain_ar_gather_wide<WS> : r2d_ar_gather_wide_kernel<WS>)<<<nb, nt, 0, st>>>(
       (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out, (unsigned int*)my_flags,
       (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain,
@@ -341,8 +372,9 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_push_kernel(
   const int start = b * w;
   const int end = (start + w < n16) ? (start + w) : n16;
 
-  for (int step = 1; step <= 3; ++step) {
-    const int dst_rank = rank ^ step;
+  const int kOff[3] = {1, 3, 2};
+  for (int i = 0; i < 3; ++i) {
+    const int dst_rank = (rank + kOff[i]) & 3;
     const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
     for (int k = start + tid; k < end; k += 512)
@@ -512,8 +544,9 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_push_kernel(
   const int start = b * w;
   const int end = (start + w < tot16) ? (start + w) : tot16;
 
-  for (int step = 1; step <= 3; ++step) {
-    const int dst_rank = rank ^ step;
+  const int kOff[3] = {1, 3, 2};
+  for (int i = 0; i < 3; ++i) {
+    const int dst_rank = (rank + kOff[i]) & 3;
     const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
     for (int s = 0; s < pk.nseg; ++s) {

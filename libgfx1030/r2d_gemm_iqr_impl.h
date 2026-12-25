@@ -84,11 +84,16 @@ struct IqrWCacheHash {
     }
 };
 
+/* Static-weight lifetime invariant: IqrWCacheKey keys only on raw {w, s, N, K, word, wN, wrow} pointers
+ * without a content/generation token. Entries live until r2d_fini_iqr_wcache, so weight buffers
+ * must remain immutable and un-reallocated for the op instance lifetime (or set RADIANCE_IQR_W_CACHE=0). */
 struct IqrWCacheEntry {
     int dev;
     int8_t* ptr;
     uint32_t* done_flag;
     size_t bytes;
+    void* first_stream;
+    bool host_synced;
 };
 
 struct IqrWCacheInst {
@@ -105,47 +110,96 @@ inline bool iqr_wcache_enabled() {
 struct IqrWSlot {
     int8_t* ptr = nullptr;
     uint32_t* flag = nullptr;
+    IqrWCacheInst* inst = nullptr;
+    IqrWCacheKey key{};
+    IqrWCacheEntry pending{};
+    bool cache_miss = false;
+    std::unique_lock<std::mutex> lk;
 };
 
-/* Find or allocate this weight's decoded int8 plane in the cross-step cache. */
-inline IqrWSlot iqr_wcache_get(void* instance, const Ctx& c, uint32_t N, long long K,
-                               uint32_t word) {
+/* Find or allocate this weight's decoded int8 plane in the cross-step cache.
+ * On a cache miss, holds `out.lk` until the caller commits or frees `out.pending` after emit. */
+inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std::mutex>* held_lk,
+                                       const Ctx& c, RadStream stream, uint32_t N, long long K,
+                                       uint32_t word) {
     IqrWSlot out{};
-    if (!instance || !iqr_wcache_enabled()) return out;
-    auto* inst = static_cast<IqrWCacheInst*>(instance);
+    if (!inst || !iqr_wcache_enabled()) return out;
     const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)K, word, c.N, c.w_row };
-    std::lock_guard<std::mutex> lk(inst->mu);
     auto it = inst->map.find(key);
     if (it != inst->map.end()) {
-        out.ptr = it->second.ptr;
-        out.flag = it->second.done_flag;
+        bool sync_ok = true;
+        if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
+            if (hipDeviceSynchronize() == hipSuccess)
+                it->second.host_synced = true;
+            else
+                sync_ok = false;
+        }
+        if (sync_ok) {
+            out.ptr = it->second.ptr;
+            out.flag = it->second.done_flag;
+        }
         return out;
     }
     const size_t w_bytes_aligned = align256((size_t)N * (size_t)K);
     const size_t alloc_bytes = w_bytes_aligned + 256;
     int prev_dev = 0;
-    (void)hipGetDevice(&prev_dev);
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
     const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
-    if (target_dev != prev_dev) (void)hipSetDevice(target_dev);
+    if (target_dev != prev_dev && hipSetDevice(target_dev) != hipSuccess) return out;
     size_t free_b = 0, tot_b = 0;
     if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
         free_b >= alloc_bytes + (1536ull << 20)) {
         int8_t* ptr = nullptr;
         if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
             uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
-            if (hipMemset(dflag, 0, 8) == hipSuccess) {
-                inst->map.emplace(key, IqrWCacheEntry{ target_dev, ptr, dflag, alloc_bytes });
+            /* Init on the null stream + sync so it is ordered before `stream`
+             * without inserting a one-time memset into `stream`'s AQL tape. */
+            if (hipMemset(dflag, 0, 8) == hipSuccess &&
+                hipDeviceSynchronize() == hipSuccess) {
                 out.ptr = ptr;
                 out.flag = dflag;
+                out.inst = inst;
+                out.key = key;
+                out.pending = IqrWCacheEntry{
+                    target_dev, ptr, dflag, alloc_bytes, (void*)stream, false };
+                out.cache_miss = true;
+                if (held_lk) out.lk = std::move(*held_lk);
             } else {
                 (void)hipFree(ptr);
             }
         }
     }
-    if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    if (have_prev && target_dev != prev_dev) (void)hipSetDevice(prev_dev);
     return out;
 }
 
+inline IqrWSlot iqr_wcache_get(void* instance, const Ctx& c, RadStream stream,
+                               uint32_t N, long long K, uint32_t word) {
+    if (!instance || !iqr_wcache_enabled()) return IqrWSlot{};
+    auto* inst = static_cast<IqrWCacheInst*>(instance);
+    std::unique_lock<std::mutex> lk(inst->mu);
+    return iqr_wcache_get_locked(inst, &lk, c, stream, N, K, word);
+}
+
+inline void iqr_wcache_finish_locked(IqrWSlot& slot, int rc) {
+    if (!slot.cache_miss) return;
+    if (rc == RAD_OK) {
+        slot.inst->map.emplace(slot.key, slot.pending);
+    } else {
+        int prev_dev = 0;
+        const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+        if (slot.pending.dev != prev_dev) (void)hipSetDevice(slot.pending.dev);
+        (void)hipFree(slot.pending.ptr);
+        if (have_prev && slot.pending.dev != prev_dev) (void)hipSetDevice(prev_dev);
+    }
+    slot.cache_miss = false;
+}
+
+inline void iqr_wcache_finish(IqrWSlot& slot, int rc) {
+    if (!slot.cache_miss) return;
+    iqr_wcache_finish_locked(slot, rc);
+    slot.lk.unlock();
+}
 inline int operands(const RadArgs* a, Operands* g) {
     g->a = r2d_opt(a, 0);
     g->as = r2d_opt(a, 1);
@@ -286,7 +340,7 @@ __device__ __forceinline__ float red16(float (&a)[16], uint32_t lane) {
 #pragma unroll
     for (uint32_t j = 0; j < 2; ++j) d[j] = r2d_dpp_xor_add<0x168>(pick(l4, c[2 + j], c[j]));
     const float v = pick(l8, d[1], d[0]);
-    return v + __shfl_xor(v, 16, 32);
+    return v + r2d_xor_lane<16>(v);
 }
 __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
     return (lane & 1u) << 3 | (lane & 2u) << 1 | (lane & 4u) >> 1 | (lane & 8u) >> 3;
@@ -339,7 +393,8 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             cf_ptr = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
     }
 
-    typename D::Raw cur = D::fetch(c, wrt, wave, lane, wave < c.nkb), nxt;
+    const uint32_t rp = D::TR ? D::prev_tile(c, wrt) : 0u;
+    typename D::Raw cur = D::fetch_rp(c, wrt, rp, wave, lane, wave < c.nkb), nxt;
     uint32_t xc[MT], xn[MT];
     float as_cur[MT], as_nxt[MT];
     float fs_cur = 0.0f, fs_nxt = 0.0f;
@@ -353,7 +408,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
     }
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, wrt, kb + KW, lane, true);
+            nxt = D::fetch_rp(c, wrt, rp, kb + KW, lane, true);
             const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
@@ -515,8 +570,10 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
-    __shared__ float s_red[KW][NT][8u * kWave];
+    __shared__ union {
+        __attribute__((aligned(16))) uint8_t tr[KW * kTrBytes];
+        __attribute__((aligned(16))) float   red[KW][NT][8u * kWave];
+    } s_u;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     Ctx c = c0;
@@ -525,7 +582,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         D::stage(s_tab, c, tid, KW * kWave);
         __syncthreads();
     }
-    uint8_t* const tr = s_tr + wave * kTrBytes;
+    uint8_t* const tr = s_u.tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
     const uint32_t wrt = rt + (c.w_row >> 4);
     const uint32_t m0 = blockIdx.y * 16u * NT;
@@ -555,14 +612,22 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             corr[j][q] = 0.0f;
         }
     }
+    uint32_t A_c = 0u, Bc = 0u;
+    if constexpr (D::TR && D::MAD) {
+        constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+        A_c = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+        Bc  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+    }
+    const uint32_t rp = D::TR ? D::prev_tile(c, wrt) : 0u;
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, wrt, wave, lane, wave < c.nkb), nxt;
+    typename D::Raw cur = D::fetch_rp(c, wrt, rp, wave, lane, wave < c.nkb), nxt;
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if constexpr (NT > 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, wrt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, wrt, rp, kb + KW, lane, true);
         }
         uint32_t w[16];
-        D::rows(cur, c, 1.0f, w);
+        D::rows_ab(cur, c, A_c, Bc, 1.0f, w);
         /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each lane's
          * rows lr and lr + 8u sixteen bytes per k step */
 #pragma unroll
@@ -633,7 +698,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             }
         }
         if constexpr (NT == 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, wrt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, wrt, rp, kb + KW, lane, true);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();
@@ -652,12 +717,13 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
         cur = nxt;
     }
+    __syncthreads();
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) {
 #pragma unroll
         for (uint32_t q = 0; q < 4u; ++q) {
-            s_red[wave][j][q * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j][q], out[j][0][q]);
-            s_red[wave][j][(4u + q) * kWave + lane] =
+            s_u.red[wave][j][q * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j][q], out[j][0][q]);
+            s_u.red[wave][j][(4u + q) * kWave + lane] =
                 __builtin_fmaf(-kRbBiasF, corr[j][q], out[j][1][q]);
         }
     }
@@ -675,8 +741,8 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                 float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
                 for (uint32_t w = 0; w < KW; ++w) {
-                    a0 += s_red[w][j][q * kWave + lane];
-                    a1 += s_red[w][j][(4u + q) * kWave + lane];
+                    a0 += s_u.red[w][j][q * kWave + lane];
+                    a1 += s_u.red[w][j][(4u + q) * kWave + lane];
                 }
                 yr[lr] = f32_to_bf16(a0 * rs0);
                 yr[lr + 8u] = f32_to_bf16(a1 * rs1);
@@ -692,9 +758,15 @@ __global__ __launch_bounds__(256)
 void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint32_t nunits,
                              uint32_t rt0, uint32_t* __restrict__ done_flag = nullptr) {
     if constexpr (CH::on) r2d_chain_wait();
-    if (done_flag && __builtin_amdgcn_readfirstlane(*(const volatile uint32_t*)done_flag) != 0u) {
-        if constexpr (CH::on) r2d_chain_done();
-        return;
+    if (done_flag) {
+        __shared__ uint32_t s_done;
+        if (threadIdx.x == 0u)
+            s_done = __hip_atomic_load(done_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_done != 0u) {
+            if constexpr (CH::on) r2d_chain_done();
+            return;
+        }
     }
     using D = Dec<F>;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
@@ -744,9 +816,9 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
         __syncthreads();
         if (threadIdx.x == 0u) {
             __threadfence();
-            if (atomicAdd(done_flag + 1u, 1u) + 1u == gridDim.x) {
-                __threadfence();
-                *(volatile uint32_t*)done_flag = 1u;
+            if (__hip_atomic_fetch_add(done_flag + 1u, 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x) {
+                __hip_atomic_store(done_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
     }
@@ -866,7 +938,7 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                 for (int in = 0; in < 4; ++in)
                     tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)w[in], tmp[im][coff + in]);
         };
-#pragma unroll
+#pragma unroll 1
         for (uint32_t kg = 0u; kg < 4u; ++kg) {
             const uint32_t sw = kg << 3;
             const uint32_t* pa  = &sA[buf][kg * 4u][a_col0 ^ sw];
@@ -1024,6 +1096,7 @@ __device__ __forceinline__ void iqr_pf_dot4_128_core(Ctx c, const int8_t* __rest
     const uint32_t wm = wave >> 2, wn = wave & 3u;
     const uint32_t lm = lane >> 2, ln = lane & 3u;
 
+
     const uint32_t kt1 = c.nkb * 2u;
 
     const uint32_t r0 = tid >> 2, r1 = r0 + 64u, ag = tid & 3u;
@@ -1148,6 +1221,7 @@ __device__ __forceinline__ void iqr_pf_dot4_128_core(Ctx c, const int8_t* __rest
 #pragma unroll
                     for (int in = 0; in < 8; ++in) {
                         acc[im][in] = __builtin_fmaf(__int_as_float(tmp[im][in]), sb, acc[im][in]);
+
                     }
                 }
                 if (++nflush == kRbFlush) {
@@ -1589,7 +1663,7 @@ void iqr_pf_splitk_reduce_gated_kernel(Ctx c, const float* __restrict__ partial,
 /* libr4d's measurement: the GEMV wins at one token on every width and at two on 2- and 3-bit
  * codes; from there the tile. */
 template <class F>
-constexpr uint32_t gemv_max() { return 8u; }
+constexpr uint32_t gemv_max() { return 4u; }
 
 template <class F>
 int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = nullptr,
@@ -1610,7 +1684,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
     gc.chain = g.chain && M <= 64u;   /* r2d_chain.h's decode heights */
     if (M >= 33u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 &&
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
-        const IqrWSlot slot = iqr_wcache_get(g.instance, c, N, g.K, g.word);
+        IqrWSlot slot = iqr_wcache_get(g.instance, c, stream, N, g.K, g.word);
         int8_t* cached_w = slot.ptr;
         uint32_t* cached_flag = slot.flag;
         if (cached_w) {
@@ -1623,6 +1697,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                 rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
                               dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits,
                               (uint32_t)(c.w_row >> 4), cached_flag);
+                iqr_wcache_finish(slot, rc);
                 if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
                 const uint32_t ns = N;
                 const uint32_t n0 = 0u;

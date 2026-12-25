@@ -2212,7 +2212,14 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     cls(0);
     o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
     for (int q = 1; q < ncls; ++q) cls(q);
-    return o.t(D, { M * k, N }).skip().finish(op, operand, out);
+    const int64_t col_off = GD("col_off", 0);
+    const int64_t col_n = GD("col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > N || col_off > N - col_n)))
+        return RAD_E_UNSUPPORTED;
+    if (col_n > 0 && (ncls != 4 || GD("parts", 1) != 1)) return RAD_E_UNSUPPORTED;
+    const int64_t N_out = col_n > 0 ? col_n : N;
+    return o.t(D, { M * k, N_out }).skip().finish(op, operand, out);
 }
 
 SHAPE_FN(moe_gemm_q) {
@@ -2293,9 +2300,15 @@ SHAPE_FN(moe_gemm_w4a4) { return moe_gemm_w4_shape(p, n_p, operand, (uint32_t)RA
 SHAPE_FN(moe_gather) {
     const int64_t M = G("M"), n = G("n"), k = G("top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t col_off = GD("col_off", 0);
+    const int64_t col_n = GD("col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > n || col_off > n - col_n)))
+        return RAD_E_UNSUPPORTED;
+    const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = act_dt(p, n_p);
     Opd o;
-    o.t(D, { M * k, n }).t(D, { M, k });
+    o.t(D, { M * k, ye_n }).t(D, { M, k });
     /* Distinct although read-side: gather rebuilds the inverse permutation, so a repeat would let
      * two rows claim one (token, slot) with an implementation-defined winner. A full permutation of
      * [0, M*top_k), as moe_scatter produces. */
@@ -2649,6 +2662,32 @@ SHAPE_FN(all_gather) {
     if (numel <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { numel }).t(D, { numel * W }).finish("all_gather", operand, out);
+}
+
+SHAPE_FN(ar_reduce_scatter) {
+    const int64_t numel = G("numel"), W = GD("world_size", 1);
+    if (numel <= 0 || W <= 0 || (numel % W) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { numel }).t(D, { numel / W }).finish("ar_reduce_scatter", operand, out);
+}
+
+SHAPE_FN(all_gather_pack) {
+    const int64_t nseg = GD("n_seg", 1), W = GD("world_size", 1), numel = G("numel");
+    if (nseg < 1 || nseg > 6 || W <= 0 || numel <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    for (int i = 0; i < 6; ++i) {
+        if (i >= nseg) { o.skip(2); continue; }
+        char nk[8] = { 'n', (char)('0' + i), 0 };
+        char dk[8] = { 'd', (char)('0' + i), 0 };
+        const int64_t ni = GD(nk, numel);
+        if (ni <= 0) return RAD_E_UNSUPPORTED;
+        const char* ds = rad_param_gets(p, n_p, dk, nullptr);
+        uint32_t dt = ds ? rad_dtype_parse(ds) : D;
+        if (dt == 0) return RAD_E_UNSUPPORTED;
+        o.t(dt, { ni }).t(dt, { ni * W });
+    }
+    return o.finish("all_gather_pack", operand, out);
 }
 
 /* ================================================================== vocabulary edges */
