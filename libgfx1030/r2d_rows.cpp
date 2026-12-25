@@ -6999,7 +6999,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 
 { "attn_dense_h128_bf16", "attn_dense", "attn",
   "dense varlen attention over cu_seqlens, causal or bidirectional",
-  "head_dim 128, 1/2/4/8 query heads a KV head",
+  "head_dim 128, 1..8 query heads a KV head",
   "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH128), NOTUNE,
@@ -7007,7 +7007,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 
 { "attn_cross_h128_bf16", "attn_cross", "attn",
   "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-  "head_dim 128, 1/2/4/8 query heads a KV head; attn_dense_h128's kernel",
+  "head_dim 128, 1..8 query heads a KV head; attn_dense_h128's kernel",
   "bf16 query / key / value / out, bf16 operands, fp32 accumulate",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cAttnDenseH128), NOTUNE,

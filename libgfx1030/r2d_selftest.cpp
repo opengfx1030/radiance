@@ -14099,6 +14099,41 @@ void attn_dense_gqa_cases(const Plugin& pl) {
         }
 }
 
+void attn_dense_h128_gqa_cases(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "attn_dense_h128_bf16");
+    if (!r) { ok("attn_dense_h128_bf16", false, "row absent"); return; }
+    constexpr int64_t hd = 128;
+    for (const int64_t gqa : { 3, 4, 5, 6 }) {
+        for (const int causal : { 0, 1 }) {
+            const int64_t nkv = 2, nh = nkv * gqa, total = 173;
+            const std::vector<int32_t> cu = { 0, 101, 173 };
+            std::vector<float> q = randv((size_t)(total * nh * hd), 1.0f);
+            std::vector<float> k = randv((size_t)(total * nkv * hd), 1.0f);
+            std::vector<float> v = randv((size_t)(total * nkv * hd), 1.0f);
+            for (float& x : q) x = bfr(x);
+            for (float& x : k) x = bfr(x);
+            for (float& x : v) x = bfr(x);
+            void* dout = dalloc((size_t)(total * nh * hd) * 2);
+            const int rc = launch(r, { T(up_bf16(q), RAD_BF16, { total, nh * hd }),
+                                       T(up_bf16(k), RAD_BF16, { total, nkv * hd }),
+                                       T(up_bf16(v), RAD_BF16, { total, nkv * hd }),
+                                       T(up_i32(cu), RAD_I32, { 3 }),
+                                       T(dout, RAD_BF16, { total, nh * hd }) },
+                                  { PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
+                                    PI("causal", causal), PS("dtype", "bf16"),
+                                    PI("max_seqlen", 101) });
+            const std::string nm = fmt("attn_dense_h128_bf16 gqa %lld causal %d",
+                                       (long long)gqa, causal);
+            if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
+            std::vector<float> want((size_t)(total * nh * hd));
+            for (int e = 0; e < 2; ++e)
+                host_attn(q, k, v, nh * hd, nkv * hd, nh, nkv, hd, cu[(size_t)e],
+                          cu[(size_t)e + 1], cu[(size_t)e], cu[(size_t)e + 1], causal != 0, &want);
+            check(nm, down_bf16(dout, want.size()), want, 2e-2);
+        }
+    }
+}
+
 /* attn_dense_h80_bf16 (C-RADIO's tower, 16 heads of 80) and attn_dense_h96_bf16 (Muse Glimmer's
  * vision tower, 16 of 96), over a fused [q|k|v] row, two images: r4d_selftest's h80 case at both
  * widths, and a causal and a windowed pass. */
@@ -43309,6 +43344,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("attn_dense_h128_bf16")) {
         vg::attn_long_case(pl, "attn_dense_h128_bf16", 128, 2, { 0, 3001 });
         vg::attn_long_case(pl, "attn_dense_h128_bf16", 128, 3, { 0, 1000, 2333 });
+        g3::attn_dense_h128_gqa_cases(pl);
     }
     if (sel("attn_dense_h64_bf16"))
         vg::attn_long_case(pl, "attn_dense_h64_bf16", 64, 4, { 0, 1797, 3594, 5391, 7188 });

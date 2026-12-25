@@ -1113,7 +1113,7 @@ static int r2d_attn_ps_launch(const void* q, const void* k, const void* k8, cons
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
-/* head_dim 128 at gqa 1, 2, 4, 7 and 8, and 64 (an audio stream's heads) without a prefix or the
+/* head_dim 128 at gqa 1..8, and 64 (an audio stream's heads) without a prefix or the
  * int8 and fp8 forms. Null `used`/`bt`/`kvc` means no prefix (the dense form). `max_q` is the total
  * query rows over all sequences and bounds the flat grid. Non-null `k8` selects the int8 Q.K form,
  * gqa 1 only. Non-null `vs` selects the fp8 P.V form, gqa 1 and no prefix only. */
@@ -1186,7 +1186,14 @@ static int r2d_attn_ps(const void* q, const void* k, const void* k8, const float
     switch (gqa) {
         case 1: R2D_PS(1, 16, 64, false);
         case 2: R2D_PS(2, 4, 64, false);
-        case 4: R2D_PS(4, 2, 64, false);
+        case 3:
+            if ((int64_t)max_q >= 2048LL * num_seqs) R2D_PS(3, 4, 64, false);
+            R2D_PS(3, 2, 64, false);
+        case 4:
+            if ((int64_t)max_q >= 2048LL * num_seqs) R2D_PS(4, 4, 64, false);
+            R2D_PS(4, 2, 64, false);
+        case 5: R2D_PS(5, 1, 64, false);
+        case 6: R2D_PS(6, 1, 64, false);
         case 7: R2D_PS(7, 1, 64, false);
         case 8: R2D_PS(8, 1, 64, false);
         default: return -1;
