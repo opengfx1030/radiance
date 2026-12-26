@@ -475,7 +475,7 @@ int r2d_ihc_junction_args(const RadArgs* a, r2d_ihc::R2dIhcJunction* o) {
     r.xr = t[IJ_X] ? (uint16_t*)t[IJ_X]->data : nullptr;
     r.cq = codes ? (signed char*)t[IJ_XQ]->data : nullptr;
     r.cs = codes ? (float*)t[IJ_XS]->data : nullptr;
-    r.cqp = (uint64_t)cqp; r.csp = (uint64_t)csp;
+    r.cqp = (uint64_t)cqp; r.csp = (uint64_t)csp; r.cgroup = (uint32_t)grp;
     o->M = M; o->hc = (int)hc; o->post = post; o->tail = tail != 0;
     o->ap = ap; o->bp = bp; o->pp = pp; o->hp = hp; o->xnp = xnp; o->yp = yp; o->xp = xp;
     return RAD_OK;
