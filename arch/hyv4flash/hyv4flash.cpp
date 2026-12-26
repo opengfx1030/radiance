@@ -785,7 +785,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
         if (E % 128 == 0) {
             const CodeForm f = lay.attn.premap_in(b, nm, s, l, ap);
             Codes* cs = codes_of(b);
-            if (cs && f.i8 && f.rot && f.g8 == RAD_SCALE_GROUP) jp = cs->get(E, f.g8, "junc_attn_in");
+            if (cs && f.i8 && f.rot && (f.g8 == RAD_SCALE_GROUP || f.g8 == 256) && E % f.g8 == 0) jp = cs->get(E, f.g8, "junc_attn_in");
         }
         RAD_ARCH_TRY(pv.j_end.declare(b, s, g, T, m.tr, pv.ffn.junction_a(), pv.ffn.junction_b(),
                                       pv.ffn.post_gain, &lay.hc_attn, lay.attn_gain, m.tr.xn,
@@ -872,7 +872,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     if (E % 128 == 0) {
         const CodeForm f = lay.ffn.premap_in(b, nm, s, l);
         Codes* cs = codes_of(b);
-        if (cs && f.i8 && f.rot && f.g8 == RAD_SCALE_GROUP) jq = cs->get(E, f.g8, "junc_ffn_in");
+        if (cs && f.i8 && f.rot && (f.g8 == RAD_SCALE_GROUP || f.g8 == 256) && E % f.g8 == 0) jq = cs->get(E, f.g8, "junc_ffn_in");
     }
     RAD_ARCH_TRY(lay.j_mid.declare(b, s, g, T, m.tr, lay.attn.w.o, 0, lay.attn.post_gain,
                                    &lay.hc_ffn, lay.ffn_gain, m.tr.xn, 0, lay.attn.op_ar, jq));

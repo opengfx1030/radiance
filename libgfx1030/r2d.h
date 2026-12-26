@@ -379,6 +379,12 @@ void r2d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
 // hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
 // flag values and slots match r2d_ar_oneshot_4rank_exact, so the two (and the two-shots) may share
 // one instance. `irow`/`hrow` as r2d_ar_hc_write; y is tight.
+int  r2d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                               long peer_flags0, long peer_flags1, long peer_flags2,
+                               long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                               const void* j, int rank, long stream, int nblocks, int drain,
+                               int acq, int pub, int chain,
+                               long gate = 0, long gate_ctr = 0);
 void r2d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                            long peer_flags0, long peer_flags1, long peer_flags2,
                            long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,

@@ -393,8 +393,9 @@ int r2d_ihc_junction_args(const RadArgs* a, r2d_ihc::R2dIhcJunction* o) {
     if (n < 8 || n > 16384 || n % 8 || hc < 2 || hc > 8) return RAD_E_SHAPE;
     /* the next norm's rotated int8 codes, 128-column groups (xq [M, n] i8, xs [M, n / 128] f32) */
     const bool codes = t[IJ_XQ] != nullptr;
+    const long long grp = r2d_geti_or(a, "group", 128);
     if (codes) {
-        if (!t[IJ_XS] || !tail || n % 128 || r2d_geti_or(a, "group", 128) != 128) return RAD_E_SHAPE;
+        if (!t[IJ_XS] || !tail || (grp != 128 && grp != 256) || n % grp) return RAD_E_SHAPE;
         if (t[IJ_XQ]->dtype != RAD_I8 || t[IJ_XS]->dtype != RAD_F32) return RAD_E_DTYPE;
     } else if (t[IJ_XS]) {
         return RAD_E_INVAL;
@@ -437,7 +438,7 @@ int r2d_ihc_junction_args(const RadArgs* a, r2d_ihc::R2dIhcJunction* o) {
     if (codes) {
         long long mq = 0, ms = 0;
         cqp = r2d_rows_pitch(t[IJ_XQ], n, &mq);
-        csp = r2d_rows_pitch(t[IJ_XS], n / 128, &ms);
+        csp = r2d_rows_pitch(t[IJ_XS], n / grp, &ms);
         if (cqp < 0 || csp < 0 || mq != M || ms != M) return RAD_E_SHAPE;
         if (cqp % 4 || ((uintptr_t)t[IJ_XQ]->data & 3)) return RAD_E_ALIGN;
     }
@@ -474,7 +475,7 @@ int r2d_ihc_junction_args(const RadArgs* a, r2d_ihc::R2dIhcJunction* o) {
     r.xr = t[IJ_X] ? (uint16_t*)t[IJ_X]->data : nullptr;
     r.cq = codes ? (signed char*)t[IJ_XQ]->data : nullptr;
     r.cs = codes ? (float*)t[IJ_XS]->data : nullptr;
-    r.cqp = (uint64_t)cqp; r.csp = (uint64_t)csp;
+    r.cqp = (uint64_t)cqp; r.csp = (uint64_t)csp; r.cgroup = (uint32_t)grp;
     o->M = M; o->hc = (int)hc; o->post = post; o->tail = tail != 0;
     o->ap = ap; o->bp = bp; o->pp = pp; o->hp = hp; o->xnp = xnp; o->yp = yp; o->xp = xp;
     return RAD_OK;

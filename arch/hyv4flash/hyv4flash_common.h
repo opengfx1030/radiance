@@ -616,9 +616,9 @@ struct Junction {
         std::vector<rad_buf> rd = { a, post, h }, wr = { a, post, h };
         if (b) rd.push_back(b);
         if (xn) wr.push_back(xn);
-        const bool qc = tail && pair && pair->q8 && pair->s8 && n % 128 == 0 && pair->g8 == 128;
+        const bool qc = tail && pair && pair->q8 && pair->s8 && (pair->g8 == 128 || pair->g8 == 256) && n % pair->g8 == 0;
         if (qc) {
-            ps.push_back(RAD_INT("group", 128));
+            ps.push_back(RAD_INT("group", pair->g8));
             wr.push_back(pair->q8);
             wr.push_back(pair->s8);
         }
@@ -652,7 +652,7 @@ struct Junction {
         if (op && qc) {
             codes.q8 = pair->q8;
             codes.s8 = pair->s8;
-            codes.g8 = 128;
+            codes.g8 = pair->g8;
             codes.q8_fed = codes.q8_rot = true;
         }
         return RAD_OK;

@@ -7380,7 +7380,7 @@ const std::vector<HostTwin>& host_twins() {
         std::vector<HostTwin> t;
         for (const RadKernelInfo& k : kKernels) {
             const RadInitFn init = host_init_for(k.init);
-            if (!init) continue;
+            if (!init || !std::strcmp(k.name, "ar_rmsnorm_ihc_junction_4rank")) continue;
             HostTwin h;
             h.c.assign(k.constraints, k.constraints + k.n_constraints);
             int p2p = 0;
@@ -7612,13 +7612,22 @@ extern "C" int rad_kernel_chain(int i) {
     /* libr2d's own beyond libr4d's list: rows whose libr2d launch has a chained form where
      * libr4d's has none or folds the op elsewhere (the tp1 hc_write, the rotated int8 quantiser's
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
-    static const char* const kChainedR2d[] = { "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
-                                                "had_quant_act_i8g", "moe_gather_bf16" };
+    static const char* const kChainedR2d[] = {
+        "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "had_quant_act_i8g", "moe_gather_bf16",
+        /* Hy4.1-flash decode chain (all implement r4dchain wait/done): */
+        "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
+        "ihc_pre_bf16", "ihc_post_bf16", "rmsnorm_ihc_junction_bf16", "gate_mul_bf16",
+        "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
+        "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
+        "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16_cols", "dfly_sel_i32"
+    };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;

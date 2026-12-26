@@ -262,7 +262,7 @@ struct JuncRow {
     uint64_t cqp, csp;        // the row pitches of cq and cs
     uint32_t n;
     float eps, ieps, heps, pmag, wadd, mult;
-    uint32_t pad_ = 0;
+    uint32_t cgroup = 128u;
 };
 static_assert(sizeof(JuncRow) == 15 * 8 + 8 * 4, "JuncRow carries no padding");
 
@@ -325,7 +325,8 @@ __device__ __forceinline__ void junction_tail(JuncLds<HC, POST>& L, uint16_t* yb
     // 128-column group), so the consumers of xn read them and no quantiser follows.
     if (r.cq) {
         __syncthreads();
-        q8_row_had_i8g<kThreads>(ybuf, r.cq, r.cs, n);
+        if (r.cgroup == 256u) q8_row_had_i8g_256<kThreads>(ybuf, r.cq, r.cs, n);
+        else q8_row_had_i8g<kThreads>(ybuf, r.cq, r.cs, n);
     }
 }
 

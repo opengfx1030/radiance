@@ -28,6 +28,7 @@
 // M * top_k must fit kScatterSmall, checked here and by the architecture before declaring the op.
 #include "r2d.h"
 #include "r2d_args.h"
+#include "r2d_chain.h"
 #include "r2d_common.h"
 #include "r2d_emit.h"
 #include "r2d_moe_sort.h"
@@ -73,13 +74,14 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
 
 /* router_sigmoid_topk, then moe_scatter over its ids, then the `fill` of an ungated shared arm's
  * gate with 1, in one workgroup. INV also writes the inverse, as moe_scatter_inv does. */
-template <int OWN, uint32_t NW, bool INV>
+template <int OWN, uint32_t NW, bool INV, class CH = R2dUnchained>
 __global__ __launch_bounds__(NW * kWave) void
     router_sigmoid_scatter_kernel(const float* logits, const float* bias, int* ids, float* weights,
                                   int32_t* sorted, int32_t* off, int32_t* cnt, uint16_t* gate,
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp,
                                   int m, int ne, int n_local, int k, int norm, float factor,
                                   int base, Protect prot, int logit_bias) {
+    if constexpr (CH::on) r2d_chain_wait();
     __shared__ ScatterLds<NW> sl;
     const uint32_t lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = (int)threadIdx.x; e < n_local; e += (int)(NW * kWave)) sl.cnt[e] = 0;
@@ -96,6 +98,7 @@ __global__ __launch_bounds__(NW * kWave) void
     }
     lds_barrier();
     scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)(m * k), (uint32_t)n_local, sl, inv);
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 }  /* namespace */
@@ -212,9 +215,18 @@ extern "C" int r2d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
     const int logit_bias = (int)(r2d_geti_or(a, "logit_bias", 0) != 0);
 
     const int nw = r2d_routersigmoid::sigmoid_waves((int)m);
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && m <= 64;
 #define R2D_RSS_I(OWN, NW, INV)                                                                  \
     do {                                                                                          \
-        rc = R2D_EMIT(s, (router_sigmoid_scatter_kernel<OWN, NW, INV>), dim3(1),                 \
+        rc = chain ? R2D_EMIT(s, (router_sigmoid_scatter_kernel<OWN, NW, INV, r4dchain>), dim3(1), \
+                       dim3((NW) * kWave), 0, (const float*)lg.data,                              \
+                       (const float*)bias.data, (int*)ids.data, (float*)w.data,                    \
+                       (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data,           \
+                       gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,                          \
+                       inv ? (int32_t*)inv->data : (int32_t*)nullptr, (long)lg.stride[0],          \
+                       (long)bias.stride[0], (long)ids.stride[0], (long)w.stride[0], (long)gp,     \
+                       (int)m, (int)ne, (int)nl, (int)k, norm, factor, (int)base, prot, logit_bias) \
+                   : R2D_EMIT(s, (router_sigmoid_scatter_kernel<OWN, NW, INV, R2dUnchained>), dim3(1), \
                        dim3((NW) * kWave), 0, (const float*)lg.data,                              \
                        (const float*)bias.data, (int*)ids.data, (float*)w.data,                    \
                        (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data,           \

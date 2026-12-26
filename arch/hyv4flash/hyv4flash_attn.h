@@ -516,13 +516,13 @@ struct Attn {
                                  RAD_SHARD_COL, grp, { nm.ckpt("%s.o_proj.weight", ap) },
                                  act(w.ag), w.o));
         if (op_expand_gate && out.i8 && out.i8_rot &&
-            !out.fed && out.op_q && out.g8 == RAD_SCALE_GROUP && out.q8 && out.s8 &&
+            !out.fed && out.op_q && (out.g8 == RAD_SCALE_GROUP || out.g8 == 256) && out.q8 && out.s8 &&
             calib_dir() == nullptr && rad_op_declared(b, "mla_expand_gate_had_quant_i8g")) {
             op_expand_quant =
                 mk_opt(b, "mla_expand_gate_had_quant_i8g",
                        { RAD_RANGE("M", 1, std::min<int64_t>(T, kFuseRows)), RAD_INT("heads", H),
                          RAD_INT("k_dim", N), RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L),
-                         RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
+                         RAD_INT("group", out.g8), RAD_STR("dtype", "bf16") },
                        { kv_b }, { w.lat, w.gate }, { out.q8, out.s8 });
         }
         int rc = RAD_OK;
@@ -763,7 +763,7 @@ struct Attn {
         const bool selecting = !sliding && p.select;
         const int64_t abs_rows = selecting ? T : p.nonabs ? p.DT : T;
         /* every row of a small step is absorbed, so one launch gives o_proj its codes. */
-        const bool fused_q = op_expand_quant && abs_rows == T && T > 0 && T <= kFuseRows;
+        const bool fused_q = op_expand_quant && abs_rows == T && T > 0 && T <= kFuseRows && (out.g8 == RAD_SCALE_GROUP || T > 64);
         if (abs_rows > 0) {
             RAD_ISSUE_N(c, op_absorb, abs_rows, brows(w.q_nope, abs_rows), RAD_W(kv_b),
                         brows(w.q_lat, abs_rows));

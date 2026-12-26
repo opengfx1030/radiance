@@ -92,6 +92,7 @@ __device__ __forceinline__ void r2d_fwht_tile(v8f* v, int lane) {
 
 #include "r2d_keyed.h"
 #include "r2d_rope.h"
+#include "r2d_q8.h"
 #include "r2d_row_i8.h"        /* the int8 row: decode16, kRotScale, its geometry */
 #include <algorithm>
 #include <climits>
@@ -371,6 +372,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
         }
         query[8] = u.f;
     }
+#pragma unroll
+    for (int s = 0; s < 9; ++s) query[s] = _hy4_frag_bf16_to_f16(query[s]);
     const int* const table = pro.table;
     /* The cache offset of each token of a chunk, or -1 where nothing is visible, read from the
      * table two chunks ahead by sixteen lanes and passed through LDS, so a key load never waits
@@ -435,17 +438,27 @@ __device__ __forceinline__ void mla_sink_rows_body(
                  * bf16 row's eight columns would: `scale * code` as bf16, the rotated value the
                  * store put there, so the tile below is read the same way for both rows. */
                 if (piece < D / 16) {
-                    uint4 lo, hi;
-                    r2d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
+                    const float sc = row_scale[b][token][piece >> 3];
+                    const uint32_t w4[4] = { staged[j].x, staged[j].y, staged[j].z, staged[j].w };
+                    uint32_t pf[8];
+#pragma unroll
+                    for (int ii = 0; ii < 4; ++ii)
+#pragma unroll
+                        for (int jj = 0; jj < 2; ++jj) {
+                            const uint32_t bb = w4[ii] >> (16 * jj);
+                            pf[2 * ii + jj] = _hy4_f32x2_to_f16x2(
+                                r2d_row_i8::dequant((int8_t)(uint8_t)bb, sc),
+                                r2d_row_i8::dequant((int8_t)(uint8_t)(bb >> 8), sc));
+                        }
                     uint16_t* const dst = keys[slot] + token * kPitch + piece * 16;
-                    *(uint4*)dst = lo;
-                    *(uint4*)(dst + 8) = hi;
+                    *(uint4*)dst = make_uint4(pf[0], pf[1], pf[2], pf[3]);
+                    *(uint4*)(dst + 8) = make_uint4(pf[4], pf[5], pf[6], pf[7]);
                 } else if (piece > D / 16) {
-                    /* The rope columns, 16 bytes a piece: copied as they arrived. */
-                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = staged[j];
+                    /* The rope columns, 16 bytes a piece: converted to f16 for 2x dot2. */
+                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = _hy4_bf16x8_to_f16x8(staged[j]);
                 }
             } else {
-                *(uint4*)(keys[slot] + token * kPitch + piece * 8) = staged[j];
+                *(uint4*)(keys[slot] + token * kPitch + piece * 8) = _hy4_bf16x8_to_f16x8(staged[j]);
             }
             if (!piece) visible[b][token] = (int)(staged_ok >> j & 1u);
         }
@@ -533,8 +546,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
         v8f dot = { 0 };
 #pragma unroll
         for (int s = 0; s < 8; ++s)
-            dot = mma(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
-        dot = mma(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
+            dot = r2d_wmma_f16_gfx12_emu(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
+        dot = r2d_wmma_f16_gfx12_emu(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
         *(v8f*)&partial[wave][lane * 8] = dot;
         __syncthreads();
         v8f score = *(const v8f*)&partial[group * 4][lane * 8];
@@ -576,11 +589,17 @@ __device__ __forceinline__ void mla_sink_rows_body(
             p_bhi[i]     = tok_lo1;
             p_bhi[i + 4] = tok_hi1;
         }
+        uint32_t p_blo_u[4], p_bhi_u[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            p_blo_u[j] = _hy4_f32x2_to_f16x2(p_blo[2 * j], p_blo[2 * j + 1]);
+            p_bhi_u[j] = _hy4_f32x2_to_f16x2(p_bhi[2 * j], p_bhi[2 * j + 1]);
+        }
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
             const auto v = fragT(tile, kPitch, quarter * 128 + mt * 16, 0, lane);
             value[mt] *= alpha;
-            value[mt] = r2d_wmma_bf16_f32_gfx12_emu(v, p_blo, p_bhi, value[mt]);
+            value[mt] = r2d_wmma_f16_bpacked_gfx12_emu(v, p_blo_u, p_bhi_u, value[mt]);
         }
         if (more) {
             /* One buffer: every wave's reads of the chunk are done before it is overwritten. */
@@ -814,6 +833,265 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     if (CH::on) r2d_chain_done();
 }
 
+
+/* ------------------------------------------------------------ 4-row shared-LDS sliding-window prefill
+ * For sliding-window bf16 prefill (!SEL, window > 0, !kv8, wide, splits == 1, heads <= 16),
+ * 4 consecutive rows share ~99% of their 512-token window. Running 4 row-groups (16 waves = 512
+ * threads) in one workgroup sharing a single double-buffered keys[2][16 * kPitch] tile cuts HBM
+ * reads and bf16->f16 stash work by ~3.88x with identical VGPRs per thread. */
+__global__ __launch_bounds__(512) void mla_sink_rows_4row_win(
+    const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
+    const int* cu, const float* sinks, uint16_t* out, SinkMeta m) {
+    constexpr int NT = 512;
+    constexpr int kRowPieces = W / 8;
+    constexpr int kChunkPieces = 16 * kRowPieces;
+    constexpr int LOADS = (kChunkPieces + NT - 1) / NT;
+    __shared__ __align__(16) uint16_t keys[2][16 * kPitch];
+    __shared__ __align__(32) float partial[16][32 * 8];
+    __shared__ int span_pages[kSpanPages];
+    __shared__ int visible[2][16];
+    __shared__ long rows_at[2][16];
+    __shared__ int lo_s[4], hi_s[4], trow_s[4];
+    __shared__ int uniq_trow[4], n_uniq_s;
+
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int rg = wave >> 2, quarter = wave & 3;
+    const int r0 = (int)blockIdx.x * 4;
+    const int r = r0 + rg;
+    const int head = lane & 15;
+    const bool r_live = r < m.rows;
+    const bool mine = r_live && head < m.heads;
+
+    if (tid < 4) {
+        const int ri = r0 + tid;
+        if (ri < m.rows) {
+            int lo_v, hi_v, tr_v;
+            sink_range<false>(used, cu, nullptr, m, ri, lo_v, hi_v, tr_v);
+            lo_s[tid] = lo_v; hi_s[tid] = hi_v; trow_s[tid] = tr_v;
+        } else {
+            lo_s[tid] = 0; hi_s[tid] = 0; trow_s[tid] = -1;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int nu = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int tr = trow_s[i];
+            if (tr < 0 || lo_s[i] >= hi_s[i]) continue;
+            bool seen = false;
+            for (int j = 0; j < nu; ++j) if (uniq_trow[j] == tr) { seen = true; break; }
+            if (!seen) uniq_trow[nu++] = tr;
+        }
+        n_uniq_s = nu;
+    }
+    __syncthreads();
+
+    /* Load this row-group's query fragments once. */
+    v8bf query[9];
+    {
+        const int rr = r_live ? r : 0;
+        const int hh = mine ? head : 0;
+        const uint16_t* qp = q + (long)rr * m.qr + (long)hh * m.qh + quarter * 128 + 4 * (lane >> 4);
+        const uint16_t* rp = qrot + (long)rr * m.rr + (long)hh * m.rh + quarter * 16 + 4 * (lane >> 4);
+#pragma unroll
+        for (int s = 0; s < 9; ++s) {
+            const uint16_t* src = s < 8 ? qp + s * 16 : rp;
+            union { uint16_t h[8]; v8bf f; } u;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                u.h[e] = mine ? src[e] : (uint16_t)0;
+                u.h[4 + e] = mine ? src[8 + e] : (uint16_t)0;
+            }
+            query[s] = u.f;
+        }
+    }
+    if (m.rope && r_live) {
+        const int sec[3] = { m.s0, m.s1, m.s2 };
+        const uint32_t i0 = (uint32_t)(quarter * 16 + 4 * (lane >> 4)) >> 1;
+        const uint32_t at = (uint32_t)r;
+        union { uint16_t h[8]; v8bf f; } u;
+        u.f = query[8];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float cc, sn;
+            rope_turn(m.pos, at, i0 + (uint32_t)(e < 2 ? e : e + 2), RD, RD / 2, m.theta,
+                      m.rscale, m.mode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{},
+                      &cc, &sn);
+            const float x0 = bf16_to_f32(u.h[2 * e]), x1 = bf16_to_f32(u.h[2 * e + 1]);
+            u.h[2 * e] = f32_to_bf16(x0 * cc - x1 * sn);
+            u.h[2 * e + 1] = f32_to_bf16(x0 * sn + x1 * cc);
+        }
+        query[8] = u.f;
+    }
+#pragma unroll
+    for (int s = 0; s < 9; ++s) query[s] = _hy4_frag_bf16_to_f16(query[s]);
+
+    v8f value[8];
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt) value[mt] = (v8f){ 0 };
+    float run_max = -INFINITY, run_den = 0.0f;
+
+    const int lo_rg = lo_s[rg], hi_rg = hi_s[rg], my_trow = trow_s[rg];
+    const int n_uniq = n_uniq_s;
+
+    for (int u = 0; u < n_uniq; ++u) {
+        const int tr = uniq_trow[u];
+        int u_lo = INT_MAX, u_hi = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (trow_s[i] == tr && lo_s[i] < hi_s[i]) {
+                if (lo_s[i] < u_lo) u_lo = lo_s[i];
+                if (hi_s[i] > u_hi) u_hi = hi_s[i];
+            }
+        }
+        const int* const table = bt + (long)tr * m.bp;
+        const int first_block = u_lo >> m.bs_shift;
+        const int span = ((u_hi - 1) >> m.bs_shift) - first_block + 1;
+        const bool spanned = span <= kSpanPages;
+        if (spanned) {
+            for (int i = tid; i < span; i += NT)
+                span_pages[i] = table[(long)(first_block + i) * m.bc];
+        }
+        __syncthreads();
+
+        auto token_at = [&](int token) -> long {
+            if (token < u_lo || token >= u_hi) return -1;
+            const int block = token >> m.bs_shift;
+            const int page = spanned ? span_pages[block - first_block] : table[(long)block * m.bc];
+            return page >= 0 && page < m.pages
+                       ? (long)page * m.kp + (long)(token & (m.bs - 1)) * m.kt
+                       : -1;
+        };
+
+        uint4 staged[LOADS];
+        unsigned staged_ok = 0;
+        auto fetch = [&](int b) {
+            staged_ok = 0;
+#pragma unroll
+            for (int j = 0; j < LOADS; ++j) {
+                const int idx = tid + j * NT;
+                if (idx >= kChunkPieces) continue;
+                const int token = idx / kRowPieces, piece = idx - token * kRowPieces;
+                const long row = rows_at[b][token];
+                if (row >= 0) {
+                    staged_ok |= 1u << j;
+                    staged[j] = *(const uint4*)(kv + row + piece * 8);
+                } else {
+                    staged[j] = make_uint4(0, 0, 0, 0);
+                }
+            }
+        };
+        auto stash = [&](int b) {
+#pragma unroll
+            for (int j = 0; j < LOADS; ++j) {
+                const int idx = tid + j * NT;
+                if (idx >= kChunkPieces) continue;
+                const int token = idx / kRowPieces, piece = idx - token * kRowPieces;
+                *(uint4*)(keys[b] + token * kPitch + piece * 8) = _hy4_bf16x8_to_f16x8(staged[j]);
+                if (!piece) visible[b][token] = (int)(staged_ok >> j & 1u);
+            }
+        };
+
+        if (tid < 32) rows_at[tid >> 4][tid & 15] = token_at(u_lo + tid);
+        __syncthreads();
+        fetch(0);
+        stash(0);
+        __syncthreads();
+
+        const bool active_rg = (my_trow == tr) && (lo_rg < hi_rg);
+        int buf = 0;
+        for (int start = u_lo; start < u_hi; start += 16) {
+            const bool more = start + 16 < u_hi;
+            if (more) fetch(buf ^ 1);
+            long ahead = -1;
+            if (tid < 16 && start + 32 < u_hi) ahead = token_at(start + 32 + tid);
+            const uint16_t* tile = keys[buf];
+
+            if (active_rg) {
+                v8f dot = { 0 };
+#pragma unroll
+                for (int s = 0; s < 8; ++s)
+                    dot = r2d_wmma_f16_gfx12_emu(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
+                dot = r2d_wmma_f16_gfx12_emu(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
+                *(v8f*)&partial[wave][lane * 8] = dot;
+            }
+            __syncthreads();
+
+            if (active_rg) {
+                v8f score = *(const v8f*)&partial[rg * 4][lane * 8];
+#pragma unroll
+                for (int k = 1; k < 4; ++k) score += *(const v8f*)&partial[rg * 4 + k][lane * 8];
+                float chunk_max = -INFINITY;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int tok = start + 8 * (lane >> 4) + e;
+                    const bool vis = tok >= lo_rg && tok < hi_rg && visible[buf][8 * (lane >> 4) + e];
+                    score[e] = vis ? score[e] * m.scale : -INFINITY;
+                    chunk_max = fmaxf(chunk_max, score[e]);
+                }
+                chunk_max = fmaxf(chunk_max, swap16(chunk_max));
+                const float next_max = fmaxf(run_max, chunk_max);
+                const float alpha = isfinite(next_max) ? expf(run_max - next_max) : 1.0f;
+                float p[8], sum = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    p[e] = isfinite(score[e]) ? expf(score[e] - next_max) : 0.0f;
+                    sum += p[e];
+                }
+                const float other = swap16(sum);
+                run_den = run_den * alpha + (lane < 16 ? sum + other : other + sum);
+                run_max = next_max;
+                const bool low = lane < 16;
+                float p_other[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) p_other[i] = swap16(p[i]);
+                float p_blo[8], p_bhi[8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float tok_lo0 = low ? p[i] : p_other[i];
+                    const float tok_lo1 = low ? p[i + 4] : p_other[i + 4];
+                    const float tok_hi0 = low ? p_other[i] : p[i];
+                    const float tok_hi1 = low ? p_other[i + 4] : p[i + 4];
+                    p_blo[i] = tok_lo0; p_blo[i + 4] = tok_hi0;
+                    p_bhi[i] = tok_lo1; p_bhi[i + 4] = tok_hi1;
+                }
+                uint32_t p_blo_u[4], p_bhi_u[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    p_blo_u[j] = _hy4_f32x2_to_f16x2(p_blo[2 * j], p_blo[2 * j + 1]);
+                    p_bhi_u[j] = _hy4_f32x2_to_f16x2(p_bhi[2 * j], p_bhi[2 * j + 1]);
+                }
+#pragma unroll
+                for (int mt = 0; mt < 8; ++mt) {
+                    const auto v = fragT(tile, kPitch, quarter * 128 + mt * 16, 0, lane);
+                    value[mt] *= alpha;
+                    value[mt] = r2d_wmma_f16_bpacked_gfx12_emu(v, p_blo_u, p_bhi_u, value[mt]);
+                }
+            }
+            if (more) stash(buf ^ 1);
+            if (tid < 16) rows_at[buf][tid] = ahead;
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+
+    if (mine) {
+        const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
+        uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+        if (m.rot) {
+            r2d_fwht_tile<8>(value, lane);
+            sink_out_rot(o, value, quarter, inv * r2d_row_i8::kRotScale, lane, run_den > 0.0f);
+        } else {
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
+                    o[col] = f32_to_bf16(run_den > 0.0f ? value[mt][e] * inv : 0.f);
+                }
+        }
+    }
+}
+
 template <class CH>
 __global__ __launch_bounds__(128) void merge_sink(const float* scratch, const float* sinks,
                                                   uint16_t* out, SinkMeta m) {
@@ -880,7 +1158,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r2d_geti_or(a, "heads", 0), bs = r2d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r2d_geti_or(a, "window", 0);
     const float scale = (float)r2d_getf(a, "scale", 0);
-    const long stable = r2d_geti_or(a, "stable", 0), kb = r2d_geti_or(a, "kb", 2);
+    const long stable = r2d_geti_or(a, "stable", 0), kb = r2d_geti_or(a, "kb", 1);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -1107,6 +1385,14 @@ int sink_body(const RadArgs* a, RadStream stream) {
 /* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
 #define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
+    if constexpr (!SEL) {
+        if (window > 0 && !kv8 && wide && !fused && splits == 1 && !last_reduce && !chain &&
+            rows >= 16 && heads <= 16) {
+            return R2D_EMIT(stream, mla_sink_rows_4row_win,
+                            dim3((unsigned)((rows + 3) / 4), 1u, 1u), dim3(512), 0,
+                            qp, rp, kp, bp, up, cp, sp, op, m);
+        }
+    }
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
         else if (hg == 2) rc = SINK_EMIT(2, true, true);
@@ -1168,3 +1454,194 @@ extern "C" int64_t r2d_rad_mla_attn_sel_sink_scratch(const RadArgs* a) {
     return sink_scratch(a, true);
 }
 extern "C" void r2d_mla_sink_pin_form(int form) { g_sink_form = form; }
+
+/* ------------------------------------------------------------ mla_row_norm_rope_store
+ * Fuses kv_norm (RMSNorm on [0..512)) + k_rope (RoPE on [512..576)) + kv_store (bf16 or rotated
+ * int8 latent row) into a single 128-thread launch per token, eliminating 84 launches + 2x VRAM
+ * round-trips per step across all 42 trunk layers. Byte-identical to the unfused sequence. */
+namespace {
+
+struct MlaRowFrontMeta {
+    long row_ld;
+    long kv_page_stride;   /* in elements (bf16) or bytes (i8) */
+    long kv_tok_stride;    /* in elements (bf16) or bytes (i8) */
+    int n_blocks;
+    int block_size;
+    int plane;
+    int rmode;
+    int n_sec;
+    int s0, s1, s2;
+    float eps;
+    float rscale;
+    double theta;
+};
+
+template <bool KV8, typename CH>
+__global__ __launch_bounds__(128) void mla_row_norm_rope_store_kernel(
+    uint16_t* __restrict__ row, const float* __restrict__ gain,
+    const int* __restrict__ pos, const int* __restrict__ slot,
+    void* __restrict__ kv, MlaRowFrontMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr int L = 512, R = 64;
+    const int t = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    uint16_t* const rp = row + (long)t * m.row_ld;
+
+    /* 1. Load 4 latent elements per thread (4 waves x 32 lanes x 4 = 512) and compute sumsq */
+    const int c0 = wave * 128 + lane * 4;
+    float v[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = bf16_to_f32(rp[c0 + j]);
+        ss = fmaf(v[j], v[j], ss);
+    }
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask, 32);
+    __shared__ float ws[4];
+    if (lane == 0) ws[wave] = ss;
+
+    /* 2. Wave 0 simultaneously rotates the 32 rope pairs [L .. L+R) */
+    uint16_t r0 = 0, r1 = 0;
+    if (tid < 32) {
+        const int sec[3] = { m.s0, m.s1, m.s2 };
+        float cc, sn;
+        rope_turn(pos, (uint32_t)t, (uint32_t)tid, R, R / 2, m.theta, m.rscale,
+                  m.rmode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{}, &cc, &sn);
+        const float x0 = bf16_to_f32(rp[L + 2 * tid]);
+        const float x1 = bf16_to_f32(rp[L + 2 * tid + 1]);
+        r0 = f32_to_bf16(x0 * cc - x1 * sn);
+        r1 = f32_to_bf16(x0 * sn + x1 * cc);
+        rp[L + 2 * tid] = r0;
+        rp[L + 2 * tid + 1] = r1;
+    }
+    __syncthreads();
+
+    const float tot = (ws[0] + ws[1]) + (ws[2] + ws[3]);
+    const float inv = rsqrtf(tot * (1.0f / (float)L) + m.eps);
+    uint16_t nb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        nb[j] = f32_to_bf16(v[j] * inv * gain[c0 + j]);
+        rp[c0 + j] = nb[j];
+        v[j] = bf16_to_f32(nb[j]);
+    }
+
+    /* 3. Store into paged KV cache */
+    const int s = slot[t];
+    if (s >= 0) {
+        const int blk = s / m.block_size, off = s % m.block_size;
+        if (blk < m.n_blocks) {
+            if constexpr (KV8) {
+                uint8_t* const d = (uint8_t*)kv + (long)blk * m.kv_page_stride + (long)off * m.kv_tok_stride;
+                r2d_fwht_wave<128>(v, lane);
+                float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                mx = r2d_wave_max(mx);
+                const bool live = mx > 0.0f && mx < 3.402823466e38f;
+                const float qsc = mx * (1.0f / 127.0f);
+                if (lane == 0) ((float*)(d + L))[wave] = live ? qsc * 0.08838834764831844f : 1.0f;
+                *(uint32_t*)(d + c0) = live ? q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / qsc) : 0u;
+                if (tid < 32) {
+                    uint8_t* const rope_dst = d + L + 16;
+                    *(uint16_t*)(rope_dst + 4 * tid) = r0;
+                    *(uint16_t*)(rope_dst + 4 * tid + 2) = r1;
+                }
+            } else {
+                uint16_t* const d = (uint16_t*)kv + (long)blk * m.kv_page_stride + (long)off * m.kv_tok_stride;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d[c0 + j] = nb[j];
+                if (tid < 32) {
+                    d[L + 2 * tid] = r0;
+                    d[L + 2 * tid + 1] = r1;
+                }
+            }
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+}  // namespace
+
+extern "C" int r2d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return R2D_NO(RAD_E_INVAL);
+    const RadTensor* row  = r2d_opt(a, 0);
+    const RadTensor* gain = r2d_opt(a, 1);
+    const RadTensor* pos  = r2d_opt(a, 2);
+    const RadTensor* sm   = r2d_opt(a, 3);
+    const RadTensor* kv   = r2d_opt(a, 4);
+    if (!row || !gain || !pos || !sm || !kv) return R2D_NO(RAD_E_INVAL);
+    const long L = r2d_geti_or(a, "latent", 0), R = r2d_geti_or(a, "rope_dim", 0),
+               bs = r2d_geti_or(a, "block_size", 0);
+    if (L != 512 || R != 64 || bs < 1) return R2D_NO(RAD_E_SHAPE);
+    if (row->dtype != RAD_BF16 || gain->dtype != RAD_F32 || pos->dtype != RAD_I32 ||
+        sm->dtype != RAD_I32 || (kv->dtype != RAD_BF16 && kv->dtype != RAD_I8))
+        return R2D_NO(RAD_E_DTYPE);
+    long long M = 0;
+    const long long row_ld = r2d_rows_pitch(row, L + R, &M);
+    if (row_ld < 0 || M < 1 || M > 65535) return R2D_NO(RAD_E_SHAPE);
+    if (r2d_numel(gain) < L || !r2d_contig(gain) || r2d_numel(sm) < M || !r2d_contig(sm))
+        return R2D_NO(RAD_E_SHAPE);
+    if (pos->rank != 1 && pos->rank != 2) return R2D_NO(RAD_E_SHAPE);
+    if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1) return R2D_NO(RAD_E_STRIDE);
+    const int plane = pos->rank == 2 ? (int)pos->stride[0] : 0;
+
+    int rmode = 0, n_sec = 0, s0 = 0, s1 = 0, s2 = 0;
+    const char* rl = r2d_gets(a, "mode");
+    if (!rl || !std::strcmp(rl, "gptj")) rmode = 0;
+    else if (!std::strcmp(rl, "imrope_gptj")) rmode = 3;
+    else return R2D_NO(RAD_E_UNSUPPORTED);
+    int sec[3] = { 0, 0, 0 };
+    for (const char* v = r2d_gets(a, "sections"); v && *v;) {
+        while (*v == 32 || *v == 9 || *v == 10 || *v == 13 || *v == 44) ++v;
+        if (!*v) break;
+        char* e = nullptr;
+        const long x = std::strtol(v, &e, 10);
+        if (e == v || x <= 0 || n_sec >= 3 || !r2d_i32_ok(x)) return R2D_NO(RAD_E_SHAPE);
+        sec[n_sec++] = (int)x;
+        v = e;
+    }
+    s0 = sec[0]; s1 = sec[1]; s2 = sec[2];
+
+    const bool kv8 = kv->dtype == RAD_I8;
+    long n_blocks = 0, page_st = 0, tok_st = 0;
+    if (kv->rank == 4) {
+        n_blocks = (long)kv->shape[0];
+        page_st = (long)kv->stride[0];
+        tok_st = (long)kv->stride[2];
+    } else if (kv->rank == 3) {
+        n_blocks = (long)kv->shape[0];
+        page_st = (long)kv->stride[0];
+        tok_st = (long)kv->stride[1];
+    } else {
+        return R2D_NO(RAD_E_SHAPE);
+    }
+    if (n_blocks < 1) return R2D_NO(RAD_E_SHAPE);
+
+    MlaRowFrontMeta meta{
+        (long)row_ld, page_st, tok_st, (int)n_blocks, (int)bs,
+        plane, rmode, n_sec, s0, s1, s2,
+        (float)r2d_getf(a, "eps", 1e-6),
+        (float)r2d_getf(a, "scale", 1.0),
+        r2d_getf(a, "theta", 10000.0)
+    };
+    const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (kv8) {
+        return ch ? R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<true, r4dchain>),
+                             dim3((unsigned)M), dim3(128), 0,
+                             (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                             (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta)
+                  : R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<true, R2dUnchained>),
+                             dim3((unsigned)M), dim3(128), 0,
+                             (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                             (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta);
+    }
+    return ch ? R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<false, r4dchain>),
+                         dim3((unsigned)M), dim3(128), 0,
+                         (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                         (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta)
+              : R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<false, R2dUnchained>),
+                         dim3((unsigned)M), dim3(128), 0,
+                         (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                         (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta);
+}
