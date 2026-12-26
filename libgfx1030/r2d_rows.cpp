@@ -7612,8 +7612,17 @@ extern "C" int rad_kernel_chain(int i) {
     /* libr2d's own beyond libr4d's list: rows whose libr2d launch has a chained form where
      * libr4d's has none or folds the op elsewhere (the tp1 hc_write, the rotated int8 quantiser's
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
-    static const char* const kChainedR2d[] = { "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
-                                                "had_quant_act_i8g", "moe_gather_bf16" };
+    static const char* const kChainedR2d[] = {
+        "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "had_quant_act_i8g", "moe_gather_bf16",
+        /* Hy4.1-flash decode chain (all implement r4dchain wait/done): */
+        "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
+        "ihc_pre_bf16", "ihc_post_bf16", "rmsnorm_ihc_junction_bf16", "gate_mul_bf16",
+        "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
+        "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
+        "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g"
+    };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {

@@ -672,40 +672,59 @@ __global__ __launch_bounds__(128) void kv_absorb_gemv_kernel(
     if constexpr (CH::on) r2d_chain_wait();
     const int tid = (int)threadIdx.x;
     const int head = (int)blockIdx.y;
-    const int row = (int)blockIdx.z;
+    const int r0 = (int)blockIdx.z * 4;
+    const int n_r = m.rows - r0 < 4 ? m.rows - r0 : 4;
     const int col0 = (int)blockIdx.x * 128;
     const int col = col0 + tid;
 
-    __shared__ float sx[kKd];
-    const uint16_t* const xr = x + (long)row * m.xr + (long)head * m.xh;
-    sx[tid] = bf16_to_f32(xr[tid]);
-    if (tid < kKd - 128) sx[tid + 128] = bf16_to_f32(xr[tid + 128]);
+    __shared__ float sx[4][kKd];
+    for (int r = 0; r < n_r; ++r) {
+        const uint16_t* const xr = x + (long)(r0 + r) * m.xr + (long)head * m.xh;
+        sx[r][tid] = bf16_to_f32(xr[tid]);
+        if (tid < kKd - 128) sx[r][tid + 128] = bf16_to_f32(xr[tid + 128]);
+    }
     __syncthreads();
 
     const uint16_t* const wb = w + (long)head * kRows * m.wp + col;
-    float acc = 0.0f;
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll 4
     for (int k = 0; k < kKd; ++k) {
-        acc = fmaf(sx[k], bf16_to_f32(wb[(long)k * m.wp]), acc);
+        const float wv = bf16_to_f32(wb[(long)k * m.wp]);
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            if (r < n_r) acc[r] = fmaf(sx[r][k], wv, acc[r]);
     }
 
     if constexpr (ROT) {
         __shared__ float rw[128];
-        rw[tid] = acc;
-        __syncthreads();
+        const int lane = tid & 31;
+        for (int r = 0; r < n_r; ++r) {
+            float v = acc[r];
 #pragma unroll
-        for (int h = 1; h < 128; h <<= 1) {
-            const int partner = tid ^ h;
-            const float a = rw[tid];
-            const float b = rw[partner];
+            for (int h = 1; h < 32; h <<= 1) {
+                const float o = __shfl_xor(v, h, 32);
+                v = (lane & h) ? (o - v) : (v + o);
+            }
+            rw[tid] = v;
             __syncthreads();
-            rw[tid] = (tid & h) ? (b - a) : (a + b);
+            {
+                const float o = rw[tid ^ 32];
+                v = (tid & 32) ? (o - v) : (v + o);
+            }
             __syncthreads();
+            rw[tid] = v;
+            __syncthreads();
+            {
+                const float o = rw[tid ^ 64];
+                v = (tid & 64) ? (o - v) : (v + o);
+            }
+            __syncthreads();
+            acc[r] = v * 0.08838834764831845f;
         }
-        acc = rw[tid] * 0.08838834764831845f; /* 1 / sqrt(128) */
     }
 
-    y[(long)row * m.yr + (long)head * m.yh + col] = f32_to_bf16(acc);
+    for (int r = 0; r < n_r; ++r)
+        y[(long)(r0 + r) * m.yr + (long)head * m.yh + col] = f32_to_bf16(acc[r]);
     if constexpr (CH::on) r2d_chain_done();
 }
 
@@ -715,7 +734,7 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
              const KvProjectMeta& m) {
     if constexpr (ABSORB && !GATE) {
         if (m.rows <= 8) {
-            const dim3 grid(kLatent / 128, heads, (unsigned)m.rows);
+            const dim3 grid(kLatent / 128, heads, (unsigned)((m.rows + 3) / 4));
             if (rot) {
                 return chain ? R2D_EMIT(s, (kv_absorb_gemv_kernel<true, r4dchain>), grid, dim3(128), 0, x, w, y, m)
                              : R2D_EMIT(s, (kv_absorb_gemv_kernel<true, R2dUnchained>), grid, dim3(128), 0, x, w, y, m);
