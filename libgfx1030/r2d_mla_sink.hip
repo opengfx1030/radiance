@@ -437,11 +437,21 @@ __device__ __forceinline__ void mla_sink_rows_body(
                  * bf16 row's eight columns would: `scale * code` as bf16, the rotated value the
                  * store put there, so the tile below is read the same way for both rows. */
                 if (piece < D / 16) {
-                    uint4 lo, hi;
-                    r2d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
+                    const float sc = row_scale[b][token][piece >> 3];
+                    const uint32_t w4[4] = { staged[j].x, staged[j].y, staged[j].z, staged[j].w };
+                    uint32_t pf[8];
+#pragma unroll
+                    for (int ii = 0; ii < 4; ++ii)
+#pragma unroll
+                        for (int jj = 0; jj < 2; ++jj) {
+                            const uint32_t bb = w4[ii] >> (16 * jj);
+                            pf[2 * ii + jj] = _hy4_f32x2_to_f16x2(
+                                r2d_row_i8::dequant((int8_t)(uint8_t)bb, sc),
+                                r2d_row_i8::dequant((int8_t)(uint8_t)(bb >> 8), sc));
+                        }
                     uint16_t* const dst = keys[slot] + token * kPitch + piece * 16;
-                    *(uint4*)dst = _hy4_bf16x8_to_f16x8(lo);
-                    *(uint4*)(dst + 8) = _hy4_bf16x8_to_f16x8(hi);
+                    *(uint4*)dst = make_uint4(pf[0], pf[1], pf[2], pf[3]);
+                    *(uint4*)(dst + 8) = make_uint4(pf[4], pf[5], pf[6], pf[7]);
                 } else if (piece > D / 16) {
                     /* The rope columns, 16 bytes a piece: converted to f16 for 2x dot2. */
                     *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = _hy4_bf16x8_to_f16x8(staged[j]);

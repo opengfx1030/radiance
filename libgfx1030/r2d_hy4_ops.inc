@@ -63,7 +63,7 @@ static const RadConstraint cMlaExpandGate[] = {
 };
 static const RadConstraint cMlaExpandGateQuant[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("k_dim", 192),
-    C_EQ("v_dim", 256), C_EQ("latent_dim", 512), C_EQ("group", 128), C_IN("dtype", "bf16"),
+    C_EQ("v_dim", 256), C_EQ("latent_dim", 512), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMlaKvSplit[] = {
     C_GE("M", 1), C_GE("heads", 1), C_GE("k_dim", 1), C_GE("v_dim", 1), C_GE("rope_dim", 1),

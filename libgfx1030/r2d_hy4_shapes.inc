@@ -164,7 +164,7 @@ extern "C" int r2d_shape_mla_expand_gate_had_quant_i8g(const RadParam* p, int n_
                   g = pi(p, n_p, "group", R2D_FP8_BLOCK);
     const uint32_t D = dt_act(p, n_p, "dtype");
     long long kdv = 0, hkdv = 0, hvd = 0;
-    if (g != R2D_FP8_BLOCK || !r2d_add_ok(kd, vd, &kdv) || !r2d_mul_ok(h, kdv, &hkdv) ||
+    if ((g != R2D_FP8_BLOCK && g != 256) || !r2d_add_ok(kd, vd, &kdv) || !r2d_mul_ok(h, kdv, &hkdv) ||
         !r2d_mul_ok(h, vd, &hvd) || (hvd % g))
         return RAD_E_UNSUPPORTED;
     const RadOpdDesc d[] = { opd(D, M, h, l), opd(D, hkdv, l), opd(D, M, hvd),

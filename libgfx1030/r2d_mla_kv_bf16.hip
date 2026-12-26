@@ -484,22 +484,24 @@ constexpr int kQG = 128;          // the quantiser's group: the rotation width a
 constexpr int kQTiles = kQG / 16; // column tiles of a group
 constexpr int kQThreads = 32 * kQTiles * 4;   // 8 tiles x 4 quarters of the contraction = 1024
 
-template <int MB, class CH>
+template <int MB, class CH, int QG = 128>
 __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                          const uint16_t* __restrict__ g, signed char* __restrict__ q,
                                          float* __restrict__ sc, uint16_t* __restrict__ y,
                                          const KvQuantMeta& m) {
-    constexpr int S = 4, K = kLatent / S, KS = K / 16, KC = kvp_chunk<false, MB, 1>(), NCH = KS / KC;
+    constexpr int QT = QG / 16;
+    constexpr int S = 32 / QT;
+    constexpr int K = kLatent / S, KS = K / 16, KC = kvp_chunk<false, MB, 1>(), NCH = KS / KC;
     static_assert(KS % (2 * KC) == 0, "chunks in pairs");
     if ((int)blockIdx.y >= m.heads) {
         if constexpr (CH::on) r2d_chain_wait_vec();
         return;  // a head the cliff pad launched (r2d_cliff_rows)
     }
-    __shared__ float part[S][kQTiles][32][8];
-    __shared__ uint16_t ag[16][kQG];
+    __shared__ float part[S][QT][32][8];
+    __shared__ uint16_t ag[16][QG];
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
-    const int ct = wave % kQTiles, quarter = wave / kQTiles;
-    const int o0 = (int)blockIdx.x * kQG + ct * 16, t0 = (int)blockIdx.z * (16 * MB), kq = quarter * K;
+    const int ct = wave % QT, quarter = wave / QT;
+    const int o0 = (int)blockIdx.x * QG + ct * 16, t0 = (int)blockIdx.z * (16 * MB), kq = quarter * K;
     const uint16_t* const wb = w + ((long)head * kRows + kKd) * m.wp + kq;
     const uint16_t* xp[MB];
 #pragma unroll
@@ -575,7 +577,7 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
             const long t = tr0 + tt;
             const int cg = ct * 16 + 8 * (lane >> 4);
             const v8s gv = kvp_ld8<true>(g + min(t, (long)m.rows - 1) * m.gr + (long)head * kVd +
-                                         (long)blockIdx.x * kQG + cg);
+                                         (long)blockIdx.x * QG + cg);
             uint16_t o[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -592,33 +594,54 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
                 v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
                 v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
                 v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
-                *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * kQG + cg) = v;
+                *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * QG + cg) = v;
             }
         }
         __syncthreads();
         if (wave < 16) {
             const long t = tr0 + wave;
             if (t < m.rows) {
-                float v[4];
+                if constexpr (QG == 128) {
+                    float v[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) v[j] = bf16_to_f32(ag[wave][lane * 4 + j]);
-                r2d_fwht_wave<kQG>(v, lane);
-                float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-                mx = r2d_wave_max(mx);
-                const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
-                if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
-                *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * kQG + lane * 4) =
-                    q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
+                    for (int j = 0; j < 4; ++j) v[j] = bf16_to_f32(ag[wave][lane * 4 + j]);
+                    r2d_fwht_wave<128>(v, lane);
+                    float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                    mx = r2d_wave_max(mx);
+                    const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                    if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
+                    *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * 128 + lane * 4) =
+                        q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
+                } else {
+                    /* group=256: two 128-wide FWHT blocks sharing one 256-wide absmax scale */
+                    float v0[4], v1[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v0[j] = bf16_to_f32(ag[wave][lane * 4 + j]);
+                        v1[j] = bf16_to_f32(ag[wave][128 + lane * 4 + j]);
+                    }
+                    r2d_fwht_wave<128>(v0, lane);
+                    r2d_fwht_wave<128>(v1, lane);
+                    float mx0 = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
+                    float mx1 = fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3])));
+                    float mx = r2d_wave_max(fmaxf(mx0, mx1));
+                    const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                    if (lane == 0) sc[t * m.sr + head] = s;
+                    const float inv_s = 1.0f / s;
+                    signed char* const base = q + t * m.qr + (long)head * kVd;
+                    *(uint32_t*)(base + lane * 4) = q8_pack4<true>(v0[0], v0[1], v0[2], v0[3], inv_s);
+                    *(uint32_t*)(base + 128 + lane * 4) = q8_pack4<true>(v1[0], v1[1], v1[2], v1[3], inv_s);
+                }
             }
         }
     }
 }
 
-template <int MB, typename CH>
+template <int MB, typename CH, int QG = 128>
 __global__ __launch_bounds__(kQThreads) void kv_expand_gate_quant(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, const uint16_t* __restrict__ g,
     signed char* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y, KvQuantMeta m) {
-    kvq_body<MB, CH>(x, w, g, q, sc, y, m);
+    kvq_body<MB, CH, QG>(x, w, g, q, sc, y, m);
     if constexpr (CH::on) r2d_chain_done();
 }
 
@@ -869,12 +892,13 @@ extern "C" int r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
         sc->dtype != RAD_F32 || (y && y->dtype != RAD_BF16))
         return R2D_NO(RAD_E_DTYPE);
     const long h = r2d_geti_or(a, "heads", 0);
+    const long grp = r2d_geti_or(a, "group", kQG);
     if (h < 1 || h > 64 || r2d_geti_or(a, "k_dim", 0) != kKd || r2d_geti_or(a, "v_dim", 0) != kVd ||
-        r2d_geti_or(a, "latent_dim", 0) != kLatent || r2d_geti_or(a, "group", kQG) != kQG)
+        r2d_geti_or(a, "latent_dim", 0) != kLatent || (grp != 128 && grp != 256))
         return R2D_NO(RAD_E_SHAPE);
     long long M = 0, Mg = 0, Mq = 0, Ms = 0, My = 0;
     const long long xr = r2d_rows_pitch(x, h * kLatent, &M), gr = r2d_rows_pitch(g, h * kVd, &Mg),
-                    qr = r2d_rows_pitch(q, h * kVd, &Mq), sr = r2d_rows_pitch(sc, h * kVd / kQG, &Ms),
+                    qr = r2d_rows_pitch(q, h * kVd, &Mq), sr = r2d_rows_pitch(sc, h * kVd / grp, &Ms),
                     yr = y ? r2d_rows_pitch(y, h * kVd, &My) : 0;
     if (xr < 0 || gr < 0 || qr < 0 || sr < 0 || yr < 0) return R2D_NO(RAD_E_STRIDE);
     if (M < 1 || M > 65535 || Mg != M || Mq != M || Ms != M || (y && My != M)) return R2D_NO(RAD_E_SHAPE);
@@ -894,25 +918,29 @@ extern "C" int r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
                          (int)h };
     /* At prefill heights (M > 64), MB=4 shares kv_b across 64 tokens per block (4x less
      * weight HBM traffic) while reusing the same 36 KiB LDS across token tiles. */
+    const unsigned gx = (unsigned)(kVd / grp);
     if (M > 64) {
         const unsigned zt4 = (unsigned)((M + 63) / 64);
-        const dim3 grid4(kVd / kQG, r2d_cliff_rows((unsigned)h, (unsigned)(kVd / kQG) * zt4,
-                                                   (unsigned)(kQThreads / 32)), zt4);
-        return R2D_EMIT(s, (kv_expand_gate_quant<4, R2dUnchained>), grid4, dim3(kQThreads), 0,
+        const dim3 grid4(gx, r2d_cliff_rows((unsigned)h, gx * zt4, (unsigned)(kQThreads / 32)), zt4);
+        if (grp == 256)
+            return R2D_EMIT(s, (kv_expand_gate_quant<4, R2dUnchained, 256>), grid4, dim3(kQThreads), 0,
+                            xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m);
+        return R2D_EMIT(s, (kv_expand_gate_quant<4, R2dUnchained, 128>), grid4, dim3(kQThreads), 0,
                         xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m);
     }
     const unsigned zt = (unsigned)((M + 15) / 16);
-    /* The heads axis stepped past the full-card cliff (r2d_cliff_rows): at 32 heads one token
-     * tile is 2048 wavefronts (two tiles at M = 32), a count measured here at
-     * 1.09-1.26x at 32 heads and 1.01-1.06x at 64 (0.975x at M = 16, the one exception), and
-     * the extra head's workgroup returns at once. */
-    const dim3 grid(kVd / kQG, r2d_cliff_rows((unsigned)h, (unsigned)(kVd / kQG) * zt,
-                                              (unsigned)(kQThreads / 32)), zt);
-    if (r2d_geti_or(a, "chain", 0) != 0 && M <= 64)
-        return R2D_EMIT(s, (kv_expand_gate_quant<1, r4dchain>), grid, dim3(kQThreads), 0, xp, wp, gp,
-                        (signed char*)q->data, (float*)sc->data, yp, m);
-    return R2D_EMIT(s, (kv_expand_gate_quant<1, R2dUnchained>), grid, dim3(kQThreads), 0, xp, wp, gp,
-                    (signed char*)q->data, (float*)sc->data, yp, m);
+    const dim3 grid(gx, r2d_cliff_rows((unsigned)h, gx * zt, (unsigned)(kQThreads / 32)), zt);
+    const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (grp == 256) {
+        return ch ? R2D_EMIT(s, (kv_expand_gate_quant<1, r4dchain, 256>), grid, dim3(kQThreads), 0,
+                             xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m)
+                  : R2D_EMIT(s, (kv_expand_gate_quant<1, R2dUnchained, 256>), grid, dim3(kQThreads), 0,
+                             xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m);
+    }
+    return ch ? R2D_EMIT(s, (kv_expand_gate_quant<1, r4dchain, 128>), grid, dim3(kQThreads), 0,
+                         xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m)
+              : R2D_EMIT(s, (kv_expand_gate_quant<1, R2dUnchained, 128>), grid, dim3(kQThreads), 0,
+                         xp, wp, gp, (signed char*)q->data, (float*)sc->data, yp, m);
 }
 
 extern "C" int r2d_rad_mla_kv_split(const RadArgs* a, RadStream s) {
