@@ -1,9 +1,9 @@
 /* Inkling 2's attn_paged_rel on the card: libr4d's rows (r4d_attn_rel.hip, reached through the
- * plugin's own launch entries) against libref's launch of the same op, on the cases of
- * tests/r4d_emu/test_rel.cpp plus a ragged prefill of three thousand rows. Both plugins are
- * dlopen'd and each row is found by its name in the plugin's kernel table, so the device answer is
- * the one the engine would reach. Build with hipcc, pass libr4d.so and libref.so; exits 77 when no
- * card is visible. */
+ * plugin's own launch entries), or libhalo's or libgfx1030's, against libref's launch of the same
+ * op, on the cases of tests/r4d_emu/test_rel.cpp plus a ragged prefill of three thousand rows. Both
+ * plugins are dlopen'd and each row is found by its name in the plugin's kernel table, so the device
+ * answer is the one the engine would reach. Build with hipcc, pass the plugin under test (libr4d.so,
+ * libhalo.so or libgfx1030.so), libref.so and its prefix; exits 77 when no card is visible. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "device_test_util.h"
@@ -45,6 +45,7 @@ struct Case {
     int dr = 16;          /* d_rel: 16 takes the kernels' WMMA bias, other widths the scalar one */
     int want_splits_halo = -2;  /* libhalo's count where its split rule differs; -2: want_splits */
     int q_bound = 0;      /* frozen band ceiling for ragged Q, if different from live */
+    int want_splits_r2d = -2;   /* libgfx1030's count where its split rule differs; -2: want_splits */
 };
 
 /* Every operand of one case on the host: the same values feed both plugins. */
@@ -196,13 +197,13 @@ double rel_l2(const std::vector<uint16_t>& ref, const std::vector<uint16_t>& got
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s libr4d.so libref.so [prefix [--no-packed]]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s plugin.so libref.so [r4d|halo|r2d [--no-packed]]\n", argv[0]);
         return 2;
     }
-    /* The scratch hook's and split counter's prefix: `halo` for libhalo. --no-packed names a
-     * library whose verify takes the decode kernel (a port without the packed WMMA verify): the
-     * packed-verify cases still run against libref, but their split counts are the packed
-     * kernel's and are not checked. */
+    /* The scratch hook's and split counter's prefix: `halo` for libhalo, `r2d` for libgfx1030.
+     * --no-packed names a library whose verify takes the decode kernel (a port without the packed
+     * WMMA verify): the packed-verify cases still run against libref, but their split counts are
+     * the packed kernel's and are not checked. */
     const std::string pfx = argc > 3 ? argv[3] : "r4d";
     const bool no_packed = argc > 4 && std::strcmp(argv[4], "--no-packed") == 0;
     if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
@@ -219,16 +220,17 @@ int main(int argc, char** argv) {
         { "decode 1500 keys, gqa 8, window 1024", { 1 }, { 1500 }, 1, 8, 1024, E },
         { "decode x2 (1500, 90), gqa 1, 2 kv heads", { 1, 1 }, { 1500, 90 }, 2, 1, 1024, E },
         { "verify 4 and 8 rows, gqa 4, full", { 4, 8 }, { 300, 1500 }, 1, 4, 0, E },
-        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 0, E },
-        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, window 1024", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 1024, E },
+        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* WMMA prefill */ 0 },
+        { "ragged prefill 1500, 1000, 500 rows (2000 keys), gqa 2, window 1024", { 1500, 1000, 500 }, { 2000, 1100, 700 }, 1, 2, 1024, E, false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* WMMA prefill */ 0 },
         { "int8 cache, gqa 3, full", { 2, 1 }, { 900, 500 }, 1, 3, 0, E, true },
         /* Prefill (the WMMA kernel where a library has one) at the int8 cache, and at widths of
          * r that take the scalar bias rather than the d_rel 16 WMMA one. */
-        { "ragged prefill 700, 300 rows, int8 cache, gqa 3, full", { 700, 300 }, { 900, 400 }, 1, 3, 0, E, true },
+        { "ragged prefill 700, 300 rows, int8 cache, gqa 3, full", { 700, 300 }, { 900, 400 }, 1, 3, 0, E, true, true,
+          0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* WMMA prefill */ 0 },
         { "ragged prefill 1500, 1000, 500 rows, d_rel 32, gqa 2, full", { 1500, 1000, 500 }, { 2000, 1100, 700 },
-          1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 32 },
+          1, 2, 0, E, false, true, 0, 0, 0, 0, 0, -1, false, 32, -2, 0, /* WMMA prefill */ 0 },
         { "ragged prefill 600, 300 rows, d_rel 8, int8 cache, gqa 3, window 1024", { 600, 300 }, { 900, 500 },
-          1, 3, 1024, E, true, true, 0, 0, 0, 0, 0, -1, false, 8 },
+          1, 3, 1024, E, true, true, 0, 0, 0, 0, 0, -1, false, 8, -2, 0, /* WMMA prefill */ 0 },
         { "r as a column slice of a wider row, gqa 3", { 3 }, { 700 }, 1, 3, 0, E, false, true, 5 },
         { "sink far above the scores, gqa 2", { 1, 1 }, { 300, 40 }, 1, 2, 0, E, false, true, 0, 1 },
         /* The model bound is 262144. The split must follow the live bound, and a 10000-key
@@ -245,7 +247,8 @@ int main(int argc, char** argv) {
          * are rows * kv heads * gqa slots, which bounds the splits (21 here), and the last keys
          * carry the bias. */
         { "packed verify 8 rows, 10000 keys, 8 kv heads, gqa 3, split", { 8 }, { 10000 }, 8, 3, 0, E,
-          false, true, 0, 0, 10000, 262144, 32, 21, true, 16, 39 },
+          false, true, 0, 0, 10000, 262144, 32, 21, true, 16, 39, 0,
+          /* libgfx1030, as libhalo: 625 key tiles / 16 */ 39 },
         { "packed verify int8, 4 and 7 rows, window 1024, split", { 4, 7 }, { 3000, 2500 }, 2, 3,
           1024, E, true, true, 0, 0, 3000, 262144, 32, 4, true },
         { "packed verify 5 rows, gqa 8 (three waves), split", { 5 }, { 4000 }, 1, 8, 0, E,
@@ -256,10 +259,13 @@ int main(int argc, char** argv) {
         /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
         { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
-          true, true, 0, 0, 45000, 262144, 32, 4, true },
+          true, true, 0, 0, 45000, 262144, 32, 4, true, 16, -2, 0,
+          /* libgfx1030's rel_verify_splits: 2048 x 8 parts over 64 rows x 8 heads x 3 */ 10 },
         { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
-          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8 },
+          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8,
+          /* libgfx1030 has no compact band and reads no RADIANCE_REL_VARIANT: its
+           * rel_verify_splits stops at 32 WGPs' fill over 64 blocks, 16 */ 16 },
         /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
          * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
          * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
@@ -285,6 +291,27 @@ int main(int argc, char** argv) {
           true, false, 0, 0, 40001, 262144, 32, -1, true },
         { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
           true, true, 0, 0, 50000, 262144, 32, -1, true, 16, -1, 8 },
+        /* libgfx1030's WMMA prefill guard (qmax >= 32 and at least 16 rows a sequence): its route
+         * reports no split (0), every other route at least one (1 here: no scratch), so a guard
+         * moved either way turns one of these red. Appended last, so the cases above keep their
+         * random operands. */
+        { "prefill guard: 32 rows, one sequence (WMMA prefill)", { 32 }, { 100 }, 1, 1, 0, E,
+          false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* libgfx1030 */ 0 },
+        { "prefill guard: 31 rows, one sequence (below qmax 32)", { 31 }, { 100 }, 1, 1, 0, E,
+          false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* libgfx1030 */ 1 },
+        { "prefill guard: 32, 1, 1 rows (34 rows under 16 a sequence)", { 32, 1, 1 }, { 100, 50, 50 }, 1, 1, 0, E,
+          false, true, 0, 0, 0, 0, 0, -1, false, 16, -2, 0, /* libgfx1030 */ 1 },
+        /* The other cache type at each block size, and an int8 verify on the scalar bias: the K
+         * staging loop's trip count follows the cache type and the block's thread count. At 8 KV
+         * heads over 20000 keys libgfx1030's packed split (rel_verify_splits) differs from its decode
+         * kernel's (13, 6 and 11), so a case that left the packed kernel would fail. Appended last, so
+         * the cases above keep their random operands. */
+        { "packed verify int8, 5 rows, gqa 8 (40 columns), split", { 5 }, { 20000 }, 8, 8, 0, E,
+          true, true, 0, 0, 20000, 262144, 32, -1, true, 16, -2, 0, /* 2048 x 8 / 320 slots */ 51 },
+        { "packed verify bf16, 12 rows, gqa 8 (96 columns), split", { 12 }, { 20000 }, 8, 8, 0, E,
+          false, true, 0, 0, 20000, 262144, 32, -1, true, 16, -2, 0, /* 2048 x 8 / 768 slots */ 21 },
+        { "packed verify int8, 6 rows, d_rel 8, gqa 3, split", { 6 }, { 20000 }, 8, 3, 0, E,
+          true, true, 0, 0, 20000, 262144, 32, -1, true, 8, -2, 0, /* 1250 tiles / 16 */ 78 },
     };
 
     int fails = 0;
@@ -330,7 +357,9 @@ int main(int argc, char** argv) {
         const bool packed_case = std::strncmp(c.name, "packed", 6) == 0;
         /* libhalo's packed verify runs smaller blocks and so more splits (halo_attn_rel.hip,
          * rel_verify_splits): where its count differs the case names it. */
-        const int want = (pfx == "halo" && c.want_splits_halo != -2) ? c.want_splits_halo : c.want_splits;
+        const int want = (pfx == "halo" && c.want_splits_halo != -2) ? c.want_splits_halo
+                       : (pfx == "r2d" && c.want_splits_r2d != -2) ? c.want_splits_r2d
+                                                                   : c.want_splits;
         if (want >= 0 && !(no_packed && packed_case)) {
             auto last = r4d.sym<int (*)()>((pfx + "_attn_rel_last_splits").c_str());
             splits = last ? last() : -1;
