@@ -515,15 +515,19 @@ static uint32_t softcap_blocks_per_row(int n) {
 // ref_scale: y = x * s, s a [1] weight broadcast over every element (Gemma's per-layer scalar on
 // the residual stream). Row-wise with a pitch like sigmoid. The scalar is loaded once per block;
 // it is f32 or bf16 (the checkpoint's layer_scalar is bf16), selected by `s_dt`.
+/* CH r4dchain: the chained form (r2d_chain.h); every block waits once and adds once. */
+template <class CH = R2dUnchained>
 __global__ __launch_bounds__(kThreads) void scale_kernel(
     const uint16_t* __restrict__ x, const void* __restrict__ s, uint32_t s_dt,
     uint16_t* __restrict__ y, uint32_t n, uint32_t x_ld, uint32_t y_ld) {
     const uint32_t m = blockIdx.x;
+    if (CH::on) r2d_chain_wait();
     const float sv = (s_dt == RAD_F32) ? ((const float*)s)[0] : bf16_to_f32(((const uint16_t*)s)[0]);
     const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = threadIdx.x; i < n; i += kThreads)
         yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * sv);
+    if (CH::on) r2d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- silu_mul
@@ -563,10 +567,13 @@ __global__ __launch_bounds__(kThreads) void silu_mul_kernel(
 // ref_gelu_mul: y[.., i] = gelu_tanh(gu[.., i]) * gu[.., n + i], gate first as in silu_mul. The tanh
 // GELU (gemma's gelu_pytorch_tanh), not erf, with the same constants as the gemm_nt_bias
 // "gelu_tanh" epilogue so the two agree bit for bit.
+/* CH r4dchain: the chained form (r2d_chain.h); every block waits once and adds once. */
+template <class CH = R2dUnchained>
 __global__ __launch_bounds__(kThreads) void gelu_mul_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
     uint32_t n, uint32_t gu_ld, uint32_t y_ld) {
     const uint32_t m = blockIdx.x;
+    if (CH::on) r2d_chain_wait();
     const uint16_t* __restrict__ gr = gu + (size_t)m * gu_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
@@ -575,6 +582,7 @@ __global__ __launch_bounds__(kThreads) void gelu_mul_kernel(
         const float gelu = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
         yr[i] = f32_to_bf16(gelu * bf16_to_f32(gr[n + i]));
     }
+    if (CH::on) r2d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- rope
@@ -1430,7 +1438,7 @@ extern "C" int r2d_scale_bf16(long x, long s, uint32_t s_dt, long y, int M, int 
     if (s_dt != RAD_F32 && s_dt != RAD_BF16) return -3;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
-    hipLaunchKernelGGL(scale_kernel, dim3((uint32_t)M), dim3(kThreads), 0,
+    hipLaunchKernelGGL((r2d_chain_flag() ? scale_kernel<r4dchain> : scale_kernel<R2dUnchained>), dim3((uint32_t)M), dim3(kThreads), 0,
                        (hipStream_t)stream,
                        (const uint16_t*)x, (const void*)s, s_dt, (uint16_t*)y, (uint32_t)n,
                        (uint32_t)x_ld, (uint32_t)y_ld);
@@ -1466,7 +1474,7 @@ extern "C" int r2d_gelu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y
     if (M <= 0 || n <= 0) return -2;
     if (!gu_ld) gu_ld = 2 * n;
     if (!y_ld) y_ld = n;
-    hipLaunchKernelGGL(gelu_mul_kernel, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,
+    hipLaunchKernelGGL((r2d_chain_flag() ? gelu_mul_kernel<r4dchain> : gelu_mul_kernel<R2dUnchained>), dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,
                        (const uint16_t*)gu, (uint16_t*)y, (uint32_t)n,
                        (uint32_t)gu_ld, (uint32_t)y_ld);
     return hipGetLastError() == hipSuccess ? 0 : -4;
@@ -2395,6 +2403,8 @@ extern "C" int r2d_rad_scale(const RadArgs* a, RadStream s) {
     if (x_ld < 0 || y_ld < 0) return R2D_NO(RAD_E_STRIDE);
     if (M <= 0 || My < M) return R2D_NO(RAD_E_SHAPE);
 
+    /* chained at decode heights where the row resolved with `chain` (r2d_chain.h), on M as silu_mul */
+    R2dChainScope r2d_chs_(r2d_geti_or(a, "chain", 0) != 0 && M <= 64);
     return r2d_scale_bf16(r2d_addr(x), r2d_addr(sc), sc->dtype, r2d_addr(y), (int)M, (int)n,
                           (int)x_ld, (int)y_ld,
                           (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
@@ -2439,6 +2449,8 @@ extern "C" int r2d_rad_gelu_mul(const RadArgs* a, RadStream s) {
     if (y_ld < 0 || gu_ld < 0) return R2D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mg < M) return R2D_NO(RAD_E_SHAPE);
 
+    /* chained at decode heights where the row resolved with `chain` (r2d_chain.h), on M as silu_mul */
+    R2dChainScope r2d_chs_(r2d_geti_or(a, "chain", 0) != 0 && M <= 64);
     const int rc = r2d_gelu_mul_bf16(r2d_addr(gu), r2d_addr(y), (int)M, (int)n, (int)gu_ld, (int)y_ld,
                                      (long)(uintptr_t)s);
     return rc == 0 ? RAD_OK : RAD_E_DEVICE;

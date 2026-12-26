@@ -3,6 +3,7 @@
  * "r4dchain", matching core/device/aql.cpp's ABI contract (abi/rad_abi.h). */
 #pragma once
 #include <hip/hip_runtime.h>
+#include <cstring>
 #include "rad_abi.h"
 
 struct r4dchain     { static constexpr bool on = true; };
@@ -98,3 +99,20 @@ __device__ __forceinline__ void gen_chain_done() {
 
 constexpr long long kGenChainMaxRows = 32;
 inline bool gen_chain_rows_ok(long long rows) { return rows <= kGenChainMaxRows; }
+
+/* Whether this process's device is gfx1030 itself (the V620/6800 class; other gfx103x parts such as gfx1031
+ * and gfx1032 are not included): the decode-height forms below are measured only there (the 1024-thread
+ * sandwich joins, and the chained joins, expert_scale and qk_norm_rope). Every other card keeps the
+ * 256-thread and unchained kernels. Read once per process from the current device, as gen_qsa_select and
+ * gen_kv_resolve read the LDS size, so a process driving cards of different architectures takes the first
+ * one's answer for all of them. */
+inline bool gen_decode_forms_gfx1030() {
+    static const bool on = [] {
+        int dev = 0;
+        hipDeviceProp_t pr{};
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&pr, dev) != hipSuccess) return false;
+        return std::strncmp(pr.gcnArchName, "gfx1030", 7) == 0 &&
+               (pr.gcnArchName[7] == '\0' || pr.gcnArchName[7] == ':');
+    }();
+    return on;
+}

@@ -125,13 +125,17 @@ __device__ __forceinline__ float qk_pos(const void* pos, int pos_f32, size_t i) 
 
 // MODE: 0 neox, 1 gptj, 2 blocks. Positions are [M] for the first two and [C, M] (plane stride
 // `pplane`) for blocks.
-template <int MODE>
+// CH `r4dchain` is the chained form (gen_chain.h), taken at decode heights (at most 64 rows) on gfx1030
+// where the row resolved with `chain`: it waits for the launch in front inside the kernel; no thread
+// returns before the add.
+template <int MODE, class CH = GenUnchained>
 __global__ __launch_bounds__(kQkThreads) void qk_norm_rope_kernel(
     uint16_t* __restrict__ qkv, const void* __restrict__ pos, const void* __restrict__ qw,
     const void* __restrict__ kw, uint32_t head_dim, uint32_t n_head, uint32_t n_head_kv,
     uint32_t rot, int v_norm, float theta, float eps, float rscale, float wadd, uint32_t ld,
     QkBlocks blk, uint32_t pplane, int w_f32, int pos_f32) {
     __shared__ float cs_s[kQkMaxHalf], sn_s[kQkMaxHalf];
+    if constexpr (CH::on) gen_chain_wait();
     const uint32_t m = blockIdx.x;
     const uint32_t n_rope = n_head + n_head_kv;
     const uint32_t n_norm = n_rope + (v_norm ? n_head_kv : 0);
@@ -236,6 +240,7 @@ __global__ __launch_bounds__(kQkThreads) void qk_norm_rope_kernel(
         for (int j = 0; j < kQkMaxE; ++j)
             if (j < E) h[at(j)] = f32_to_bf16(x[j]);
     }
+    if constexpr (CH::on) gen_chain_done();
 }
 
 // Section modes at any head_dim and section size, which the register layout above cannot hold
@@ -828,7 +833,7 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
                                      int n_head, int n_head_kv, int rot, int mode, int v_norm,
                                      float theta, float eps, float rscale, float wadd, int ld,
                                      const QkBlocks* blk, int pplane, long stream, int w_f32,
-                                     int pos_f32) {
+                                     int pos_f32, int chain) {
     if (!qkv || (rot > 0 && !pos)) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv <= 0 || rot < 0 || rot > head_dim ||
         (rot & 1) || rot / 2 > (int)kQkMaxHalf || head_dim > 32 * kQkMaxE || mode < 0 || mode > 5)
@@ -887,8 +892,12 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
         if (head_dim % 32) any = true;
     }
     if (any) return launch_any((const void*)pos, (uint32_t)rot, b, (uint32_t)pplane, 0, pos_f32);
+    /* the chained form at decode heights on gfx1030, where the row resolved with `chain` */
+    const bool chain_ = chain && M <= 64 && gen_decode_forms_gfx1030();
 #define GEN_QN(MD)                                                                              \
-    hipLaunchKernelGGL(qk_norm_rope_kernel<MD>, dim3((uint32_t)M), dim3(kQkThreads), 0,         \
+    hipLaunchKernelGGL((chain_ ? qk_norm_rope_kernel<MD, r4dchain>                              \
+                                              : qk_norm_rope_kernel<MD, GenUnchained>),         \
+                       dim3((uint32_t)M), dim3(kQkThreads), 0,                                  \
                        (hipStream_t)stream, (uint16_t*)qkv, (const void*)pos, (const void*)qw,  \
                        (const void*)kw, (uint32_t)head_dim, (uint32_t)n_head,                   \
                        (uint32_t)n_head_kv, (uint32_t)rot, v_norm, theta, eps, rscale, wadd,    \
@@ -1340,7 +1349,8 @@ extern "C" int gen_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
                                         (float)gen_getf(a, "scale", 1.0),
                                         (float)gen_getf(a, "wadd", 0.0), (int)ld, &blk,
                                         (int)pplane, (long)(uintptr_t)s,
-                                        w0 && w0->dtype == RAD_F32 ? 1 : 0, pos_f32);
+                                        w0 && w0->dtype == RAD_F32 ? 1 : 0, pos_f32,
+                                        (int)gen_geti_or(a, "chain", 0));
     if (e == -2) return GEN_NO(RAD_E_SHAPE);
     return enc_status(e);
 }

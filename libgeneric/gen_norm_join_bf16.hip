@@ -2,6 +2,7 @@
 #include "gen_common.h"
 #include "gen_fwht.h"
 #include "gen_plugin.h"
+#include "gen_chain.h"
 
 namespace gen_join {
 
@@ -241,6 +242,261 @@ __global__ __launch_bounds__(kThreads) void join_add_scale_kernel(NormArgs A) {
     }
 }
 
+/* ---- Decode heights: the same kernels at 1024 threads a row, byte for byte.
+ * One 256-thread block a row leaves a few-row launch on a few CUs, each thread walking its 12 (or 24) elements
+ * through a serial chain of loads. Here 1024 threads load the row and do the per-element math, and the row sums
+ * are taken by threads 0..255 from LDS in exactly the 256-thread kernel's order: thread t adds the squares of
+ * elements t, t + 256, ... one after another (zero past n), then the same 32-lane tree and the same in-order sum
+ * of the 8 wave partials. Every output is the 256-thread kernel's (a max is order-free; the rest is per element).
+ * Taken on gfx1030 only (gen_decode_forms_gfx1030), where they are measured; other cards keep the 256-thread
+ * kernels. gfx1030, Gemma 4 26B-A4B (n = 2816) decode, in-engine rocprofv3: norm_add_norm_route_i8g
+ * 10.9 -> 6.1 us, join_add_scale 11.5 -> 7.3 us a launch. */
+constexpr int kDeep = 1024;
+constexpr int64_t kDeepRows = 64;      /* launches of at most this many rows take the deep kernels */
+
+/* The 256-thread kernel's row sum of v[0..n) (its squares), returned to every thread of the 1024. */
+template <int OPER>
+__device__ __forceinline__ float deep_sum(const float* v, int n, float* red) {
+    const int tid = (int)threadIdx.x;
+    float s = 0.0f;
+    if (tid < kThreads) {
+#pragma unroll
+        for (int k = 0; k < OPER; ++k) {
+            const int i = tid + k * kThreads;
+            const float a = i < n ? v[i] : 0.0f;
+            s += a * a;
+        }
+        s = gen_wave_sum32(s);
+    }
+    __syncthreads();
+    if (tid < kThreads && lane_id() == 0) red[tid >> 5] = s;
+    __syncthreads();
+    float r = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) r += red[w];
+    return r;
+}
+
+/* Two row sums at once, as block_sum2 takes them. */
+template <int OPER>
+__device__ __forceinline__ void deep_sum2(const float* va, const float* vb, int n, float* red, float& ra,
+                                          float& rb) {
+    const int tid = (int)threadIdx.x;
+    float a = 0.0f, b = 0.0f;
+    if (tid < kThreads) {
+#pragma unroll
+        for (int k = 0; k < OPER; ++k) {
+            const int i = tid + k * kThreads;
+            const float x = i < n ? va[i] : 0.0f, y = i < n ? vb[i] : 0.0f;
+            a += x * x;
+            b += y * y;
+        }
+        a = gen_wave_sum32(a);
+        b = gen_wave_sum32(b);
+    }
+    __syncthreads();
+    if (tid < kThreads && lane_id() == 0) { red[tid >> 5] = a; red[kWaves + (tid >> 5)] = b; }
+    __syncthreads();
+    float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) { sa += red[w]; sb += red[kWaves + w]; }
+    ra = sa;
+    rb = sb;
+}
+
+/* norm_add_norm_kernel<OPER, ROUTE> at 1024 threads. */
+/* CH `r4dchain` is the chained form (gen_chain.h): it waits for the launch in front inside the kernel; no
+ * block returns before the completion add. */
+template <int OPER, int ROUTE, class CH>
+__global__ __launch_bounds__(kDeep) void norm_add_norm_deep(NormArgs A) {
+    constexpr int P = OPER * kThreads / kDeep, DW = kDeep / 32;
+    __shared__ float red[kWaves];
+    __shared__ float v[OPER * kThreads];
+    __shared__ float gmax[ROUTE == 1 ? P * DW : 1];
+    __shared__ uint16_t erow[ROUTE == 2 ? OPER * kThreads : 1];
+    const int tid = (int)threadIdx.x, n = A.n;
+    const long long m = (long long)blockIdx.x;
+    if (CH::on) gen_chain_wait();
+    const uint16_t* ar = A.a + m * A.a_ld;
+    uint16_t* xr = A.x + m * A.x_ld;
+    uint16_t* yr = A.y + m * A.y_ld;
+
+    float av[P], xv[P], wa[P], wy[P], wr[ROUTE ? P : 1], we[ROUTE ? P : 1];
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        const int i = tid + k * kDeep;
+        const bool in = i < n;
+        av[k] = in ? bf2f_j(ar[i]) : 0.0f;
+        xv[k] = in ? bf2f_j(xr[i]) : 0.0f;
+        wa[k] = in ? A.w0[i] : 0.0f;
+        wy[k] = in ? A.w1[i] : 0.0f;
+        if constexpr (ROUTE) {
+            wr[k] = in ? A.w2[i] : 0.0f;
+            we[k] = in ? A.w3[i] : 0.0f;
+        }
+        if (in) v[i] = av[k];
+    }
+    __syncthreads();
+    const float sa = norm_factor(deep_sum<OPER>(v, n, red), n, A.eps);
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        const int i = tid + k * kDeep;
+        if (i < n) {
+            const float t = rbf((av[k] * sa) * wa[k]);
+            xv[k] = rbf(xv[k] + t);
+            xr[i] = f2bf_j(xv[k]);
+            v[i] = xv[k];
+        }
+    }
+    __syncthreads();
+    const float sx = norm_factor(deep_sum<OPER>(v, n, red), n, A.eps);
+    uint16_t* rr = ROUTE ? A.rt + m * A.rt_ld : nullptr;
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        const int i = tid + k * kDeep;
+        if (i < n) {
+            yr[i] = f2bf_j((xv[k] * sx) * wy[k]);
+            if constexpr (ROUTE) {
+                rr[i] = f2bf_j(((xv[k] * sx) * wr[k]) * A.mult);
+                const uint16_t he = f2bf_j((xv[k] * sx) * we[k]);
+                av[k] = bf2f_j(he);
+                if constexpr (ROUTE == 2) erow[i] = he;
+            }
+        } else if constexpr (ROUTE) {
+            av[k] = 0.0f;
+        }
+    }
+    if constexpr (ROUTE == 2) {
+        __syncthreads();
+        q8_row_had_i8g<kDeep>(erow, (signed char*)(A.q + m * A.q_ld), A.qs + m * A.qs_ld,
+                              (uint32_t)n);
+    }
+    if constexpr (ROUTE == 1) {
+        const int wave = tid >> 5, half = tid >> 7;
+#pragma unroll
+        for (int k = 0; k < P; ++k) {
+            const float mx = gen_wave_max32(fabsf(av[k]));
+            if (lane_id() == 0) gmax[k * DW + wave] = mx;
+        }
+        __syncthreads();
+        uint8_t* qr = A.q + m * A.q_ld;
+        float* sr = A.qs + m * A.qs_ld;
+#pragma unroll
+        for (int k = 0; k < P; ++k) {
+            const int i = tid + k * kDeep;
+            if (i >= n) continue;
+            const float* g = gmax + k * DW + 4 * half;
+            const float am = fmaxf(fmaxf(g[0], g[1]), fmaxf(g[2], g[3]));
+            const float sc = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+            const float inv = 1.0f / sc;
+            const float q = fminf(fmaxf(av[k] * inv, -448.0f), 448.0f);
+            qr[i] = (uint8_t)gen_f32_to_e4m3(q);
+            if ((tid & 127) == 0) sr[i >> 7] = sc;
+        }
+    }
+    if (CH::on) gen_chain_done();
+}
+
+/* join_add_scale_kernel<OPER, NEXT> at 1024 threads. */
+template <int OPER, bool NEXT, class CH>
+__global__ __launch_bounds__(kDeep) void join_add_scale_deep(NormArgs A) {
+    constexpr int P = OPER * kThreads / kDeep;
+    __shared__ float red[2 * kWaves];
+    __shared__ float v[OPER * kThreads];
+    __shared__ float u[OPER * kThreads];
+    const int tid = (int)threadIdx.x, n = A.n;
+    const long long m = (long long)blockIdx.x;
+    if (CH::on) gen_chain_wait();
+    const uint16_t* dr = A.d + m * A.d_ld;
+    const uint16_t* rr = A.r + m * A.r_ld;
+    uint16_t* xr = A.x + m * A.x_ld;
+
+    float dv[P], rv[P], xo[P], wd[P], wr[P], wj[P], wn[NEXT ? P : 1];
+    const float sc = bf2f_j(*A.s);
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        const int i = tid + k * kDeep;
+        const bool in = i < n;
+        dv[k] = in ? bf2f_j(dr[i]) : 0.0f;
+        rv[k] = in ? bf2f_j(rr[i]) : 0.0f;
+        xo[k] = in ? bf2f_j(xr[i]) : 0.0f;
+        wd[k] = in ? A.w0[i] : 0.0f;
+        wr[k] = in ? A.w1[i] : 0.0f;
+        wj[k] = in ? A.w2[i] : 0.0f;
+        if constexpr (NEXT) wn[k] = in ? A.w3[i] : 0.0f;
+        if (in) { v[i] = dv[k]; u[i] = rv[k]; }
+    }
+    __syncthreads();
+    float sd2, sr2;
+    deep_sum2<OPER>(v, u, n, red, sd2, sr2);
+    const float sd = norm_factor(sd2, n, A.eps);
+    const float sr = norm_factor(sr2, n, A.eps);
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        const int i = tid + k * kDeep;
+        if (i < n) {
+            const float a = rbf((dv[k] * sd) * wd[k]);
+            const float b = rbf((rv[k] * sr) * wr[k]);
+            dv[k] = rbf(a + b);
+            v[i] = dv[k];
+        }
+    }
+    __syncthreads();
+    const float sj = norm_factor(deep_sum<OPER>(v, n, red), n, A.eps);
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < P; ++k) {
+        const int i = tid + k * kDeep;
+        if (i < n) {
+            const float j = rbf((dv[k] * sj) * wj[k]);
+            const float x1 = rbf(xo[k] + j);
+            const uint16_t xn = f2bf_j(x1 * sc);
+            xr[i] = xn;
+            rv[k] = bf2f_j(xn);
+            v[i] = rv[k];
+        }
+    }
+    if (NEXT) {
+        __syncthreads();
+        const float sn = norm_factor(deep_sum<OPER>(v, n, red), n, A.eps);
+        uint16_t* yr = A.y + m * A.y_ld;
+#pragma unroll
+        for (int k = 0; k < P; ++k) {
+            const int i = tid + k * kDeep;
+            if (i < n) yr[i] = f2bf_j((rv[k] * sn) * wn[k]);
+        }
+    }
+    if (CH::on) gen_chain_done();
+}
+
+/* Launch the 256-thread KERN<PER, X>, or at decode heights its 1024-thread twin DEEP<PER, X>; PER is the
+ * smallest of 12 and kMaxPer that holds n, so both read the same element order. */
+#define JOIN_LAUNCH(KERN, DEEP, X, M, n, CHAIN, stream, P)                                        \
+    do {                                                                                          \
+        const bool narrow_ = (n) <= (int64_t)kThreads * 12;                                       \
+        const bool deep_ = (M) <= kDeepRows && gen_decode_forms_gfx1030();                        \
+        if (deep_ && narrow_ && (CHAIN))                                                          \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),       \
+                        (hipStream_t)(stream), P);                                                \
+        else if (deep_ && narrow_)                                                                \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<12, X, GenUnchained>), dim3((unsigned)(M)), dim3(kDeep),   \
+                        (hipStream_t)(stream), P);                                                \
+        else if (deep_ && (CHAIN))                                                                \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X, r4dchain>), dim3((unsigned)(M)), dim3(kDeep),  \
+                        (hipStream_t)(stream), P);                                                \
+        else if (deep_)                                                                           \
+            GEN_KLAUNCH(GEN_KNAME(DEEP<kMaxPer, X, GenUnchained>), dim3((unsigned)(M)),           \
+                        dim3(kDeep), (hipStream_t)(stream), P);                                   \
+        else if (narrow_)                                                                         \
+            GEN_KLAUNCH(GEN_KNAME(KERN<12, X>), dim3((unsigned)(M)), dim3(kThreads),              \
+                        (hipStream_t)(stream), P);                                                \
+        else                                                                                      \
+            GEN_KLAUNCH(GEN_KNAME(KERN<kMaxPer, X>), dim3((unsigned)(M)), dim3(kThreads),         \
+                        (hipStream_t)(stream), P);                                                \
+    } while (0)
+
 static bool rows_as(const RadTensor* t, uint32_t dt, int64_t n, int64_t* rows, int64_t* ld) {
     if (!t || t->dtype != dt || t->rank < 1) return false;
     if (rad_tensor_lastdim(t) != n || (t->stride[t->rank - 1] != 1)) return false;
@@ -289,12 +545,8 @@ int gen_rad_norm_add_norm_bf16(const RadArgs* a, RadStream stream) {
     P.y = (uint16_t*)Y->data;        P.y_ld = ly;
     P.w0 = (const float*)Wa->data;   P.w1 = (const float*)Wy->data;
     P.n = (int)n; P.eps = eps;
-    if (n <= (int64_t)kThreads * 12)
-        GEN_KLAUNCH(GEN_KNAME(norm_add_norm_kernel<12, 0>), dim3((unsigned)M), dim3(kThreads),
-                    (hipStream_t)stream, P);
-    else
-        GEN_KLAUNCH(GEN_KNAME(norm_add_norm_kernel<kMaxPer, 0>), dim3((unsigned)M),
-                    dim3(kThreads), (hipStream_t)stream, P);
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
+    JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 0, M, n, chain, stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -333,19 +585,11 @@ static int norm_add_norm_route(const RadArgs* a, RadStream stream, bool i8) {
     P.w2 = (const float*)Wr->data;   P.w3 = (const float*)We->data;
     P.mult = (float)rad_args_getf_or(a, "mult", 1.0);
     P.n = (int)n; P.eps = eps;
-    const bool narrow = n <= (int64_t)kThreads * 12;
-    if (narrow && i8)
-        GEN_KLAUNCH(GEN_KNAME(norm_add_norm_kernel<12, 2>), dim3((unsigned)M), dim3(kThreads),
-                    (hipStream_t)stream, P);
-    else if (narrow)
-        GEN_KLAUNCH(GEN_KNAME(norm_add_norm_kernel<12, 1>), dim3((unsigned)M), dim3(kThreads),
-                    (hipStream_t)stream, P);
-    else if (i8)
-        GEN_KLAUNCH(GEN_KNAME(norm_add_norm_kernel<kMaxPer, 2>), dim3((unsigned)M),
-                    dim3(kThreads), (hipStream_t)stream, P);
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
+    if (i8)
+        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 2, M, n, chain, stream, P);
     else
-        GEN_KLAUNCH(GEN_KNAME(norm_add_norm_kernel<kMaxPer, 1>), dim3((unsigned)M),
-                    dim3(kThreads), (hipStream_t)stream, P);
+        JOIN_LAUNCH(norm_add_norm_kernel, norm_add_norm_deep, 1, M, n, chain, stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -389,19 +633,11 @@ int gen_rad_join_add_scale_bf16(const RadArgs* a, RadStream stream) {
     P.s = (const uint16_t*)Sc->data;
     if (Y) { P.w3 = (const float*)Wn->data; P.y = (uint16_t*)Y->data; P.y_ld = ly; }
     P.n = (int)n; P.eps = eps;
-    const bool narrow = n <= (int64_t)kThreads * 12;
-    if (narrow && Y)
-        GEN_KLAUNCH(GEN_KNAME(join_add_scale_kernel<12, true>), dim3((unsigned)M), dim3(kThreads),
-                    (hipStream_t)stream, P);
-    else if (narrow)
-        GEN_KLAUNCH(GEN_KNAME(join_add_scale_kernel<12, false>), dim3((unsigned)M), dim3(kThreads),
-                    (hipStream_t)stream, P);
-    else if (Y)
-        GEN_KLAUNCH(GEN_KNAME(join_add_scale_kernel<kMaxPer, true>), dim3((unsigned)M),
-                    dim3(kThreads), (hipStream_t)stream, P);
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;   /* the row resolved chained */
+    if (Y)
+        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, true, M, n, chain, stream, P);
     else
-        GEN_KLAUNCH(GEN_KNAME(join_add_scale_kernel<kMaxPer, false>), dim3((unsigned)M),
-                    dim3(kThreads), (hipStream_t)stream, P);
+        JOIN_LAUNCH(join_add_scale_kernel, join_add_scale_deep, false, M, n, chain, stream, P);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
