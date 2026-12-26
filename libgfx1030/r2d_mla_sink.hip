@@ -1158,7 +1158,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r2d_geti_or(a, "heads", 0), bs = r2d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r2d_geti_or(a, "window", 0);
     const float scale = (float)r2d_getf(a, "scale", 0);
-    const long stable = r2d_geti_or(a, "stable", 0), kb = r2d_geti_or(a, "kb", q.shape[0] <= 64 ? 1 : 2);
+    const long stable = r2d_geti_or(a, "stable", 0), kb = r2d_geti_or(a, "kb", 1);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
