@@ -76,7 +76,7 @@ struct KvProjectMeta {
 };
 
 __device__ __forceinline__ v8f kvp_wmma(v8s a, v8s b, v8f c) {
-    return r2d_wmma_bf16_gfx12_emu(a, b, c);
+    return r2d_wmma_f16_gfx12_emu(a, b, c);
 }
 /* gate_mul's sigmoid (r2d_ihc_bf16.hip ihc_sigmoid), for the fused store */
 __device__ __forceinline__ float kvp_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -93,6 +93,10 @@ __device__ __forceinline__ v8s kvp_ld8(const uint16_t* p) {
         return v;
     }
 }
+template <bool VEC>
+__device__ __forceinline__ v8s kvp_ld8_f16(const uint16_t* p) {
+    return _hy4_frag_bf16_to_f16(kvp_ld8<VEC>(p));
+}
 
 /* The weight's fragment for output columns [o0, o0 + 16) at contraction step k0. `wb` is the
  * head's first row of the block read (its key rows for absorb, its value rows for expand). */
@@ -102,17 +106,17 @@ __device__ __forceinline__ v8s kvp_wfrag(const uint16_t* wb, long wp, int o0, in
         /* A[col][c] = Wk[c][col]: lane l names row c = k0 + 8 (l / 16) + l % 8 at columns
          * o0 + 8 ((l / 8) % 2), and receives column o0 + l % 16 across its group's eight rows */
         if constexpr (VEC) {
-            return load_tr_b128(wb + (long)(k0 + 8 * (lane >> 4) + (lane & 7)) * wp + o0 +
-                                8 * ((lane >> 3) & 1));
+            return _hy4_frag_bf16_to_f16(load_tr_b128(wb + (long)(k0 + 8 * (lane >> 4) + (lane & 7)) * wp + o0 +
+                                8 * ((lane >> 3) & 1)));
         } else {
             const uint16_t* p = wb + (long)(k0 + 8 * (lane >> 4)) * wp + o0 + (lane & 15);
             v8s v;
 #pragma unroll
             for (int e = 0; e < 8; ++e) v[e] = (short)p[(long)e * wp];
-            return v;
+            return _hy4_frag_bf16_to_f16(v);
         }
     } else {
-        return kvp_ld8<VEC>(wb + (long)(o0 + (lane & 15)) * wp + k0 + 8 * (lane >> 4));
+        return kvp_ld8_f16<VEC>(wb + (long)(o0 + (lane & 15)) * wp + k0 + 8 * (lane >> 4));
     }
 }
 
@@ -174,7 +178,7 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
 #pragma unroll
             for (int n = 0; n < NC; ++n) a[q][n] = kvp_wfrag<ABSORB, VEC>(wb, m.wp, o0 + 16 * n, k0, lane);
 #pragma unroll
-            for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8<VEC>(xp[r] + k0);
+            for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8_f16<VEC>(xp[r] + k0);
         }
     };
     /* The quarter's weight fragments (the `load`'s a half) and token fragments (its b half) on
@@ -192,7 +196,7 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
         for (int q = 0; q < KC; ++q) {
             const int k0 = 16 * (c * KC + q);
 #pragma unroll
-            for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8<VEC>(xp[r] + k0);
+            for (int r = 0; r < MB; ++r) b[q][r] = kvp_ld8_f16<VEC>(xp[r] + k0);
         }
     };
     auto step = [&](const v8s (&a)[KC][NC], const v8s (&b)[KC][MB]) {
@@ -399,7 +403,7 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
     for (int i = 0; i < 8; ++i) {
         const int idx = (int)threadIdx.x + kXsThreads * i, t = idx >> 6, c = idx & 63;
         const int tg = min(t0 + t, m.rows - 1);
-        xs[c >> 4][t][(c & 15) ^ (t & 15)] = *(const v8s*)(x + (long)tg * m.xr + (long)head * m.xh + 8 * c);
+        xs[c >> 4][t][(c & 15) ^ (t & 15)] = _hy4_frag_bf16_to_f16(*(const v8s*)(x + (long)tg * m.xr + (long)head * m.xh + 8 * c));
     }
     __syncthreads();
     xload(b0, 0);
@@ -515,7 +519,7 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
             const int k0 = 16 * (c * KC + qq);
             a[qq] = kvp_wfrag<false, true>(wb, m.wp, o0, k0, lane);
 #pragma unroll
-            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
+            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8_f16<true>(xp[r] + k0);
         }
     };
     /* kvp_body's wload / xload, over one column tile a wave: the weight's fragments of the first
@@ -532,7 +536,7 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
         for (int qq = 0; qq < KC; ++qq) {
             const int k0 = 16 * (c * KC + qq);
 #pragma unroll
-            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8<true>(xp[r] + k0);
+            for (int r = 0; r < MB; ++r) b[qq][r] = kvp_ld8_f16<true>(xp[r] + k0);
         }
     };
     auto step = [&](const v8s (&a)[KC], const v8s (&b)[KC][MB]) {

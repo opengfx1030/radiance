@@ -371,6 +371,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
         }
         query[8] = u.f;
     }
+#pragma unroll
+    for (int s = 0; s < 9; ++s) query[s] = _hy4_frag_bf16_to_f16(query[s]);
     const int* const table = pro.table;
     /* The cache offset of each token of a chunk, or -1 where nothing is visible, read from the
      * table two chunks ahead by sixteen lanes and passed through LDS, so a key load never waits
@@ -438,14 +440,14 @@ __device__ __forceinline__ void mla_sink_rows_body(
                     uint4 lo, hi;
                     r2d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
                     uint16_t* const dst = keys[slot] + token * kPitch + piece * 16;
-                    *(uint4*)dst = lo;
-                    *(uint4*)(dst + 8) = hi;
+                    *(uint4*)dst = _hy4_bf16x8_to_f16x8(lo);
+                    *(uint4*)(dst + 8) = _hy4_bf16x8_to_f16x8(hi);
                 } else if (piece > D / 16) {
-                    /* The rope columns, 16 bytes a piece: copied as they arrived. */
-                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = staged[j];
+                    /* The rope columns, 16 bytes a piece: converted to f16 for 2x dot2. */
+                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = _hy4_bf16x8_to_f16x8(staged[j]);
                 }
             } else {
-                *(uint4*)(keys[slot] + token * kPitch + piece * 8) = staged[j];
+                *(uint4*)(keys[slot] + token * kPitch + piece * 8) = _hy4_bf16x8_to_f16x8(staged[j]);
             }
             if (!piece) visible[b][token] = (int)(staged_ok >> j & 1u);
         }
@@ -533,8 +535,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
         v8f dot = { 0 };
 #pragma unroll
         for (int s = 0; s < 8; ++s)
-            dot = mma(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
-        dot = mma(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
+            dot = r2d_wmma_f16_gfx12_emu(frag(tile, kPitch, 0, quarter * 128 + s * 16, lane), query[s], dot);
+        dot = r2d_wmma_f16_gfx12_emu(frag(tile, kPitch, 0, D + quarter * 16, lane), query[8], dot);
         *(v8f*)&partial[wave][lane * 8] = dot;
         __syncthreads();
         v8f score = *(const v8f*)&partial[group * 4][lane * 8];
@@ -576,11 +578,17 @@ __device__ __forceinline__ void mla_sink_rows_body(
             p_bhi[i]     = tok_lo1;
             p_bhi[i + 4] = tok_hi1;
         }
+        uint32_t p_blo_u[4], p_bhi_u[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            p_blo_u[j] = _hy4_f32x2_to_f16x2(p_blo[2 * j], p_blo[2 * j + 1]);
+            p_bhi_u[j] = _hy4_f32x2_to_f16x2(p_bhi[2 * j], p_bhi[2 * j + 1]);
+        }
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
             const auto v = fragT(tile, kPitch, quarter * 128 + mt * 16, 0, lane);
             value[mt] *= alpha;
-            value[mt] = r2d_wmma_bf16_f32_gfx12_emu(v, p_blo, p_bhi, value[mt]);
+            value[mt] = r2d_wmma_f16_bpacked_gfx12_emu(v, p_blo_u, p_bhi_u, value[mt]);
         }
         if (more) {
             /* One buffer: every wave's reads of the chunk are done before it is overwritten. */

@@ -156,6 +156,119 @@ __global__ void __launch_bounds__(256) gemm_nt_f32_tiled_kernel(const uint16_t* 
     }
 }
 
+
+/* Decode-height 8x8 tile (M=4..8, N>=8): 2 waves (64 threads), BK=64.
+ * Doubles CU occupancy vs 16x16 (64 WGs vs 32 WGs for N=512), eliminates 50% dead waves at M=8,
+ * uses half the LDS, and preserves the exact k = lane, lane+32, ... fmaf order (bit-identical). */
+template <bool W_BF16>
+__global__ void __launch_bounds__(64) gemm_nt_f32_decode8x8_kernel(const uint16_t* __restrict__ x,
+                                                                   const void* __restrict__ w,
+                                                                   float* __restrict__ y,
+                                                                   int M, int N, int K,
+                                                                   long ldx, long ldw, long ldy) {
+    __shared__ float sx[8][64];
+    __shared__ float sw[8][64];
+
+    const int tid  = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int n0   = (int)blockIdx.x * 8;
+    const int wm   = wave * 4;
+    const int lr   = tid >> 3;        /* 0..7 */
+    const int lc   = (tid & 7) << 3;  /* 0, 8, ..., 56 */
+    const bool x_in = lr < M;
+    const bool w_in = n0 + lr < N;
+    const uint16_t* xr = x + (long)lr * ldx;
+    const void*     wr = W_BF16 ? (const void*)((const uint16_t*)w + (long)(n0 + lr) * ldw)
+                                : (const void*)((const float*)w + (long)(n0 + lr) * ldw);
+
+    float acc[4][8] = {};
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        if (k0 + 64 <= K) {
+            if (x_in) {
+                const uint16_t* xp = xr + k0 + lc;
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) sx[lr][lc + u] = bf16_to_f32(xp[u]);
+            }
+            if (w_in) {
+                if constexpr (!W_BF16) {
+                    const float* wp = (const float*)wr + k0 + lc;
+                    if (((uintptr_t)wp & 15u) == 0) {
+                        const float4 v0 = *(const float4*)wp;
+                        const float4 v1 = *(const float4*)(wp + 4);
+                        sw[lr][lc + 0] = v0.x; sw[lr][lc + 1] = v0.y;
+                        sw[lr][lc + 2] = v0.z; sw[lr][lc + 3] = v0.w;
+                        sw[lr][lc + 4] = v1.x; sw[lr][lc + 5] = v1.y;
+                        sw[lr][lc + 6] = v1.z; sw[lr][lc + 7] = v1.w;
+                    } else {
+                        #pragma unroll
+                        for (int u = 0; u < 8; ++u) sw[lr][lc + u] = wp[u];
+                    }
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) sw[lr][lc + u] = load_w_f32<true>(wr, k0 + lc + u);
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int koff = step * 32 + lane;
+                float xv[4], wv[8];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) xv[i] = sx[wm + i][koff];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wv[j] = sw[j][koff];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+            }
+        } else {
+            if (x_in) {
+                const uint16_t* xp = xr + k0 + lc;
+                #pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    if (k0 + lc + u < K) sx[lr][lc + u] = bf16_to_f32(xp[u]);
+            }
+            if (w_in) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    if (k0 + lc + u < K) sw[lr][lc + u] = load_w_f32<W_BF16>(wr, k0 + lc + u);
+            }
+            __syncthreads();
+            for (int step = 0; step < 2; ++step) {
+                const int koff = step * 32 + lane;
+                if (k0 + koff < K) {
+                    float xv[4], wv[8];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) xv[i] = sx[wm + i][koff];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) wv[j] = sw[j][koff];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = wm + i;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = n0 + j;
+            float v = acc[i][j];
+            #pragma unroll
+            for (int mask = 16; mask; mask >>= 1) v += __shfl_xor(v, mask);
+            if (lane == 0 && r < M && c < N) y[(long)r * ldy + c] = v;
+        }
+    }
+}
+
 }  /* namespace */
 
 extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
@@ -186,7 +299,17 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
     if (M <= 0 || Mx < M || Mw < N) return R2D_NO(RAD_E_SHAPE);
     if (M > 65535 || N > 0x7fffffffll) return R2D_NO(RAD_E_SHAPE);
 
-    if (M >= 8 && N >= 8 && K <= 0x7fffffffll) {
+    if (M >= 4 && M <= 8 && N >= 8 && K <= 0x7fffffffll) {
+        dim3 grid((unsigned)((N + 7) / 8), 1);
+        if (w_bf16)
+            hipLaunchKernelGGL((gemm_nt_f32_decode8x8_kernel<true>), grid, 64, 0, (hipStream_t)stream,
+                (const uint16_t*)r2d_p(X), r2d_p(W), (float*)r2d_p(Y),
+                (int)M, (int)N, (int)K, ldx, ldw, ldy);
+        else
+            hipLaunchKernelGGL((gemm_nt_f32_decode8x8_kernel<false>), grid, 64, 0, (hipStream_t)stream,
+                (const uint16_t*)r2d_p(X), r2d_p(W), (float*)r2d_p(Y),
+                (int)M, (int)N, (int)K, ldx, ldw, ldy);
+    } else if (M > 8 && N >= 8 && K <= 0x7fffffffll) {
         dim3 grid((unsigned)((N + 15) / 16), (unsigned)((M + 15) / 16));
         if (w_bf16)
             hipLaunchKernelGGL((gemm_nt_f32_tiled_kernel<true>), grid, 256, 0, (hipStream_t)stream,

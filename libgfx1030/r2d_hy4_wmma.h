@@ -150,6 +150,58 @@ static __device__ __forceinline__ v8f r2d_wmma_f16_gfx12_emu(FragT a_in, FragT b
     return c;
 }
 
+static __device__ __forceinline__ uint32_t _hy4_f32x2_to_f16x2(float a, float b) {
+    a = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    b = fminf(fmaxf(b, -65504.0f), 65504.0f);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
+#else
+    return (uint32_t)__builtin_bit_cast(uint16_t, (__fp16)a) |
+           ((uint32_t)__builtin_bit_cast(uint16_t, (__fp16)b) << 16);
+#endif
+}
+static __device__ __forceinline__ uint32_t _hy4_bf16x2_to_f16x2(uint32_t bf2) {
+    const float a = __builtin_bit_cast(float, (bf2 & 0xffffu) << 16);
+    const float b = __builtin_bit_cast(float, bf2 & 0xffff0000u);
+    return _hy4_f32x2_to_f16x2(a, b);
+}
+static __device__ __forceinline__ uint2 _hy4_bf16x4_to_f16x4(uint2 bf) {
+    return make_uint2(_hy4_bf16x2_to_f16x2(bf.x), _hy4_bf16x2_to_f16x2(bf.y));
+}
+static __device__ __forceinline__ uint4 _hy4_bf16x8_to_f16x8(uint4 bf) {
+    return make_uint4(_hy4_bf16x2_to_f16x2(bf.x), _hy4_bf16x2_to_f16x2(bf.y),
+                      _hy4_bf16x2_to_f16x2(bf.z), _hy4_bf16x2_to_f16x2(bf.w));
+}
+template <typename FragT>
+static __device__ __forceinline__ FragT _hy4_frag_bf16_to_f16(FragT in) {
+    union { FragT f; uint4 u; } u;
+    u.f = in;
+    u.u = _hy4_bf16x8_to_f16x8(u.u);
+    return u.f;
+}
+template <typename FragT>
+static __device__ __forceinline__ v8f r2d_wmma_f16_bpacked_gfx12_emu(
+    FragT a_in, const uint32_t blo_u[4], const uint32_t bhi_u[4], v8f c) {
+    const int half = __lane_id() >> 4;
+    union { FragT f; uint32_t u[4]; } au;
+    au.f = a_in;
+    float acc[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = c[e];
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t xlo, xhi;
+        _hy4_place_a(au.u[j], half, xlo, xhi);
+        _HY4_DOTS8("v_dot2c_f32_f16_dpp", acc, xlo, blo_u[j]);
+        _HY4_DOTS8("v_dot2c_f32_f16_dpp", acc, xhi, bhi_u[j]);
+    }
+#endif
+#pragma unroll
+    for (int e = 0; e < 8; ++e) c[e] = acc[e];
+    return c;
+}
+
 // Software f32 -> bf16 (gfx1201 has no convert).
 __device__ __forceinline__ unsigned short f2bf(float f) {
   return (unsigned short)((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16);

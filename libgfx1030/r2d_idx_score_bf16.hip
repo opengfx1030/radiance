@@ -52,7 +52,7 @@ constexpr int kKS      = kN / 16;       /* WMMA K steps */
 constexpr int kWaves   = 4;
 constexpr int kKeysWg  = kWaves * 16;   /* keys a workgroup */
 /* The row-tiled form. */
-constexpr int kTRows   = 16;            /* rows a workgroup */
+constexpr int kTRows   = 32;            /* rows a workgroup */
 constexpr int kTStage  = 8;             /* rows staged in LDS at once */
 constexpr int kTWaves  = 8;
 constexpr int kTKeys   = kTWaves * 16;  /* keys a workgroup */
@@ -151,15 +151,15 @@ __device__ __forceinline__ void idx_score_body(IDX_SCORE_PARAMS, const IdxScoreM
     const unsigned short* kp = key + (size_t)(ok ? page : 0) * key_ld + 4 * half;
     v8bf qf[kKS], kf[kKS];
 #pragma unroll
-    for (int ks = 0; ks < kKS; ++ks) qf[ks] = fragP(qp + ks * 16);
+    for (int ks = 0; ks < kKS; ++ks) qf[ks] = _hy4_frag_bf16_to_f16(fragP(qp + ks * 16));
 #pragma unroll
-    for (int ks = 0; ks < kKS; ++ks) kf[ks] = fragP(kp + ks * 16);
+    for (int ks = 0; ks < kKS; ++ks) kf[ks] = _hy4_frag_bf16_to_f16(fragP(kp + ks * 16));
 
     v8f acc;
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 #pragma unroll
-    for (int ks = 0; ks < kKS; ++ks) acc = mma(qf[ks], kf[ks], acc);
+    for (int ks = 0; ks < kKS; ++ks) acc = r2d_wmma_f16_gfx12_emu(qf[ks], kf[ks], acc);
 
     const float total = idx_head_sum(acc, gate + (size_t)m * gate_ld + 8 * half, half, wscale);
     if (half == 0 && b < out_cols) out[(size_t)m * out_ld + b] = ok ? total : -INFINITY;
@@ -169,12 +169,28 @@ __device__ __forceinline__ void idx_score_body(IDX_SCORE_PARAMS, const IdxScoreM
 __device__ __forceinline__ void idx_tile_body(IDX_SCORE_PARAMS, int M) {
     __shared__ unsigned short qs[kTStage * kHeads * kTQP];
     __shared__ int sh_seq[kTRows];
+    __shared__ int sh_max_live;
 
     const int t = threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
     const int half = lane >> 4, col = lane & 15;
     const int m0 = (int)blockIdx.x * kTRows;
-    const int b0 = (int)blockIdx.y * kTKeys + wave * 16, b = b0 + col;
+    const int b_wg0 = (int)blockIdx.y * kTKeys;
+    const int b0 = b_wg0 + wave * 16, b = b0 + col;
     if (t < kTRows) sh_seq[t] = m0 + t < M ? idx_seq_of(cu, nseq, m0 + t) : -1;
+    if (t == 0) sh_max_live = 0;
+    __syncthreads();
+    if (t < kTRows && sh_seq[t] >= 0) {
+        const int nl = nc[sh_seq[t]] < cols ? nc[sh_seq[t]] : cols;
+        atomicMax(&sh_max_live, nl);
+    }
+    __syncthreads();
+    if (b_wg0 >= sh_max_live) {
+        if (b0 < out_cols && b < out_cols) {
+            for (int r = half; r < kTRows && m0 + r < M; r += 2)
+                out[(size_t)(m0 + r) * out_ld + b] = -INFINITY;
+        }
+        return;
+    }
 
     /* The keys of the sequence last loaded (kseq), wave-uniform. */
     int kseq = INT_MIN, nlive = 0;
@@ -187,7 +203,7 @@ __device__ __forceinline__ void idx_tile_body(IDX_SCORE_PARAMS, int M) {
             const int r = i / kRowWords, e = (i % kRowWords) * 4;
             if (m0 + r0 + r < M)
                 *(uint2*)&qs[(r * kHeads + e / kN) * kTQP + e % kN] =
-                    *(const uint2*)(q + (size_t)(m0 + r0 + r) * q_ld + e);
+                    _hy4_bf16x4_to_f16x4(*(const uint2*)(q + (size_t)(m0 + r0 + r) * q_ld + e));
         }
         __syncthreads();
         if (b0 >= out_cols) continue;    /* wave-uniform */
@@ -202,7 +218,7 @@ __device__ __forceinline__ void idx_tile_body(IDX_SCORE_PARAMS, int M) {
                     ok = page >= 0 && page < pages;
                     const unsigned short* kp = key + (size_t)(ok ? page : 0) * key_ld + 4 * half;
 #pragma unroll
-                    for (int ks = 0; ks < kKS; ++ks) kf[ks] = fragP(kp + ks * 16);
+                    for (int ks = 0; ks < kKS; ++ks) kf[ks] = _hy4_frag_bf16_to_f16(fragP(kp + ks * 16));
                 }
             }
             float* const o = out + (size_t)m * out_ld + b;
@@ -215,7 +231,7 @@ __device__ __forceinline__ void idx_tile_body(IDX_SCORE_PARAMS, int M) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 #pragma unroll
-            for (int ks = 0; ks < kKS; ++ks) acc = mma(fragP(qp + ks * 16), kf[ks], acc);
+            for (int ks = 0; ks < kKS; ++ks) acc = r2d_wmma_f16_gfx12_emu(fragP(qp + ks * 16), kf[ks], acc);
             const float total =
                 idx_head_sum(acc, gate + (size_t)m * gate_ld + 8 * half, half, wscale);
             if (half == 0 && b < out_cols) *o = ok ? total : -INFINITY;
@@ -331,7 +347,7 @@ extern "C" int r2d_rad_idx_score(const RadArgs* a, RadStream stream) {
     if (out_cols > (1ll << 20) || !r2d_i32_ok(cols)) return R2D_NO(RAD_E_SHAPE);
     const float wscale = (float)(std::pow((double)H, -0.5) * std::pow((double)n, -0.5));
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
-    const bool tiled = g_idx_score_form == 2 || (g_idx_score_form == 0 && M >= kTileRows);
+    const bool tiled = g_idx_score_form == 2 || (g_idx_score_form == 0 && (M >= kTileRows || (M >= 4 && out_cols >= 2048)));
 #define R2D_ISC_ARGS                                                                            \
     (const unsigned short*)r2d_p(q), (const unsigned short*)r2d_p(g),                           \
         (const unsigned short*)r2d_p(k), (const int32_t*)r2d_p(bt), (const int32_t*)r2d_p(cu),  \
