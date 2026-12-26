@@ -65,6 +65,10 @@ static const RadConstraint cMlaExpandGateQuant[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64), C_EQ("k_dim", 192),
     C_EQ("v_dim", 256), C_EQ("latent_dim", 512), C_GE("group", 128), C_LE("group", 256), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMlaRowFront[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("latent", 512), C_EQ("rope_dim", 64),
+    C_GE("block_size", 1), C_IN("mode", "gptj imrope_gptj"), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cMlaKvSplit[] = {
     C_GE("M", 1), C_GE("heads", 1), C_GE("k_dim", 1), C_GE("v_dim", 1), C_GE("rope_dim", 1),
     C_IN("dtype", "bf16"),
@@ -153,6 +157,12 @@ static const RadTunable tMlaSink[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMlaExpandGateQuant), ROW(tMlaKv), nullptr,
   nullptr, nullptr, r2d_rad_mla_expand_gate_had_quant_i8g, nullptr, nullptr, nullptr,
   r2d_shape_mla_expand_gate_had_quant_i8g },
+{ "mla_row_norm_rope_store_bf16", "mla_row_norm_rope_store", "attn",
+  "fused MLA kv_norm + k_rope + kv_store (gfx1030)",
+  "latent 512, rope_dim 64, bf16 or rotated i8 cache", "bf16",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMlaRowFront), NOTUNE,
+  nullptr, nullptr, r2d_rad_mla_row_norm_rope_store, nullptr, nullptr, nullptr,
+  nullptr },
 { "mla_kv_split_bf16", "mla_kv_split", "attn",
   "kv_b output split into k and v heads (gfx1030)",
   "any M, heads, k_dim, v_dim, rope_dim", "bf16",

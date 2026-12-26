@@ -1137,6 +1137,7 @@ int     r2d_rad_mla_expand_gate_had_quant_i8g(const RadArgs*, RadStream);
 int     r2d_rad_mla_kv_split              (const RadArgs*, RadStream);
 int     r2d_rad_mla_attn_paged_sink       (const RadArgs*, RadStream);
 int64_t r2d_rad_mla_attn_paged_sink_scratch(const RadArgs*);
+int     r2d_rad_mla_row_norm_rope_store   (const RadArgs*, RadStream);
 int     r2d_rad_mla_attn_sel_sink         (const RadArgs*, RadStream);
 int64_t r2d_rad_mla_attn_sel_sink_scratch (const RadArgs*);
 int     r2d_rad_attn_kv_sink_h256         (const RadArgs*, RadStream);

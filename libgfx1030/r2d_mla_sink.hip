@@ -92,6 +92,7 @@ __device__ __forceinline__ void r2d_fwht_tile(v8f* v, int lane) {
 
 #include "r2d_keyed.h"
 #include "r2d_rope.h"
+#include "r2d_q8.h"
 #include "r2d_row_i8.h"        /* the int8 row: decode16, kRotScale, its geometry */
 #include <algorithm>
 #include <climits>
@@ -898,7 +899,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r2d_geti_or(a, "heads", 0), bs = r2d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r2d_geti_or(a, "window", 0);
     const float scale = (float)r2d_getf(a, "scale", 0);
-    const long stable = r2d_geti_or(a, "stable", 0), kb = r2d_geti_or(a, "kb", 1);
+    const long stable = r2d_geti_or(a, "stable", 0), kb = r2d_geti_or(a, "kb", q.shape[0] <= 64 ? 1 : 2);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -1186,3 +1187,194 @@ extern "C" int64_t r2d_rad_mla_attn_sel_sink_scratch(const RadArgs* a) {
     return sink_scratch(a, true);
 }
 extern "C" void r2d_mla_sink_pin_form(int form) { g_sink_form = form; }
+
+/* ------------------------------------------------------------ mla_row_norm_rope_store
+ * Fuses kv_norm (RMSNorm on [0..512)) + k_rope (RoPE on [512..576)) + kv_store (bf16 or rotated
+ * int8 latent row) into a single 128-thread launch per token, eliminating 84 launches + 2x VRAM
+ * round-trips per step across all 42 trunk layers. Byte-identical to the unfused sequence. */
+namespace {
+
+struct MlaRowFrontMeta {
+    long row_ld;
+    long kv_page_stride;   /* in elements (bf16) or bytes (i8) */
+    long kv_tok_stride;    /* in elements (bf16) or bytes (i8) */
+    int n_blocks;
+    int block_size;
+    int plane;
+    int rmode;
+    int n_sec;
+    int s0, s1, s2;
+    float eps;
+    float rscale;
+    double theta;
+};
+
+template <bool KV8, typename CH>
+__global__ __launch_bounds__(128) void mla_row_norm_rope_store_kernel(
+    uint16_t* __restrict__ row, const float* __restrict__ gain,
+    const int* __restrict__ pos, const int* __restrict__ slot,
+    void* __restrict__ kv, MlaRowFrontMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr int L = 512, R = 64;
+    const int t = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    uint16_t* const rp = row + (long)t * m.row_ld;
+
+    /* 1. Load 4 latent elements per thread (4 waves x 32 lanes x 4 = 512) and compute sumsq */
+    const int c0 = wave * 128 + lane * 4;
+    float v[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        v[j] = bf16_to_f32(rp[c0 + j]);
+        ss = fmaf(v[j], v[j], ss);
+    }
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask, 32);
+    __shared__ float ws[4];
+    if (lane == 0) ws[wave] = ss;
+
+    /* 2. Wave 0 simultaneously rotates the 32 rope pairs [L .. L+R) */
+    uint16_t r0 = 0, r1 = 0;
+    if (tid < 32) {
+        const int sec[3] = { m.s0, m.s1, m.s2 };
+        float cc, sn;
+        rope_turn(pos, (uint32_t)t, (uint32_t)tid, R, R / 2, m.theta, m.rscale,
+                  m.rmode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{}, &cc, &sn);
+        const float x0 = bf16_to_f32(rp[L + 2 * tid]);
+        const float x1 = bf16_to_f32(rp[L + 2 * tid + 1]);
+        r0 = f32_to_bf16(x0 * cc - x1 * sn);
+        r1 = f32_to_bf16(x0 * sn + x1 * cc);
+        rp[L + 2 * tid] = r0;
+        rp[L + 2 * tid + 1] = r1;
+    }
+    __syncthreads();
+
+    const float tot = (ws[0] + ws[1]) + (ws[2] + ws[3]);
+    const float inv = rsqrtf(tot * (1.0f / (float)L) + m.eps);
+    uint16_t nb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        nb[j] = f32_to_bf16(v[j] * inv * gain[c0 + j]);
+        rp[c0 + j] = nb[j];
+        v[j] = bf16_to_f32(nb[j]);
+    }
+
+    /* 3. Store into paged KV cache */
+    const int s = slot[t];
+    if (s >= 0) {
+        const int blk = s / m.block_size, off = s % m.block_size;
+        if (blk < m.n_blocks) {
+            if constexpr (KV8) {
+                uint8_t* const d = (uint8_t*)kv + (long)blk * m.kv_page_stride + (long)off * m.kv_tok_stride;
+                r2d_fwht_wave<128>(v, lane);
+                float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                mx = r2d_wave_max(mx);
+                const bool live = mx > 0.0f && mx < 3.402823466e38f;
+                const float qsc = mx * (1.0f / 127.0f);
+                if (lane == 0) ((float*)(d + L))[wave] = live ? qsc * 0.08838834764831844f : 1.0f;
+                *(uint32_t*)(d + c0) = live ? q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / qsc) : 0u;
+                if (tid < 32) {
+                    uint8_t* const rope_dst = d + L + 16;
+                    *(uint16_t*)(rope_dst + 4 * tid) = r0;
+                    *(uint16_t*)(rope_dst + 4 * tid + 2) = r1;
+                }
+            } else {
+                uint16_t* const d = (uint16_t*)kv + (long)blk * m.kv_page_stride + (long)off * m.kv_tok_stride;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d[c0 + j] = nb[j];
+                if (tid < 32) {
+                    d[L + 2 * tid] = r0;
+                    d[L + 2 * tid + 1] = r1;
+                }
+            }
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+}  // namespace
+
+extern "C" int r2d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return R2D_NO(RAD_E_INVAL);
+    const RadTensor* row  = r2d_opt(a, 0);
+    const RadTensor* gain = r2d_opt(a, 1);
+    const RadTensor* pos  = r2d_opt(a, 2);
+    const RadTensor* sm   = r2d_opt(a, 3);
+    const RadTensor* kv   = r2d_opt(a, 4);
+    if (!row || !gain || !pos || !sm || !kv) return R2D_NO(RAD_E_INVAL);
+    const long L = r2d_geti_or(a, "latent", 0), R = r2d_geti_or(a, "rope_dim", 0),
+               bs = r2d_geti_or(a, "block_size", 0);
+    if (L != 512 || R != 64 || bs < 1) return R2D_NO(RAD_E_SHAPE);
+    if (row->dtype != RAD_BF16 || gain->dtype != RAD_F32 || pos->dtype != RAD_I32 ||
+        sm->dtype != RAD_I32 || (kv->dtype != RAD_BF16 && kv->dtype != RAD_I8))
+        return R2D_NO(RAD_E_DTYPE);
+    long long M = 0;
+    const long long row_ld = r2d_rows_pitch(row, L + R, &M);
+    if (row_ld < 0 || M < 1 || M > 65535) return R2D_NO(RAD_E_SHAPE);
+    if (r2d_numel(gain) < L || !r2d_contig(gain) || r2d_numel(sm) < M || !r2d_contig(sm))
+        return R2D_NO(RAD_E_SHAPE);
+    if (pos->rank != 1 && pos->rank != 2) return R2D_NO(RAD_E_SHAPE);
+    if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1) return R2D_NO(RAD_E_STRIDE);
+    const int plane = pos->rank == 2 ? (int)pos->stride[0] : 0;
+
+    int rmode = 0, n_sec = 0, s0 = 0, s1 = 0, s2 = 0;
+    const char* rl = r2d_gets(a, "mode");
+    if (!rl || !std::strcmp(rl, "gptj")) rmode = 0;
+    else if (!std::strcmp(rl, "imrope_gptj")) rmode = 3;
+    else return R2D_NO(RAD_E_UNSUPPORTED);
+    int sec[3] = { 0, 0, 0 };
+    for (const char* v = r2d_gets(a, "sections"); v && *v;) {
+        while (*v == 32 || *v == 9 || *v == 10 || *v == 13 || *v == 44) ++v;
+        if (!*v) break;
+        char* e = nullptr;
+        const long x = std::strtol(v, &e, 10);
+        if (e == v || x <= 0 || n_sec >= 3 || !r2d_i32_ok(x)) return R2D_NO(RAD_E_SHAPE);
+        sec[n_sec++] = (int)x;
+        v = e;
+    }
+    s0 = sec[0]; s1 = sec[1]; s2 = sec[2];
+
+    const bool kv8 = kv->dtype == RAD_I8;
+    long n_blocks = 0, page_st = 0, tok_st = 0;
+    if (kv->rank == 4) {
+        n_blocks = (long)kv->shape[0];
+        page_st = (long)kv->stride[0];
+        tok_st = (long)kv->stride[2];
+    } else if (kv->rank == 3) {
+        n_blocks = (long)kv->shape[0];
+        page_st = (long)kv->stride[0];
+        tok_st = (long)kv->stride[1];
+    } else {
+        return R2D_NO(RAD_E_SHAPE);
+    }
+    if (n_blocks < 1) return R2D_NO(RAD_E_SHAPE);
+
+    MlaRowFrontMeta meta{
+        (long)row_ld, page_st, tok_st, (int)n_blocks, (int)bs,
+        plane, rmode, n_sec, s0, s1, s2,
+        (float)r2d_getf(a, "eps", 1e-6),
+        (float)r2d_getf(a, "scale", 1.0),
+        r2d_getf(a, "theta", 10000.0)
+    };
+    const bool ch = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (kv8) {
+        return ch ? R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<true, r4dchain>),
+                             dim3((unsigned)M), dim3(128), 0,
+                             (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                             (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta)
+                  : R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<true, R2dUnchained>),
+                             dim3((unsigned)M), dim3(128), 0,
+                             (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                             (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta);
+    }
+    return ch ? R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<false, r4dchain>),
+                         dim3((unsigned)M), dim3(128), 0,
+                         (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                         (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta)
+              : R2D_EMIT(stream, (mla_row_norm_rope_store_kernel<false, R2dUnchained>),
+                         dim3((unsigned)M), dim3(128), 0,
+                         (uint16_t*)r2d_wp(row), (const float*)r2d_p(gain),
+                         (const int*)r2d_p(pos), (const int*)r2d_p(sm), r2d_wp(kv), meta);
+}
