@@ -884,7 +884,13 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
     constexpr int NVI = 8 * NCH;
     constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
     constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
-    /* gfx1151: Q, K, r and rel_proj enter the WMMA as bf16, P and V as f16 (r2d_dt16.h). */
+    /* r and rel_proj enter the bias WMMA as bf16; Q, K, P and V enter theirs as f16 (r2d_dt16.h):
+     * the emulated f16 WMMA is 64 v_dot2c against bf16's 128 v_fmac. K and Q convert as
+     * r2d_attn_paged_window_impl.h's attn_wmma_kernel converts them, an int8 K with WP::pk and a
+     * bf16 Q or K with WP::from_bf16w (cvt_pkrtz). An int8 K is exact in f16, and so is a bf16 value
+     * of size 2^-14 to 65504; smaller ones lose bits (below 2^-24 they become 0), larger ones become
+     * 65504 and an Inf stays Inf. Inkling's Q and K come from l2_clip, whose per-head bound the
+     * model's metadata sets (Q is then scaled by its position tau), far inside that range. */
     typedef DT16<0> WQ;
     typedef DT16<1> WP;
 
@@ -959,7 +965,7 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
         __syncthreads();
     }
 
-    WQ::frag qf[kHd / 16];
+    WP::frag qf[kHd / 16];
     {
         const uint16_t* qp = (const uint16_t*)A.q + (long long)(tok0 + (rval ? qrow : 0)) * A.q_rs +
                              (long long)h_head * A.q_hs;
@@ -967,8 +973,10 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
         for (int kc = 0; kc < kHd / 16; ++kc) {
             const uint4 u0 = rval ? ld_u4(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
             const uint4 u1 = rval ? ld_u4(qp + kc * 16 + 8) : make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
-            qf[kc] = WQ::mk(w8);
+            const uint32_t w8[8] = { WP::from_bf16w(u0.x), WP::from_bf16w(u0.y), WP::from_bf16w(u0.z),
+                                     WP::from_bf16w(u0.w), WP::from_bf16w(u1.x), WP::from_bf16w(u1.y),
+                                     WP::from_bf16w(u1.z), WP::from_bf16w(u1.w) };
+            qf[kc] = WP::mk(w8);
         }
     }
     v8f oacc[kHd / 16];
@@ -1024,7 +1032,7 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
         const bool tok = pre_ok;
         lds_barrier();
 
-        /* Stage K: [key][dim] as bf16 */
+        /* Stage K: [key][dim] as f16 */
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
             const int idx = tid + j * kWThreads;
@@ -1034,15 +1042,22 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
                 const bool keep = tok && kk >= lo && kk < hi;
                 const uint4 w = keep ? pk[j] : make_uint4(0u, 0u, 0u, 0u);
                 if constexpr (I8) {
-                    unsigned hb[16];
-                    i8x16_bf16(w, hb);
+                    const unsigned in4[4] = { w.x, w.y, w.z, w.w };
+                    unsigned d8[8];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float f[4];
+                        kv8x4<true>(in4[q], f);
+                        d8[2 * q] = WP::pk(f[0], f[1]);
+                        d8[2 * q + 1] = WP::pk(f[2], f[3]);
+                    }
                     uint4* dst = (uint4*)(kb + key * kWKS + ch * 32);
-                    dst[0] = make_uint4(hb[0] | (hb[1] << 16), hb[2] | (hb[3] << 16),
-                                        hb[4] | (hb[5] << 16), hb[6] | (hb[7] << 16));
-                    dst[1] = make_uint4(hb[8] | (hb[9] << 16), hb[10] | (hb[11] << 16),
-                                        hb[12] | (hb[13] << 16), hb[14] | (hb[15] << 16));
+                    dst[0] = make_uint4(d8[0], d8[1], d8[2], d8[3]);
+                    dst[1] = make_uint4(d8[4], d8[5], d8[6], d8[7]);
                 } else {
-                    *(uint4*)(kb + key * kWKS + ch * 16) = w;
+                    *(uint4*)(kb + key * kWKS + ch * 16) =
+                        make_uint4(WP::from_bf16w(w.x), WP::from_bf16w(w.y), WP::from_bf16w(w.z),
+                                   WP::from_bf16w(w.w));
                 }
             }
         }
@@ -1161,7 +1176,7 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
                 const uint4 u0 = *(const uint4*)(ka + kc * 32);
                 const uint4 u1 = *(const uint4*)(ka + kc * 32 + 16);
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
-                sacc = WQ::wmma(WQ::mk(w8), qf[kc], sacc);
+                sacc = WP::wmma(WP::mk(w8), qf[kc], sacc);
             }
         }
 
