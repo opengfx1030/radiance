@@ -93,3 +93,29 @@ __device__ __forceinline__ void q8_row_had_i8g(const uint16_t* row, signed char*
         *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
     }
 }
+
+template <uint32_t THR>
+__device__ __forceinline__ void q8_row_had_i8g_256(const uint16_t* row, signed char* __restrict__ q,
+                                                   float* __restrict__ s, uint32_t n) {
+    const uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    for (uint32_t kb = wave; kb < n / 256u; kb += THR / 32u) {
+        const uint32_t c0 = kb * 256u + lane * 4u;
+        const uint32_t c1 = c0 + 128u;
+        float v0[4], v1[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v0[j] = __uint_as_float((uint32_t)row[c0 + j] << 16);
+            v1[j] = __uint_as_float((uint32_t)row[c1 + j] << 16);
+        }
+        r2d_fwht_wave<128>(v0, (int)lane);
+        r2d_fwht_wave<128>(v1, (int)lane);
+        float m0 = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
+        float m1 = fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3])));
+        const float m = r2d_wave_max(fmaxf(m0, m1));
+        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) s[kb] = sc;
+        const float inv = 1.0f / sc;
+        *(uint32_t*)(q + c0) = q8_pack4<true>(v0[0], v0[1], v0[2], v0[3], inv);
+        *(uint32_t*)(q + c1) = q8_pack4<true>(v1[0], v1[1], v1[2], v1[3], inv);
+    }
+}

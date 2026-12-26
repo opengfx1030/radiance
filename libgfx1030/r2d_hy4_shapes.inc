@@ -208,14 +208,15 @@ extern "C" int r2d_shape_rmsnorm_ihc_junction(const RadParam* p, int n_p, int op
         !r2d_mul_ok(hc, n, &hcn))
         return RAD_E_UNSUPPORTED;
     const bool post = rows == hc2;
-    const bool codes = pi(p, n_p, "group", 0) == R2D_FP8_BLOCK;
+    const int64_t grp = pi(p, n_p, "group", 0);
+    const bool codes = grp == 128 || grp == 256;
     const uint32_t D = dt_act(p, n_p, "dtype"), F = (uint32_t)RAD_F32;
     const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, n), opd(F, n), opd(F, M, hc), opd(D, M, hcn),
         tail ? opd(F, rows, hcn) : opd_none(), tail ? opd(F, post ? 2 : 1) : opd_none(),
         tail ? opd(F, rows) : opd_none(), tail ? opd(F, n) : opd_none(),
         tail ? opd(D, M, n) : opd_none(), opd(D, M, n), tail ? opd(D, M, n) : opd_none(),
         tail && codes ? opd((uint32_t)RAD_I8, M, n) : opd_none(),
-        tail && codes ? opd((uint32_t)RAD_F32, M, n / R2D_FP8_BLOCK) : opd_none() };
+        tail && codes ? opd((uint32_t)RAD_F32, M, n / grp) : opd_none() };
     R2D_PICK(l);
 }
 

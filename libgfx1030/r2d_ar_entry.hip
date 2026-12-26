@@ -26,6 +26,7 @@
 #include "r2d_ar_links.h"
 #include "r2d_ar_wide.h"
 #include "r2d_chain.h"
+#include "r2d_ihc.h"
 
 #include <condition_variable>
 #include <cstdio>
@@ -2648,4 +2649,45 @@ extern "C" int r2d_rad_ar_mhc_post_3rank(const RadArgs* a, RadStream s) {
 
 extern "C" int r2d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
     return ar_mhc_post_wide_launch(a, s, 4);
+}
+
+int r2d_ihc_junction_args(const RadArgs* a, r2d_ihc::R2dIhcJunction* o);
+
+extern "C" int r2d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    r2d_ihc::R2dIhcJunction j;
+    const int rc = r2d_ihc_junction_args(a, &j);
+    if (rc != RAD_OK) return rc;
+    if (j.hc != 2 && j.hc != 4 && j.hc != 8) return RAD_E_UNSUPPORTED;
+    if (j.ap != (long long)j.r.n) return RAD_E_STRIDE;
+    if (j.M * (long long)j.r.n > in->max_numel) return RAD_E_SHAPE;
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)j.M;
+    if (nb > (int)j.M) nb = (int)j.M;
+    if (nb > 256) nb = 256;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    if (nb < 1) nb = 1;
+    const int chain = r2d_geti_or(a, "chain", 0) != 0 && j.M <= 64 ? 1 : 0;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             j.M * (long long)j.r.n * 2 <= in->host_slot_bytes;
+    const int e = r2d_ar_ihc_junction_4rank(
+        use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+        use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+        use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2],
+        use_host_mb ? in->peer_flags_host[0]   : in->peer_flags[0],
+        use_host_mb ? in->peer_flags_host[1]   : in->peer_flags[1],
+        use_host_mb ? in->peer_flags_host[2]   : in->peer_flags[2],
+        use_host_mb ? in->my_scratch_host      : in->my_scratch,
+        use_host_mb ? in->my_flags_host        : in->my_flags,
+        use_host_mb ? in->my_seq_host          : in->my_seq,
+        use_host_mb ? in->host_slot16          : in->slot16,
+        &j, (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, cfgv.acq,
+        cfgv.pub, chain, early, early ? in->gate_ctr : 0L);
+    if (e != 0) return RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }

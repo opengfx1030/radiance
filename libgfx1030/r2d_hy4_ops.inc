@@ -31,9 +31,19 @@ static const RadConstraint cIdxPoolGated[] = {
     C_EQ("n", 128), C_EQ("ratio", 4), C_GE("rotary_dim", 2), C_LE("rotary_dim", 128),
     C_DIV("rotary_dim", 2), C_IN("mode", "gptj imrope_gptj"), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cQsaWorkPoolTail[] = {
+    C_EQ("n", 128), C_EQ("ratio", 4), C_GE("rotary_dim", 2), C_LE("rotary_dim", 128),
+    C_DIV("rotary_dim", 2), C_IN("mode", "gptj imrope_gptj"), C_GE("ring", 4), C_GE("seqs", 1),
+    C_GE("work", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cIdxScore[] = {
     C_EQ("n", 128), C_EQ("heads", 16), C_GE("blocks", 1), C_LE("blocks", 1048576),
     C_IN("dtype", "bf16"),
+};
+static const RadConstraint cArIhcJunction4[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
+    C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_P2P,
 };
 static const RadConstraint cIhcJunction[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
@@ -127,6 +137,13 @@ static const RadTunable tMlaSink[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cHy4IhcPost), NOTUNE,
   nullptr, nullptr, r2d_rad_ihc_post, nullptr, nullptr, nullptr,
   r2d_shape_ihc_post },
+{ "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction", "norm",
+  "the four-rank exact one-shot all-reduce of a block's output and the iHC junction after it in one kernel",
+  "exactly 4 ranks, all peer-accessible; a unpitched; hc 2, 4 or 8; exact wire; decode heights",
+  "bf16 activations, f32 gains and tables; byte-identical to [add_bf16,] all_reduce and rmsnorm_ihc_junction",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cArIhcJunction4), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_rmsnorm_ihc_junction, nullptr, nullptr },
 { "rmsnorm_ihc_junction_bf16", "rmsnorm_ihc_junction", "norm",
   "fused iHC junction (gfx1030)",
   "M 1..65535, n mult 8 <=16384, hc 2..8",
@@ -224,6 +241,16 @@ static const RadTunable tMlaSink[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cIdxPoolGated), NOTUNE,
   nullptr, nullptr, r2d_rad_idx_pool_gated, nullptr, nullptr, nullptr,
   nullptr },
+{ "qsa_work_pool_tail_bf16", "qsa_work_pool_tail", "attn",
+  "fused indexer gather + gated pool + tail store (gfx1030)",
+  "n 128, ratio 4, rotary_dim <= 128", "bf16",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cQsaWorkPoolTail), NOTUNE,
+  nullptr, nullptr, r2d_rad_qsa_work_pool_tail, nullptr, nullptr, nullptr, nullptr },
+{ "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail", "attn",
+  "fused indexer rmsnorm + gather + gated pool + tail store (gfx1030)",
+  "n 128, ratio 4, rotary_dim <= 128", "bf16",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cQsaWorkPoolTail), NOTUNE,
+  nullptr, nullptr, r2d_rad_qsa_norm_work_pool_tail, nullptr, nullptr, nullptr, nullptr },
 { "idx_score_bf16", "idx_score", "attn",
   "compressed indexer group score (gfx1030)",
   "n 128, heads 16, blocks <=1M", "bf16 -> f32",
