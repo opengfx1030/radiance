@@ -11869,6 +11869,98 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
     }
 }
 
+/* The selected latent materializer's output is a new cache, not a change to
+ * the original cache or selected IDs. Exercise both original ratios, a pitched
+ * selection, valid zero-valued entries, out-of-range IDs/pages and -1 padding. */
+void ds41_materialize_cases(const Plugin& pl) {
+    FIND_ROW_OR_RETURN(r, pl, "ds41_attn_materialize_fp8_bf16");
+    constexpr int64_t M = 5, D = 512, topk = 512, slots = M * topk;
+    constexpr int64_t NE = 521, NB = 530, pitch = topk + 8, bytes = 544;
+    std::vector<uint8_t> packed((size_t)(NE * bytes), 0);
+    for (int64_t e = 1; e < NE; ++e) {
+        uint8_t* row = packed.data() + e * bytes;
+        for (int64_t d = 0; d < D; ++d) {
+            const uint8_t code = (uint8_t)(e * 17 + d * 31);
+            row[d] = (code & 127) == 127 ? 0 : code;
+        }
+        for (int64_t d = 0; d < D / 16; ++d)
+            row[D + d] = (uint8_t)(1 + (e * 7 + d * 3) % 126);
+    }
+    std::vector<int32_t> table(NB), selected(M * pitch, -1);
+    for (int64_t i = 0; i < NB; ++i) table[i] = (int32_t)(i % NE);
+    table[3] = -1;
+    table[7] = NE + 9;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t k = 0; k < 500; ++k) selected[m * pitch + k] = (int32_t)(k + m);
+        selected[m * pitch + 500] = NB + 11;
+    }
+    std::vector<uint16_t> want(slots * D, 0);
+    std::vector<int32_t> identity(slots), remap(slots, -1);
+    for (int64_t i = 0; i < slots; ++i) {
+        identity[i] = (int32_t)i;
+        const int64_t c = selected[(i / topk) * pitch + i % topk];
+        if (c < 0 || c >= NB || table[c] < 0 || table[c] >= NE) continue;
+        remap[i] = (int32_t)i;
+        for (int64_t d = 0; d < D; ++d)
+            want[i * D + d] = h_to_bf16(rad_kvf_value(
+                RAD_KVF_E4M3_E4M3_16, packed.data() + table[c] * bytes, D, d));
+    }
+    for (int64_t ratio : {1, 2}) {
+        const std::string tag = fmt("ds41 materialize ratio %lld", (long long)ratio);
+        const Guarded dc = galloc(packed.size()), db = galloc(table.size() * 4),
+                      ds = galloc(selected.size() * 4), wide = galloc(want.size() * 2),
+                      bt = galloc(identity.size() * 4), sel = galloc(remap.size() * 4);
+        if (!dc.p || !db.p || !ds.p || !wide.p || !bt.p || !sel.p) {
+            ok(tag.c_str(), false, "alloc");
+            continue;
+        }
+        dput_into(dc.p, packed);
+        dput_into(db.p, table);
+        dput_into(ds.p, selected);
+        RadTensor st = T(ds.p, RAD_I32, {M, topk});
+        st.stride[0] = pitch;
+        const std::vector<RadTensor> ts{
+            T(dc.p, RAD_F8E4M3, {NE, 1, ratio, bytes / ratio}), T(db.p, RAD_I32, {1, NB}), st,
+            T(wide.p, RAD_BF16, {slots, 1, 1, D}), T(bt.p, RAD_I32, {1, slots}),
+            T(sel.p, RAD_I32, {M, topk})};
+        std::vector<RadParam> ps{PI("M", M), PI("ratio", ratio), PI("dim", D), PI("topk", topk),
+                                 PI("width", NB), PS("latent_format", "e4m3_e4m3_16")};
+        auto poison = [&] {
+            st_memset(wide.p, 0xA5, wide.bytes);
+            st_memset(bt.p, 0xA5, bt.bytes);
+            st_memset(sel.p, 0xA5, sel.bytes);
+            st_stream_sync(nullptr);
+        };
+        poison();
+        ps[0] = PI("M", M - 1);
+        const int refused = launch(r, ts, ps);
+        auto still_poison = [](const Guarded& g) {
+            const auto v = dget<uint8_t>(g.p, g.bytes);
+            return std::all_of(v.begin(), v.end(), [](uint8_t x) { return x == 0xA5; });
+        };
+        ok((tag + ": M4 refused without output writes").c_str(),
+           refused == RAD_E_UNSUPPORTED && still_poison(wide) && still_poison(bt) && still_poison(sel));
+        ps[0] = PI("M", M);
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            poison();
+            const int rc = launch(r, ts, ps);
+            ok(fmt("%s repeat %d exact BF16 words", tag.c_str(), repeat).c_str(),
+               rc == RAD_OK && dget<uint16_t>(wide.p, want.size()) == want);
+            ok(fmt("%s repeat %d exact identity/remapped IDs", tag.c_str(), repeat).c_str(),
+               rc == RAD_OK && dget<int32_t>(bt.p, identity.size()) == identity &&
+               dget<int32_t>(sel.p, remap.size()) == remap);
+        }
+        ok((tag + ": original inputs unchanged").c_str(),
+           dget<uint8_t>(dc.p, packed.size()) == packed &&
+           dget<int32_t>(db.p, table.size()) == table &&
+           dget<int32_t>(ds.p, selected.size()) == selected);
+        for (const Guarded* g : {&dc, &db, &ds, &wide, &bt, &sel}) {
+            const std::string moved = guard_moved(*g);
+            ok((tag + ": allocation redzone").c_str(), moved.empty(), moved);
+        }
+    }
+}
+
 void stream_gate_add_cases(const Plugin& pl) {
     FIND_ROW_OR_RETURN(r, pl, "stream_gate_add_bf16");
     const RadKernelInfo* oracle = find_libref_row("stream_gate_add");
@@ -43157,6 +43249,7 @@ static void device_phase(const Plugin& pl) {
         const bool sc = sel("ds41_index_score_d128_bf16");
         if (es || at || sc) au::ds41_fp8_kv_cases(pl, at || es, sc || es);
     }
+    if (sel("ds41_attn_materialize_fp8_bf16")) au::ds41_materialize_cases(pl);
     if (sel("stream_gate_add_bf16")) au::stream_gate_add_cases(pl);
     for (const char* nm : { "quant_roundtrip_fp8_bf16", "quant_roundtrip_fp4_bf16" })
         if (sel(nm)) au::quant_roundtrip_cases(pl, nm);
