@@ -2821,7 +2821,7 @@ TEST(a_preempted_prefill_waits_for_the_whole_prompt_and_running_headroom) {
 
     /* A takes 287 tokens (18 blocks), B 128 (8): the pool is full. */
     CHECK(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 2);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
     f.commit_plain();
 
     /* B's next token needs a new block; it is the lowest-priority victim and is reset. */
@@ -2877,7 +2877,7 @@ TEST(a_fresh_prefill_waits_for_its_whole_prompt_and_running_headroom) {
      * one for A's next position: 12 > the 10 free, so B waits instead of starting a prefill it
      * would have to throw away. */
     REQUIRE(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
     CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
     CHECK_EQ(f.sch.metrics().preemptions, 0);
@@ -2942,7 +2942,7 @@ TEST(a_lone_long_prefill_is_not_capped_by_the_long_prefill_threshold) {
 
     const uint64_t a = f.submit(3000, /*max_tokens=*/64);
     REQUIRE(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
     CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
     CHECK(f.sch.plan().e[0].n_tokens > 1024);
 }
@@ -3257,7 +3257,7 @@ TEST(a_preempted_prefill_ignores_a_kv_group_that_holds_no_blocks) {
     uint64_t a = f.submit(287, 64, /*priority=*/5);
     uint64_t b = f.submit(128, 64, /*priority=*/0);
     CHECK(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 2);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
     f.commit_plain();
     CHECK(f.sch.step() != nullptr);                /* B's next block: B is preempted */
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
@@ -3326,7 +3326,7 @@ TEST(a_preempted_prefill_falls_back_to_a_running_victim_after_the_wait) {
 
     /* A and B fill the pool; B's next token needs a block and B is the victim. */
     CHECK(f.sch.step() != nullptr);
-    CHECK_EQ(f.sch.plan().e.size(), 2);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
     f.commit_plain();
     CHECK(f.sch.step() != nullptr);
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
@@ -7058,7 +7058,6 @@ TEST(conv_state_index_keeps_ahead_off_until_the_commit_can_advance_it) {
     CHECK_OK(f.start());
     auto r = f.request(8, 64);
     r->speculation_fixed = true;
-    const uint64_t id = r->id;
     CHECK_OK(f.sch.add(std::move(r)));
     f.step_req();
     f.commit_plain(11);
@@ -10462,7 +10461,7 @@ TEST(an_embedding_input_longer_than_the_checkpoint_interval_is_admitted_whole) {
     const uint64_t e = f.add(std::move(r));
     const uint64_t n = f.submit(40, 4);
     REQUIRE(e != 0);
-    const RadBatch* b = f.step_req();
+    (void)f.step_req();
     CHECK_EQ((int)f.sch.find(e)->state, (int)ReqState::Running);
     CHECK_EQ((int)f.sch.find(n)->state, (int)ReqState::Running);
     bool whole = false;
@@ -12332,7 +12331,7 @@ TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_ref
     Fixture f;
     std::vector<uint64_t> ids;
     ahead_setup(f, 5, ids);
-    const RadBatch* b = f.step_req();
+    (void)f.step_req();
     for (uint64_t id : ids) f.sch.expect_draft(id, 2);
     const RadBatch* nb = f.sch.step_next();
     REQUIRE(nb != nullptr);
@@ -14763,6 +14762,104 @@ TEST(vision_inflight_handles_leader_cancel_follower_cancel_requeue_and_guards) {
     fo.commit_plain();
     while (fo.sch.find(bid1)->state != ReqState::Finished ||
            fo.sch.find(bid2)->state != ReqState::Finished) fo.step_commit();
+}
+
+/* ================================================================== prompt-tail prefill */
+/* rad_prefill_tail_register (rad_runtime.h): a prefill chunk ending `rows` or more before its
+ * prompt's end is flagged for the plugin to skip its upper layers; a window snapshot below the
+ * first full chunk's start + cone is marked partial, and the prompt's tail snapshot never is. */
+#include "sched/ptail.h"
+
+struct PtailRun {
+    struct Step { int64_t c0, n; int skip; int64_t snap; };
+    std::vector<Step> steps;
+};
+static PtailRun ptail_run(Fixture& f, int prompt) {
+    PtailRun run;
+    f.submit(prompt, 2);
+    for (int i = 0; i < 64; ++i) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const StepEntry& e = f.sch.plan().e[0];
+        if (!e.is_prefill) { f.commit_plain(); break; }
+        run.steps.push_back({ e.ctx_len, e.n_tokens, rad_prefill_tail_skip(b->step),
+                              e.ckpt_slot >= 0 && e.ckpt_tok >= 0 ? e.ctx_len + e.ckpt_tok + 1 : -1 });
+        f.commit_plain();
+    }
+    return run;
+}
+static void ptail_window_fixture(Fixture& f, bool exact) {
+    f.build(8192, 64, /*max_tok=*/512, 8192, /*windowed=*/true, /*linear=*/false);
+    f.cfg.checkpoint_interval = 256;
+    f.cfg.prefix_exact = exact;
+}
+
+TEST(prompt_tail_prefill_is_off_until_a_plugin_registers_it) {
+    rad_prefill_tail_register(0, 0);
+    Fixture f;
+    ptail_window_fixture(f, false);
+    CHECK_OK(f.start());
+    const PtailRun run = ptail_run(f, 3000);
+    REQUIRE(!run.steps.empty());
+    for (const auto& s : run.steps) CHECK_EQ(s.skip, 0);
+    CHECK(f.pc.partial.empty());
+    CHECK_EQ(rad::ptail::skip_rows(), (int64_t)0);
+}
+
+TEST(prompt_tail_prefill_flags_far_chunks_and_marks_their_snapshots_partial) {
+    for (const bool exact : { false, true }) {
+        const int64_t rows = 640, cone = 520, L = 3000;
+        rad_prefill_tail_register(rows, cone);
+        Fixture f;
+        ptail_window_fixture(f, exact);
+        CHECK_OK(f.start());
+        const PtailRun run = ptail_run(f, (int)L);
+        const ChunkGeometry& g = f.sch.geometry();
+        const int64_t skip = exact && g.exact && g.window_ckpt
+            ? std::max<int64_t>(rows, cone + g.checkpoint_interval + 2 * std::max<int64_t>(g.quantum, 16))
+            : rows;
+        CHECK_EQ(rad::ptail::skip_rows(), skip);
+        REQUIRE(!run.steps.empty());
+        int64_t from = -1, end = 0;
+        int n_skip = 0;
+        for (const auto& s : run.steps) {
+            CHECK_EQ(s.c0, end);                       /* one prompt, chunks in order */
+            end = s.c0 + s.n;
+            const int want = L - end >= skip ? 1 : 0;
+            CHECK_EQ(s.skip, want);
+            n_skip += s.skip;
+            if (s.skip) CHECK_EQ(from, (int64_t)-1);   /* skipped chunks come first */
+            else if (from < 0) from = s.c0;
+        }
+        CHECK_EQ(end, L);
+        CHECK(n_skip > 0);
+        REQUIRE(from > 0);
+        CHECK(L - from >= cone);                       /* the full chunks cover the cone */
+        std::vector<int64_t> want_partial;
+        int64_t tail = -1;
+        for (const auto& s : run.steps)
+            if (s.snap > 0) {
+                tail = s.snap;
+                if (s.snap < from + cone) want_partial.push_back(s.snap);
+            }
+        CHECK(f.pc.partial == want_partial);
+        CHECK(!want_partial.empty());
+        REQUIRE(tail > 0);
+        CHECK(tail >= from + cone);                    /* the next turn resumes as without it */
+        CHECK(std::find(f.pc.partial.begin(), f.pc.partial.end(), tail) == f.pc.partial.end());
+        rad_prefill_tail_register(0, 0);
+    }
+}
+
+TEST(prompt_tail_prefill_leaves_a_short_prompt_alone) {
+    rad_prefill_tail_register(640, 520);
+    Fixture f;
+    ptail_window_fixture(f, false);
+    CHECK_OK(f.start());
+    const PtailRun run = ptail_run(f, 600);
+    for (const auto& s : run.steps) CHECK_EQ(s.skip, 0);
+    CHECK(f.pc.partial.empty());
+    rad_prefill_tail_register(0, 0);
 }
 
 TEST(prefix_cache_skips_covered_media_and_encodes_uncovered_items) {
