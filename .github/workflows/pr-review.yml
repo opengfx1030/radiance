@@ -1,16 +1,18 @@
 name: PR Review (OpenCodeReview)
 
-# Advisory AI code review of same-repository PRs via OpenCodeReview (OCR)
+# Advisory AI code review of PRs (including fork PRs) via OpenCodeReview (OCR)
 # using an OpenCode Go service account (short-lived OIDC token exchange,
 # no long-lived API key stored in repository secrets).
 #
-# Fork PRs are intentionally skipped: repository variables/secrets are not
-# available to them, and this keeps the OIDC token exchange off untrusted PRs.
+# pull_request_target runs this base-branch workflow in the base repository
+# context so fork PRs can use the repository's OIDC exchange. The pinned OCR
+# action checks out the trusted base and reads the PR diff from git objects;
+# untrusted PR files are never materialized or executed in the job.
 # Findings are posted as PR review comments; they do not approve or block a PR.
 # Keep this check non-required in branch protection so infra failures stay visible.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - gfx1030
@@ -24,7 +26,6 @@ jobs:
   opencode-review:
     name: OpenCodeReview (Advisory)
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft
     runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
