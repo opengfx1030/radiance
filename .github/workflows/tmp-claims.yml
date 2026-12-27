@@ -1,0 +1,31 @@
+name: tmp-claims
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  claims:
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Probe OIDC claims and exchange
+        shell: bash
+        env:
+          AUDIENCE: https://opencode.ai/console
+        run: |
+          set -euo pipefail
+          curl -sS --max-time 30 --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" -o /tmp/tok.json
+          oidc=$(jq -r .value /tmp/tok.json)
+          payload=$(printf '%s' "$oidc" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          claims=$(printf '%s' "$payload" | base64 -d)
+          echo "claims=$(printf '%s' "$claims" | jq -c '{iss,aud,sub,repository,ref,event_name,base_ref,head_ref,workflow,environment}')"
+          echo -n "exchange_http="
+          curl -sS --max-time 30 -o /tmp/ex.json -w '%{http_code}\n' https://opencode.ai/console/auth/oauth/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+            -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+            -d client_id=sk_61a865b7-10f8-4e9e-bcdb-56f0b2ebfa47 \
+            -d subject_token="$oidc" || true
+          jq -r 'if .access_token then "exchange=ok" else "exchange_body=" + (tojson) end' /tmp/ex.json
