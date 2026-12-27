@@ -18258,11 +18258,12 @@ TEST(gemma3_eight_ranks_prefill_serially) { n_rank_serial_case(8, true); }
 
 /* Under a span a Flash-Next prefill of two intervals runs a pass at a time. At every world its
  * connection reads take a pass each and the indexer scores its pass-tall plane in windows, the MTP
- * head's pass included. At three and four ranks the step is pipelined (step_pipelined): every layer's
+ * head's pass included. At four ranks the step is pipelined (step_pipelined): every layer's
  * all-reduce carries one pass's rows on the second lane at `overlap` 1 and the delta net runs each
  * piece over its own bounds, while the embedding's collective stays whole, on the second lane at
  * no overlap. At two ranks the gated residual's fused write takes the layers' all-reduces and the
- * step runs on one lane. */
+ * step runs on one lane; at three ranks the step runs serially too (the host-mailbox lane
+ * all-reduces would hold the CUs the compute beside them needs). */
 TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_beside_it) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -18321,8 +18322,17 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
                 CHECK(c.joins.empty());
                 continue;
             }
-            /* The three-rank step joins the four-rank pipeline: same 2048-row pieces,
-             * same lane-1 overlap all-reduces, same joins. */
+            if (world == 3) {
+                /* Three ranks run the step serially: the layer collectives stay on lane 0
+                 * without the overlap row, and no lane join is needed. */
+                CHECK(ar > 2);
+                CHECK_EQ(ar_lane0, ar);
+                CHECK_EQ(ar_overlap, 0);
+                CHECK(c.joins.empty());
+                continue;
+            }
+            /* The four-rank step runs the pipeline: same 2048-row pieces, same lane-1
+             * overlap all-reduces, same joins. */
             CHECK_EQ(wide_conv, 0);
             CHECK(ar > 2);
             CHECK_EQ(ar_lane0, 0);
@@ -18330,6 +18340,38 @@ TEST(flashnext_a_spanned_prefill_runs_a_pass_at_a_time_with_its_all_reduces_besi
             CHECK_EQ(ar_overlap, ar - 2);
             CHECK(!c.joins.empty());
         }
+}
+
+/* A one-interval prefill chunk at three ranks (T == piece_rows, not wider than a pass) runs
+ * serially even under a span: three ranks run every prefill step serially (the host-mailbox
+ * lane all-reduces would slow the compute beside them more than the overlap saves). */
+TEST(flashnext_three_ranks_run_a_one_pass_chunk_serially) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(rank, 3);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+        CHECK(m.span_on);
+        CHECK(m.pipe_on);
+        CHECK(!m.full_moe_pipe);
+        const auto k = kit(b, {}, { 2048 }, 0);
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, 3);
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        CHECK(c.step_fail.empty());
+        int lane1 = 0;
+        for (const RecIssue& i : c.issues) lane1 += i.lane == 1;
+        CHECK_EQ(lane1, 0);
+        CHECK(c.joins.empty());
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+    }
 }
 
 /* --prefill-span-pass step (RadBuildCtx::span_pass_step): where a spanned step runs serially, at
@@ -22538,3 +22580,4 @@ TEST(minicpm5moe_declares_and_steps_dspark_drafter) {
         }
     }
 }
+

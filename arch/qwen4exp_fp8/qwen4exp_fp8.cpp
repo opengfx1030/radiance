@@ -2646,6 +2646,12 @@ static bool pipelined(const Model& m, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0) return false;
+    /* At three ranks the lane all-reduces go through the host mailbox on gfx1030 (no peer
+     * access): their spinning blocks hold a large share of the CUs for the whole host transfer
+     * and slow the compute beside them by about 2x, which costs far more than the overlap saves.
+     * Run the step serially (it still reads a connection a pass at a time and windows the
+     * indexer under a span); four ranks keep the two-lane pipeline. */
+    if (m.g.world == 3) return false;
     const int64_t R_eff = pipe_piece_rows(T, R);
     if (T <= R &&
         !(T >= 1024 && batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
