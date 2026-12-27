@@ -1,0 +1,85 @@
+name: PR Review (OpenCodeReview)
+
+# Advisory AI code review of same-repository PRs via OpenCodeReview (OCR)
+# using an OpenCode Go service account (short-lived OIDC token exchange,
+# no long-lived API key stored in repository secrets).
+#
+# Fork PRs are intentionally skipped: repository variables/secrets are not
+# available to them, and this keeps the OIDC token exchange off untrusted PRs.
+# Findings are posted as PR review comments; they do not approve or block a PR.
+# Keep this check non-required in branch protection so infra failures stay visible.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - gfx1030
+      - 'feat/**'
+
+concurrency:
+  group: ocr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  opencode-review:
+    name: OpenCodeReview (Advisory)
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Sign in to OpenCode
+        id: signin
+        shell: bash
+        env:
+          AUDIENCE: https://opencode.ai/console
+        run: |
+          set -euo pipefail
+          oidc=$(curl -sSf --max-time 60 --retry 3 --retry-delay 2 --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+          if [ -z "$oidc" ] || [ "$oidc" = "null" ]; then
+            echo "::error::OIDC token request returned no value" >&2
+            exit 1
+          fi
+          token=$(curl -sSf --max-time 60 --retry 3 --retry-all-errors --retry-delay 2 https://opencode.ai/console/auth/oauth/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+            -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+            -d client_id=sk_61a865b7-10f8-4e9e-bcdb-56f0b2ebfa47 \
+            -d subject_token="$oidc" | jq -r .access_token)
+          if [ -z "$token" ] || [ "$token" = "null" ]; then
+            echo "::error::OpenCode token exchange returned no access_token" >&2
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      # Self-hosted runners install node/npm system-wide, so a global
+      # `npm install -g` (done by the OCR action) hits EACCES on /usr/lib.
+      # Give npm a runner-owned prefix and put it on PATH for later steps.
+      - name: Prepare npm global prefix
+        shell: bash
+        run: |
+          echo "NPM_CONFIG_PREFIX=$HOME/.npm-global" >> "$GITHUB_ENV"
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+
+      - name: OpenCodeReview
+        uses: alibaba/open-code-review@6678704e617c22fdfd339dddf45b8a8d2fe8e99e # v1.15.3
+        with:
+          llm_url: https://opencode.ai/inference/go/openai/v1
+          llm_auth_token: ${{ steps.signin.outputs.token }}
+          llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-v4.1-flash' }}
+          llm_protocol: openai
+          llm_use_anthropic: 'false'
+          llm_extra_headers: x-opencode-session=ocr-pr-${{ github.event.pull_request.number }}
+          llm_extra_body: '{}'
+          llm_reasoning_effort: low
+          sticky_summary: 'true'
+          checkpoint_range: 'true'
+          incremental: 'true'
+          resolve_outdated: 'true'
+          effort: medium

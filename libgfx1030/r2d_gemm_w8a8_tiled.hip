@@ -173,12 +173,13 @@ __global__ __launch_bounds__(WM * WN * 32) void r2d_gemm_w8a8_tiled_kernel(
       v4i8_t af[TM];
 #pragma unroll
       for (int i = 0; i < TM; i++) {
-        /* The A tile is staged row-major, so the gfx11 fragment is the row's sixteen
-         * consecutive bytes: four dwords, each through the row XOR swizzle. */
+        /* The A tile is staged row-major in quant_act_i8's step order [Q0, Q2, Q1, Q3]; swap the
+         * middle two dwords (each through the row XOR swizzle) to restore consecutive K order. */
         const int row = (wm * TM + i) * 16 + (lane & 15);
-#pragma unroll
-        for (int d = 0; d < 4; d++)
-          af[i][d] = (int)lds_a[buf][ASW(row, u * 4 + d)];
+        af[i][0] = (int)lds_a[buf][ASW(row, u * 4 + 0)];
+        af[i][1] = (int)lds_a[buf][ASW(row, u * 4 + 2)];
+        af[i][2] = (int)lds_a[buf][ASW(row, u * 4 + 1)];
+        af[i][3] = (int)lds_a[buf][ASW(row, u * 4 + 3)];
       }
 #pragma unroll
       for (int j = 0; j < TN; j++) {

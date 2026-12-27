@@ -3621,8 +3621,7 @@ __device__ __forceinline__ float hcf_qperm(float v) {
 template <int MR, class CH = R2dUnchained>
 __global__ __launch_bounds__(128)
 void hcf_up_dec1_kernel(
-    const float* __restrict__ P, long pslice, int pw, int ns,
-    const uint8_t* __restrict__ up, long uld,
+    const uint16_t* __restrict__ Dd, const uint8_t* __restrict__ up, long uld,
     uint16_t* __restrict__ out_sg, int HN) {
     if constexpr (CH::on) r2d_chain_wait();
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -3635,14 +3634,14 @@ void hcf_up_dec1_kernel(
     const float ws2 = hcf_qperm<0xAA>(my_sc);
     const float ws3 = hcf_qperm<0xFF>(my_sc);
 
-    /* Overlap first W_up GDDR6 fetch with folded dsum reduction + sDd LDS staging barrier. */
+    __shared__ __align__(16) uint16_t sDd[MR * 320];
+    constexpr int kDdVecs = (MR * 320) / 8;
+    for (int idx = tid; idx < kDdVecs; idx += 128)
+        ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
+    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier when MR <= 8 (high occupancy). */
     r2d_u32x4 cur_v{};
     if constexpr (MR <= 8)
         cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
-    __shared__ __align__(16) uint16_t sDd[MR * 320];
-#pragma unroll 1
-    for (int m = 0; m < MR; ++m)
-        hcf_dsum_dec1_to_sdd(P, pslice, pw, ns, m, sDd, tid);
     __syncthreads();
 
     float acc[MR];
@@ -4248,6 +4247,14 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         pf_Wdn_q  = it->second.wdn_q;
                         pf_Wdn_s  = it->second.wdn_s;
                         cache_hit = true;
+                        /* Same launch as the miss path, so a recorded pass issues the same
+                         * dispatches whether or not the cache was filled during its recording;
+                         * the kernel returns at once once done_flag is set. */
+                        if (it->second.done_flag)
+                            hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
+                                upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
+                                dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
+                                (int)HN, (int)lr, pd, nup_blk, it->second.done_flag);
                     }
                 } else {
                     size_t woff = 0;
@@ -4255,25 +4262,31 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
                     const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
                     const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
+                    const size_t o_done  = woff; woff = up256(woff + 2 * sizeof(uint32_t));
                     const size_t alloc_bytes = woff;
                     int cur_dev = 0;
                     if (hipGetDevice(&cur_dev) == hipSuccess) {
                         size_t free_b = 0, tot_b = 0;
                         if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                            free_b >= alloc_bytes + (128ull << 20)) {
+                            free_b >= alloc_bytes + (256ull << 20)) {
                             uint8_t* ptr = nullptr;
                             if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
                                 int8_t* wup_q = (int8_t*)(ptr + o_wup_q);
                                 float*  wup_s = (float*)(ptr + o_wup_s);
                                 int8_t* wdn_q = (int8_t*)(ptr + o_wdn_q);
                                 float*  wdn_s = (float*)(ptr + o_wdn_s);
+                                uint32_t* done = (uint32_t*)(ptr + o_done);
+                                if (hipMemset(done, 0, 2 * sizeof(uint32_t)) != hipSuccess) {
+                                    (void)hipFree(ptr);
+                                    return R2D_NO(RAD_E_DEVICE);
+                                }
                                 /* Decode once on `st` (never HIP's null stream 0, which would make ROClr create
                                  * extra HSA + SDMA queues on gfx1030 and fill all 8/8 HQDs). Same-stream callers
                                  * are ordered by stream order; cross-stream callers sync `first_stream` once. */
                                 hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
                                     upp, uld, wup_q, wup_s, (int)r2d_hc8::up_group(lr),
                                     dp, dld, wdn_q, wdn_s, (int)r2d_hc8::down_group(HN),
-                                    (int)HN, (int)lr, pd, nup_blk, nullptr);
+                                    (int)HN, (int)lr, pd, nup_blk, done);
                                 if (hipGetLastError() == hipSuccess) {
                                     HcWCacheEntry ent{};
                                     ent.dev          = cur_dev;
@@ -4282,7 +4295,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                     ent.wup_s        = wup_s;
                                     ent.wdn_q        = wdn_q;
                                     ent.wdn_s        = wdn_s;
-                                    ent.done_flag    = nullptr;
+                                    ent.done_flag    = done;
                                     ent.bytes        = alloc_bytes;
                                     ent.first_stream = (void*)st;
                                     ent.host_synced  = false;
@@ -4300,9 +4313,9 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         } else {
                             static bool warned = false;
                             if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
-                                std::fprintf(stderr, "r2d_hc_read: HcWCache starved on dev %d (free=%.1f MiB, need=%.1f MiB)\n",
+                                std::fprintf(stderr, "r2d_hc_read: HcWCache headroom guard on dev %d (free=%.1f MiB, need=%.1f MiB); using scratch decode\n",
                                              cur_dev, (double)free_b / (1024*1024),
-                                             (double)(alloc_bytes + (128ull << 20)) / (1024*1024));
+                                             (double)(alloc_bytes + (256ull << 20)) / (1024*1024));
                         }
                     }
                 }
@@ -4624,8 +4637,10 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             break;                                                                                 \
         }                                                                                          \
     }                                                                                              \
+    hcf_dsum_dec1_kernel<MR_, CH><<<dim3((unsigned)rows), 128, 0, st>>>(P, pslice, pw, S, Dd);     \
+    if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 32)), 128, 0, st>>>(                        \
-        P, pslice, pw, S, upp, uld, Sg, (int)HN);                                                  \
+        Dd, upp, uld, Sg, (int)HN);                                                                \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(       \
         Sg, Nf, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,                             \

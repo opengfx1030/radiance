@@ -227,11 +227,13 @@ __global__ __launch_bounds__(WM * WN * 32) void r2d_gemm_w4a8_tiled_kernel(
       v4i_t af[TM];
 #pragma unroll
       for (int i = 0; i < TM; i++) {
-        /* The A tile is staged row-major: the fragment is four consecutive LDS dwords. */
+        /* The A tile is staged row-major in quant_act_i8's step order [Q0, Q2, Q1, Q3]; swap the
+         * middle two dwords to match the consecutive K order the WMMA fragment expects. */
         const int row = (wm * TM + i) * 16 + (lane & 15);
-#pragma unroll
-        for (int d = 0; d < 4; d++)
-          af[i][d] = (int)lds_a[buf][ASW(row, u * 4 + d)];
+        af[i][0] = (int)lds_a[buf][ASW(row, u * 4 + 0)];
+        af[i][1] = (int)lds_a[buf][ASW(row, u * 4 + 2)];
+        af[i][2] = (int)lds_a[buf][ASW(row, u * 4 + 1)];
+        af[i][3] = (int)lds_a[buf][ASW(row, u * 4 + 3)];
       }
 #pragma unroll
       for (int j = 0; j < TN; j++) {
