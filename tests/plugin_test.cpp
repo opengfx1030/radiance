@@ -1851,11 +1851,12 @@ TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
                      " 5242880:ar_twoshot_8rank_ti8" + suf + " ");
             for (const Band& band : b) CHECK_EQ(band.dom[RAD_DOMAIN_DEVICE].ranged_div, 0ll);
         }
-        /* The three-rank fused writes resolve on the exact wire only; the lossy wire keeps its
-         * unfused pair, and each row has its host twin when peer access is off. */
-        auto hc_bands = [&](const std::string& op, int wire) {
+        /* The three-rank fused writes resolve on both wires: the exact row on `wire` 0 and the
+         * tiered-int8 row on `wire` 6 (which needs n divisible by 32), each with its host twin
+         * when peer access is off. */
+        auto hc_bands = [&](const std::string& op, int wire, int64_t n = 2560) {
             Geometry g;
-            g.set_i("n", 2560);
+            g.set_i("n", n);
             g.set_i("hc", 4);
             g.set_i("world_size", 3);
             g.set_s("dtype", "bf16");
@@ -1870,13 +1871,29 @@ TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
                  "32:ar_hc_write_3rank" + suf + " ");
         CHECK_EQ(band_names(hc_bands("ar_gather_hc_write", 0)),
                  "32:ar_gather_hc_write_3rank" + suf + " ");
+        CHECK_EQ(band_names(hc_bands("ar_hc_write", 6)),
+                 "32:ar_hc_write_3rank_ti8" + suf + " ");
+        CHECK_EQ(band_names(hc_bands("ar_gather_hc_write", 6)),
+                 "32:ar_gather_hc_write_3rank_ti8" + suf + " ");
+        /* Both fused forms carry chained kernels (r2d_chain_wait/done, fenced), as the exact
+         * ones do: the engine chains decode steps through them. */
+        for (const char* base : { "ar_hc_write_3rank_ti8", "ar_gather_hc_write_3rank_ti8" }) {
+            const std::string want = std::string(base) + suf;
+            bool seen = false, chained = false;
+            for (const KernelRow& k : r.rows())
+                if (k.info->name && want == k.info->name) {
+                    seen = true;
+                    chained = k.chain && k.chain_fenced;
+                }
+            CHECK(seen);
+            CHECK(chained);
+        }
+        /* The tiered-int8 row tiles n by 32: a width that does not divide has no lossy fused
+         * row, and the caller keeps its unfused pair. */
         for (const char* op : { "ar_hc_write", "ar_gather_hc_write" }) {
-            const std::vector<Band> none = hc_bands(op, 6);
+            const std::vector<Band> none = hc_bands(op, 6, 2568);
             CHECK(!none.empty());
-            for (const Band& b : none) {
-                CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
-                CHECK(has(b.miss[RAD_DOMAIN_DEVICE], "wire"));
-            }
+            for (const Band& b : none) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
         }
         for (int64_t numel : { 65504ll, 65536ll, 65544ll }) {
             Geometry g;

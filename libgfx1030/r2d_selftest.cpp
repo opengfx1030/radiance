@@ -41224,7 +41224,8 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
             ArHc& x = t[(size_t)r];
             x.row = row; x.rank = r; x.dev = dv[(size_t)r]; x.world = world;
             x.shared = shared ? &bar : nullptr;
-            x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act; x.use_scratch = sh.scratch;
+            x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act;
+            x.use_scratch = sh.scratch;
             x.y_in.resize((size_t)(M * n));
             x.inj.resize((size_t)(M * hc));
             x.h0.resize((size_t)(M * hc * n));
@@ -41341,6 +41342,385 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
                skew == 0, std::to_string(skew) + " elements differ between ranks");
         }
         if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+    }
+}
+
+/* ---- the fused write and gather on the three-rank tiered-int8 wire ----
+ * ar_hc_write_3rank_ti8 and ar_gather_hc_write_3rank_ti8 against the chain they replace, run on
+ * the same cards: moe_gather (for the gather row), the standalone three-rank ti8 all-reduce, then
+ * hc_write's arithmetic on the host over the message the wire left. The fused row must equal that
+ * chain byte for byte on every rank -- the same wire arithmetic (the owner's shard and the peers'
+ * decoded from the same words) and the same hc_write pack -- and the message must be the same
+ * bytes across ranks. Shapes cover the lossy band (above the 128 KiB floor, whole 32-element
+ * groups), a decode step under the floor (the exact fused fallback, where the standalone ti8 row
+ * falls back to the exact one-shot as well), and the shared arm absent / "none" / "sigmoid". */
+struct ArHcTi8 {
+    const RadKernelInfo* row = nullptr;      /* the fused row under test */
+    const RadKernelInfo* ti8 = nullptr;      /* ar_twoshot_3rank_ti8, the all-reduce oracle */
+    const RadKernelInfo* moe = nullptr;      /* moe_gather_bf16, the gather oracle */
+    const RadKernelInfo* hcw = nullptr;      /* hc_write_bf16, the engine's plain write */
+    int rank = 0, dev = 0, world = 3;
+    int64_t M = 0, n = 0, hc = 2, top_k = 0, min_bytes = 131072;
+    const char* act = nullptr;
+    StBarrier* shared = nullptr;
+    hipStream_t st = nullptr;
+    void* inst = nullptr;
+    void* inst_ti8 = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    std::vector<uint16_t> y_in, inj, h0;
+    std::vector<uint16_t> ye, ew, sh, sg;
+    std::vector<int32_t> sorted;
+    std::vector<uint16_t> y_out, h_out;   /* what the fused row leaves */
+    std::vector<uint16_t> y_ref;          /* what the unfused chain leaves as the message */
+    std::vector<uint16_t> h_card;         /* hc_write_bf16 over y_ref on the card */
+    int64_t rep_diff = 0;                 /* elements differing across repeated launches */
+};
+
+static void ar_hc_ti8_worker(ArHcTi8* t) {
+    if (st_set_device(t->dev) != hipSuccess ||
+        (t->shared && hipStreamCreateWithFlags(&t->st, hipStreamNonBlocking) != hipSuccess)) {
+        t->rc_init = RAD_E_DEVICE;
+        if (t->shared) t->shared->wait();
+        return;
+    }
+    const bool gather = t->top_k > 0;
+    const int64_t Tn = t->M * t->top_k;
+    const int64_t numel = t->M * t->n;
+    /* The fused row on wire 6 with the architecture's default floor, and beside it the standalone
+     * ti8 row on the same bound. */
+    std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", t->M), PI("n", t->n),
+                                 PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 6),
+                                 PI("min_bytes", t->min_bytes) };
+    if (gather) ps.push_back(PI("top_k", t->top_k));
+    if (t->act) ps.push_back(PS("act", t->act));
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
+    std::vector<RadParam> ps8 = { PI("world_size", t->world), PI("numel", numel),
+                                  PS("dtype", "bf16"), PI("exact", 0),
+                                  PI("min_bytes", t->min_bytes) };
+    if (t->rc_init == RAD_OK)
+        t->rc_init = t->ti8->init(ps8.data(), (int)ps8.size(), t->rank, t->world, &t->inst_ti8);
+    if (t->rc_init != RAD_OK) {
+        if (t->shared) t->shared->wait();
+        return;
+    }
+    void *y = nullptr, *y_ref = nullptr, *inj = nullptr, *h = nullptr;
+    void *ye = nullptr, *ew = nullptr, *so = nullptr, *sh = nullptr, *sg = nullptr, *scr = nullptr;
+    const size_t yb = (size_t)(numel * 2), hb = (size_t)(numel * t->hc * 2);
+    bool mem = hipMalloc(&y, yb) == hipSuccess && hipMalloc(&y_ref, yb) == hipSuccess &&
+               hipMalloc(&inj, (size_t)(t->M * t->hc * 2)) == hipSuccess &&
+               hipMalloc(&h, hb) == hipSuccess;
+    if (gather) mem = mem && hipMalloc(&ye, (size_t)(Tn * t->n * 2)) == hipSuccess &&
+                     hipMalloc(&ew, (size_t)(Tn * 2)) == hipSuccess &&
+                     hipMalloc(&so, (size_t)(Tn * 4)) == hipSuccess &&
+                     (!t->act || (hipMalloc(&sh, yb) == hipSuccess &&
+                                  hipMalloc(&sg, (size_t)(t->M * 2)) == hipSuccess));
+    if (t->shared) {
+        ps.push_back(PI("nblocks", st_shared_nblocks(t->world, 1024, 24)));
+        t->shared->wait();
+    }
+    if (!mem) { t->rc_launch = RAD_E_NOMEM; }
+    else {
+        st_memcpy(y, t->y_in.data(), yb, hipMemcpyHostToDevice);
+        st_memcpy(y_ref, t->y_in.data(), yb, hipMemcpyHostToDevice);
+        st_memcpy(inj, t->inj.data(), (size_t)(t->M * t->hc * 2), hipMemcpyHostToDevice);
+        st_memcpy(h, t->h0.data(), hb, hipMemcpyHostToDevice);
+        if (gather) {
+            st_memcpy(ye, t->ye.data(), (size_t)(Tn * t->n * 2), hipMemcpyHostToDevice);
+            st_memcpy(ew, t->ew.data(), (size_t)(Tn * 2), hipMemcpyHostToDevice);
+            st_memcpy(so, t->sorted.data(), (size_t)(Tn * 4), hipMemcpyHostToDevice);
+            if (t->act) {
+                st_memcpy(sh, t->sh.data(), yb, hipMemcpyHostToDevice);
+                st_memcpy(sg, t->sg.data(), (size_t)(t->M * 2), hipMemcpyHostToDevice);
+            }
+            /* Oracle step 1: moe_gather on the card fills y_ref with the message. */
+            std::vector<RadTensor> gts = {
+                T(ye, RAD_BF16, { Tn, t->n }), T(ew, RAD_BF16, { t->M, t->top_k }),
+                T(so, RAD_I32, { Tn }), T(sh, RAD_BF16, { t->M, t->n }),
+                T(sg, RAD_BF16, { t->M, 1 }), T(y_ref, RAD_BF16, { t->M, t->n }) };
+            if (!t->act) { absent(gts[3]); absent(gts[4]); }
+            std::vector<RadParam> gps = { PI("M", t->M), PI("n", t->n), PI("top_k", t->top_k),
+                                          PS("dtype", "bf16") };
+            if (t->act) gps.push_back(PS("act", t->act));
+            RadArgs ga;
+            std::memset(&ga, 0, sizeof(ga));
+            ga.t = gts.data(); ga.n_t = (int)gts.size();
+            ga.p = gps.data(); ga.n_p = (int)gps.size();
+            ga.rank = t->rank; ga.world_size = t->world;
+            const int64_t gneed = t->moe->scratch ? t->moe->scratch(&ga) : 0;
+            if (gneed > 0) {
+                if (hipMalloc(&scr, (size_t)gneed) != hipSuccess) t->rc_launch = RAD_E_NOMEM;
+                else {
+                    st_memset(scr, 0, (size_t)gneed);
+                    ga.scratch = scr; ga.scratch_bytes = gneed;
+                }
+            }
+            if (t->rc_launch == RAD_OK) {
+                const int grc = t->moe->launch(&ga, t->st);
+                if (grc != RAD_OK) t->rc_launch = grc;
+            }
+        }
+        if (t->rc_launch == RAD_OK) {
+            /* Oracle step 2: the standalone three-rank ti8 all-reduce over the same message. */
+            RadTensor rts[1] = { T(y_ref, RAD_BF16, { numel }) };
+            RadArgs ra;
+            std::memset(&ra, 0, sizeof(ra));
+            ra.t = rts; ra.n_t = 1;
+            ra.p = ps8.data(); ra.n_p = (int)ps8.size();
+            ra.instance = t->inst_ti8; ra.rank = t->rank; ra.world_size = t->world;
+            const int rrc = t->ti8->launch(&ra, t->st);
+            if (rrc != RAD_OK) t->rc_launch = rrc;
+        }
+        if (t->rc_launch == RAD_OK && t->hcw) {
+            /* Oracle step 3: the engine's plain hc_write row over the reduced message. */
+            void* hc_h = nullptr;
+            if (hipMalloc(&hc_h, hb) != hipSuccess) t->rc_launch = RAD_E_NOMEM;
+            else {
+                st_memcpy(hc_h, t->h0.data(), hb, hipMemcpyHostToDevice);
+                RadTensor hts[3] = { T(y_ref, RAD_BF16, { t->M, t->n }),
+                                     T(inj, RAD_BF16, { t->M, t->hc }),
+                                     T(hc_h, RAD_BF16, { t->M, t->hc * t->n }) };
+                std::vector<RadParam> hps = { PI("M", t->M), PI("n", t->n), PI("hc", t->hc),
+                                              PS("dtype", "bf16") };
+                RadArgs ha;
+                std::memset(&ha, 0, sizeof(ha));
+                ha.t = hts; ha.n_t = 3;
+                ha.p = hps.data(); ha.n_p = (int)hps.size();
+                ha.rank = t->rank; ha.world_size = t->world;
+                const int hrc = t->hcw->launch(&ha, t->st);
+                if (hrc != RAD_OK) t->rc_launch = hrc;
+                t->h_card.resize((size_t)(numel * t->hc));
+                st_memcpy(t->h_card.data(), hc_h, hb, hipMemcpyDeviceToHost);
+                st_free(hc_h);
+            }
+        }
+        if (t->rc_launch == RAD_OK) {
+            /* The fused row over y (its gather prologue overwrites y when gather). */
+            std::vector<RadTensor> ts;
+            if (gather) {
+                ts = { T(ye, RAD_BF16, { Tn, t->n }), T(ew, RAD_BF16, { t->M, t->top_k }),
+                       T(so, RAD_I32, { Tn }), T(sh, RAD_BF16, { t->M, t->n }),
+                       T(sg, RAD_BF16, { t->M, 1 }), T(y, RAD_BF16, { t->M, t->n }),
+                       T(inj, RAD_BF16, { t->M, t->hc }),
+                       T(h, RAD_BF16, { t->M, t->hc * t->n }) };
+                if (!t->act) { absent(ts[3]); absent(ts[4]); }
+            } else {
+                ts = { T(y, RAD_BF16, { t->M, t->n }), T(inj, RAD_BF16, { t->M, t->hc }),
+                       T(h, RAD_BF16, { t->M, t->hc * t->n }) };
+            }
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps.data(); a.n_p = (int)ps.size();
+            a.instance = t->inst; a.rank = t->rank; a.world_size = t->world;
+            t->y_out.resize((size_t)numel);
+            t->h_out.resize((size_t)(numel * t->hc));
+            t->y_ref.resize((size_t)numel);
+            st_memcpy(t->y_ref.data(), y_ref, yb, hipMemcpyDeviceToHost);
+            /* Three launches on one instance, each over a fresh copy of the input, as the engine
+             * runs a whole step on one instance (parity and slot reuse). */
+            for (int rep = 0; rep < 3; ++rep) {
+                st_memcpy(y, t->y_in.data(), yb, hipMemcpyHostToDevice);
+                st_memcpy(h, t->h0.data(), hb, hipMemcpyHostToDevice);
+                t->rc_launch = t->row->launch(&a, t->st);
+                if (t->rc_launch != RAD_OK) break;
+                st_stream_sync(t->st);
+                std::vector<uint16_t> yo((size_t)numel), ho((size_t)(numel * t->hc));
+                st_memcpy(yo.data(), y, yb, hipMemcpyDeviceToHost);
+                st_memcpy(ho.data(), h, hb, hipMemcpyDeviceToHost);
+                if (rep == 0) { t->y_out = yo; t->h_out = ho; }
+                else {
+                    int64_t diff = 0;
+                    for (size_t i = 0; i < yo.size(); ++i) if (yo[i] != t->y_out[i]) ++diff;
+                    for (size_t i = 0; i < ho.size(); ++i) if (ho[i] != t->h_out[i]) ++diff;
+                    if (diff) t->rep_diff += diff;
+                }
+            }
+        }
+    }
+    for (void* p : { y, y_ref, inj, h, ye, ew, so, sh, sg, scr }) if (p) st_free(p);
+    if (t->st) hip_ck(hipStreamDestroy(t->st), "hipStreamDestroy", __LINE__);
+}
+
+static void ar_hc_write_ti8_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                                 int world, bool want_gather) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    const bool host = std::strstr(name, "_host") != nullptr;
+    const RadKernelInfo* ti8 = find(pl, host ? "ar_twoshot_3rank_ti8_host"
+                                              : "ar_twoshot_3rank_ti8");
+    if (!ti8) { ok(name, false, "the standalone ti8 row is absent"); return; }
+    const RadKernelInfo* moe = want_gather ? find(pl, "moe_gather_bf16") : nullptr;
+    if (want_gather && !moe) { ok(name, false, "moe_gather_bf16 is absent"); return; }
+    const RadKernelInfo* hcw = find(pl, "hc_write_bf16");
+    const std::vector<int> dv = st_world_devs(devs, world);
+    if ((int)dv.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx103x cards").c_str());
+        return;
+    }
+    const bool shared = st_has_shared_dev(dv, world);
+    struct Shape { int64_t M, n, hc, top_k; const char* act; int64_t min_bytes; };
+    std::vector<Shape> shapes;
+    if (!want_gather) {
+        /* 26 x 2560 = 130 KiB: above the 128 KiB floor and whole 32-element groups (2080 of them);
+         * 32 x 2560 is a full verify step; 8 x 2560 is a decode step under the floor, where the
+         * fused row falls back to the exact form; 1, 2 and 4 rows are the engine's decode and
+         * verify step heights above a 4 KiB floor. */
+        shapes = { { 26, 2560, 4, 0, nullptr, 131072 }, { 32, 2560, 4, 0, nullptr, 131072 },
+                   { 26, 2560, 2, 0, nullptr, 131072 }, { 8, 2560, 2, 0, nullptr, 131072 },
+                   { 1, 2560, 4, 0, nullptr, 4096 }, { 2, 2560, 4, 0, nullptr, 4096 },
+                   { 4, 2560, 4, 0, nullptr, 4096 } };
+    } else {
+        /* Above the floor with the shared arm absent, "none" and "sigmoid", one decode step under
+         * the floor (the exact fused gather fallback), and the engine's 1- and 4-row heights above
+         * a 4 KiB floor. */
+        shapes = { { 26, 2560, 2, 10, nullptr, 131072 }, { 32, 2560, 4, 6, "none", 131072 },
+                   { 26, 2560, 4, 10, "sigmoid", 131072 }, { 8, 2560, 2, 10, "sigmoid", 131072 },
+                   { 1, 2560, 4, 10, "sigmoid", 4096 }, { 4, 2560, 4, 10, "sigmoid", 4096 } };
+    }
+    const std::string nm(name);
+    for (const Shape& sh : shapes) {
+        const int64_t M = sh.M, n = sh.n, hc = sh.hc, k = sh.top_k, Tn = M * k;
+        const bool gather = k > 0;
+        const std::string at = " M=" + std::to_string(M) + " n=" + std::to_string(n) +
+                               " hc=" + std::to_string(hc) +
+                               (gather ? " top_k=" + std::to_string(k) +
+                                 (sh.act ? std::string(", shared ") + sh.act
+                                         : std::string(", no shared arm"))
+                                       : std::string());
+
+        /* The routing as in ar_hc_write_case: replicated across ranks, the live slots sorted by
+         * expert first and -1 after. */
+        std::vector<int32_t> sorted((size_t)(gather ? Tn : 0), -1);
+        if (gather) {
+            std::vector<int32_t> ex((size_t)Tn);
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)M * 1315423911ull) ^
+                          ((uint64_t)n * 2654435761ull) ^ (uint64_t)k;
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            for (int64_t i = 0; i < Tn; ++i) {
+                const uint64_t v = rnd();
+                ex[(size_t)i] = (v % 31 == 0) ? -1 : (int32_t)((v >> 8) % 64);
+            }
+            int64_t pos = 0;
+            for (int32_t e = 0; e < 64; ++e)
+                for (int64_t i = 0; i < Tn; ++i)
+                    if (ex[(size_t)i] == e) sorted[(size_t)pos++] = (int32_t)i;
+        }
+
+        StBarrier bar(world);
+        std::vector<ArHcTi8> t((size_t)world);
+        std::vector<std::thread> th;
+        for (int r = 0; r < world; ++r) {
+            ArHcTi8& x = t[(size_t)r];
+            x.row = row; x.ti8 = ti8; x.moe = moe; x.hcw = hcw;
+            x.rank = r; x.dev = dv[(size_t)r]; x.world = world;
+            x.shared = shared ? &bar : nullptr;
+            x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = sh.act;
+            x.min_bytes = sh.min_bytes;
+            x.y_in.resize((size_t)(M * n));
+            x.inj.resize((size_t)(M * hc));
+            x.h0.resize((size_t)(M * hc * n));
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 0x9E3779B97F4A7C15ull) ^
+                          ((uint64_t)M * 1315423911ull) ^ ((uint64_t)n * 2654435761ull);
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            for (int64_t i = 0; i < M * n; ++i)
+                x.y_in[(size_t)i] = gather ? (uint16_t)0x7f7fu      /* overwritten or it is junk */
+                                           : h_to_bf16(ar_pattern_value(r, i));
+            for (int64_t i = 0; i < M * hc; ++i)
+                x.inj[(size_t)i] = h_to_bf16(ar_pattern_value(r + 1, i));
+            for (int64_t i = 0; i < M * hc * n; ++i)
+                x.h0[(size_t)i] = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+            if (gather) {
+                x.sorted = sorted;
+                x.ye.resize((size_t)(Tn * n));
+                x.ew.resize((size_t)Tn);
+                for (auto& v : x.ye) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+                for (auto& v : x.ew) v = h_to_bf16((float)(rnd() % 1000 + 1) / 1024.0f);
+                if (sh.act) {
+                    x.sh.resize((size_t)(M * n));
+                    x.sg.resize((size_t)M);
+                    for (auto& v : x.sh) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 256.0f);
+                    for (auto& v : x.sg) v = h_to_bf16(((int64_t)(rnd() % 801) - 400) / 100.0f);
+                }
+            }
+            th.emplace_back(ar_hc_ti8_worker, &x);
+        }
+        for (std::thread& x : th) x.join();
+
+        bool up = true, ran = true;
+        std::string rcs;
+        for (const ArHcTi8& x : t) {
+            up = up && x.rc_init == RAD_OK; ran = ran && x.rc_launch == RAD_OK;
+            rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+        }
+        ok((nm + at + " init (peer rendezvous)").c_str(), up, "init/launch rc " + rcs);
+        if (!up) {
+            if (row->fini) for (ArHcTi8& x : t) { if (x.inst) row->fini(x.inst);
+                                                   if (x.inst_ti8) ti8->fini(x.inst_ti8); }
+            continue;
+        }
+        ok((nm + at + " launch").c_str(), ran, "init/launch rc " + rcs);
+        if (!ran) {
+            if (row->fini) for (ArHcTi8& x : t) { if (x.inst) row->fini(x.inst);
+                                                   if (x.inst_ti8) ti8->fini(x.inst_ti8); }
+            continue;
+        }
+
+        /* Every rank's message equals the unfused chain's (moe_gather + the standalone ti8
+         * all-reduce), byte for byte, and is the same bytes across ranks; the written h is
+         * hc_write's arithmetic over that message. */
+        const bool lossy = (M * n * 2) >= sh.min_bytes;
+        int64_t bad_y = 0, bad_h = 0, skew = 0, first = -1;
+        for (int r = 0; r < world; ++r) {
+            const ArHcTi8& x = t[(size_t)r];
+            for (int64_t i = 0; i < M * n; ++i) {
+                if (x.y_out[(size_t)i] != x.y_ref[(size_t)i]) {
+                    ++bad_y; if (first < 0) first = i;
+                }
+                if (r > 0 && x.y_out[(size_t)i] != t[0].y_out[(size_t)i]) ++skew;
+            }
+            for (int64_t tok = 0; tok < M; ++tok)
+                for (int64_t e = 0; e < n; ++e) {
+                    const uint16_t yv = x.y_ref[(size_t)(tok * n + e)];
+                    for (int64_t c = 0; c < hc; ++c) {
+                        const int64_t o = (tok * hc + c) * n + e;
+                        const float wantf = h_bf16(x.h0[(size_t)o]) +
+                                            h_bf16(x.inj[(size_t)(tok * hc + c)]) * h_bf16(yv);
+                        const uint16_t want = h_bf16_away(wantf);
+                        if (x.h_out[(size_t)o] != want) {
+                            ++bad_h; if (first < 0) first = o;
+                        }
+                    }
+                }
+        }
+        int64_t bad_h_card = 0, first_hc = -1;
+        if (hcw) {
+            for (int r = 0; r < world; ++r) {
+                const ArHcTi8& x = t[(size_t)r];
+                if (x.h_card.size() != x.h_out.size()) { ++bad_h_card; continue; }
+                for (size_t o = 0; o < x.h_out.size(); ++o)
+                    if (x.h_out[o] != x.h_card[o]) { ++bad_h_card; if (first_hc < 0) first_hc = (int64_t)o; }
+            }
+            char dc[128];
+            std::snprintf(dc, sizeof dc, "%lld wrong (first at %lld) vs hc_write_bf16 on the card",
+                          (long long)bad_h_card, (long long)first_hc);
+            ok((nm + at + ": the fused h equals hc_write_bf16 over the reduced message").c_str(),
+               bad_h_card == 0, dc);
+        }
+        char d[192];
+        std::snprintf(d, sizeof d, "%lld + %lld wrong (first at %lld), %lld elements differ between "
+                      "ranks; transport=%s", (long long)bad_y, (long long)bad_h,
+                      (long long)first, (long long)skew, lossy ? "ti8" : "exact (under the floor)");
+        const std::string chain = gather
+            ? "moe_gather, the standalone ti8 all-reduce and hc_write"
+            : "the standalone ti8 all-reduce and hc_write";
+        ok((nm + at + ": the fused row equals " + chain + ", byte for byte").c_str(),
+           bad_y == 0 && bad_h == 0 && skew == 0, d);
+        int64_t rep_diff = 0;
+        for (const ArHcTi8& x : t) rep_diff += x.rep_diff;
+        ok((nm + at + ": three launches on one instance agree").c_str(), rep_diff == 0,
+           std::to_string(rep_diff) + " elements differ between repeated launches");
+        if (row->fini) for (ArHcTi8& x : t) { if (x.inst) row->fini(x.inst);
+                                               if (x.inst_ti8) ti8->fini(x.inst_ti8); }
     }
 }
 
@@ -48352,6 +48732,17 @@ static void device_phase(const Plugin& pl) {
                             : std::strstr(base, "3rank") ? 3 : 2;
             ar_hc_write_case(pl, devs, n.c_str(), world,
                              std::strstr(base, "gather") != nullptr);
+        }
+    }
+    /* The three-rank lossy fused writes: the tiered-int8 wire with the write epilogue (and the
+     * gather prologue), against moe_gather, the standalone ti8 all-reduce and hc_write. */
+    for (const char* base : { "ar_hc_write_3rank_ti8", "ar_gather_hc_write_3rank_ti8" }) {
+        for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
+            if (!sel(n.c_str())) continue;
+            if (!g_case) std::printf("\ncross-rank, fused with the gated residual write (wire 6)\n");
+            std::printf("  %s\n", n.c_str());
+            ar_hc_write_ti8_case(pl, devs, n.c_str(), 3,
+                                 std::strstr(base, "gather") != nullptr);
         }
     }
     for (const char* n : { "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction_4rank_host" }) {

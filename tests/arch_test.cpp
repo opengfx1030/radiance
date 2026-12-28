@@ -4814,11 +4814,43 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK(rad::arch::ar_exact_write_takes(g3, 25));     /* 125 KiB, under the floor */
         CHECK(!rad::arch::ar_exact_write_takes(g3, 26));    /* 130 KiB, goes on the ti8 wire */
         CHECK(!rad::arch::ar_exact_write_takes(g3, 32));
+        /* The fused lossy write (wire 6) takes exactly the in-band complement of the exact form:
+         * above the floor and whole 32-element groups, never with --tp-wire exact, never above
+         * the decode/verify band. */
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 0));
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 25));    /* under the floor */
+        CHECK(rad::arch::ar_wide_write6_takes(g3, 26));     /* 130 KiB */
+        CHECK(rad::arch::ar_wide_write6_takes(g3, 32));     /* every sequence verifying */
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 33));    /* above the band */
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 2048));
+        for (int64_t T : { 1, 8, 25, 26, 32 })
+            CHECK(rad::arch::ar_wide_write_exact(g3, T) != rad::arch::ar_wide_write6_takes(g3, T));
+        CHECK(!rad::arch::ar_wide_write_exact(g3, 33) && !rad::arch::ar_wide_write6_takes(g3, 33));
+        /* The wide take covers both in-band forms and leaves larger steps to the block. */
+        CHECK(rad::arch::ar_taken(g3, 25, true, rad::arch::kArOutWide));   /* exact, under floor */
+        CHECK(rad::arch::ar_taken(g3, 26, true, rad::arch::kArOutWide));   /* lossy */
+        CHECK(rad::arch::ar_taken(g3, 32, true, rad::arch::kArOutWide));
+        CHECK(!rad::arch::ar_taken(g3, 33, true, rad::arch::kArOutWide));
+        CHECK(!rad::arch::ar_taken(g3, 26, false, rad::arch::kArOutWide));
+        g3.wire_exact = 1;
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 26));
+        CHECK(rad::arch::ar_taken(g3, 26, true, rad::arch::kArOutWide));   /* exact only */
+        g3.wire_exact = 0;
         /* Off the 32-element group tile: 2568 is 8 mod 32, so 21 rows are 8 mod 32 above the
-         * floor and still go exact; 32 rows are whole groups and go on the ti8 wire. */
+         * floor and still go exact; 32 rows are whole groups and go on the ti8 wire. The fused
+         * lossy row's own constraint needs n divisible by 32, so at this width it is never
+         * declared and the standalone ti8 all-reduce keeps the whole-groups steps. */
         g3.n_embd = 2568; g3.wire_min_bytes = 1024;
         CHECK(rad::arch::ar_exact_write_takes(g3, 21));
         CHECK(!rad::arch::ar_exact_write_takes(g3, 32));
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 21));
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 32));
+        /* Fewer groups than ranks: under a floor that admits it the standalone row falls back to
+         * exact, so the fused lossy form must not claim it either. */
+        g3.n_embd = 64; g3.wire_min_bytes = 0;
+        CHECK(!rad::arch::ar_wide_write6_takes(g3, 1));     /* 2 groups, under 3 ranks */
+        CHECK(rad::arch::ar_wide_write6_takes(g3, 2));      /* 4 groups */
+        CHECK(!rad::arch::ar_wide_write_exact(g3, 2));
         g3.wire_exact = 1; g3.n_embd = 2560; g3.wire_min_bytes = 128 * 1024;
         g3.max_spec = 0;                                    /* one row per sequence */
         CHECK_EQ(rad::arch::ar_wide_write_rows(g3), (int64_t)8);
@@ -4867,8 +4899,18 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
         CHECK(!rad::arch::gather_taken(g3, 8, 0, 0));        /* not declared */
         CHECK(!rad::arch::gather_taken(g3, 20, 16, 0));      /* two passes */
         g3.wire_exact = 0;
-        CHECK(rad::arch::gather_taken(g3, 25, 32, 0));       /* under the floor */
-        CHECK(!rad::arch::gather_taken(g3, 26, 32, 0));      /* goes on the ti8 wire */
+        CHECK(rad::arch::gather_taken(g3, 25, 32, 0));       /* under the floor, exact form */
+        CHECK(!rad::arch::gather_taken(g3, 26, 32, 0));      /* goes on the ti8 wire: bound 0 */
+        CHECK(rad::arch::gather_taken(g3, 26, 32, 32));      /* the lossy gather is declared */
+        CHECK(rad::arch::gather_taken(g3, 32, 32, 32));
+        CHECK(!rad::arch::gather_taken(g3, 33, 2048, 2048)); /* above the band */
+        CHECK(rad::arch::gather_taken(g3, 26, 0, 32));       /* lossy step ignores the exact bound */
+        CHECK(!rad::arch::gather_taken(g3, 25, 0, 32));      /* exact step needs the exact bound */
+        CHECK(!rad::arch::gather_taken(g3, 20, 16, 32));     /* 20 rows, one pass of 16 */
+        g3.wire_exact = 1;
+        CHECK(rad::arch::gather_taken(g3, 26, 32, 0));       /* exact takes it on the exact wire */
+        CHECK(!rad::arch::gather_taken(g3, 26, 0, 32));
+        g3.wire_exact = 0;
         rad::arch::Geom g2 = g4;
         g2.world = 2;
         for (int64_t T : { 1, 8, 25, 26, 205, 4096 })
@@ -5344,23 +5386,45 @@ TEST(flashnext_tp3_zeroes_the_third_ranks_attention_and_splits_gdn_heads_unevenl
             CHECK_EQ(m->ihi, c[r].max_seqs * (1 + c[r].max_spec));
         }
     }
-    /* On the lossy wire the exact forms stay the only fused forms declared (wire 0), over the
-     * same decode and verify rows; steps above the floor keep their ti8 all-reduce. */
+    /* On the lossy wire the three-rank fused write and gather are declared on both wires: the
+     * exact form (wire 0) over the decode and verify rows and, beside it, the tiered-int8 form
+     * (wire 6) over the same band, one of each per connection; steps above the band keep their
+     * standalone all-reduce. The deployment's two-sequence setting is used so a prefill step
+     * (24 tokens) is above the band (8 rows), where the fused op must not be issued. */
     {
         RadBuilder b3;
-        RadBuildCtx c3 = qwen4exp_ctx(0, world, 2048, 8, 3, 200000);
+        RadBuildCtx c3 = qwen4exp_ctx(0, world, 2048, 2, 3, 200000);
         c3.tp_wire_lossy = 1;
-        c3.tp_wire_min_bytes = 128 * 1024;
+        c3.tp_wire_min_bytes = 4096;   /* the A/B floor: a decode step (5 KiB) is above it */
         REQUIRE_EQ(qwen4exp_fp8::declare(&b3, &meta, &c3), RAD_OK);
         CHECK(count_op(b3, "ar_hc_write") > 0);
         CHECK(count_op(b3, "ar_gather_hc_write") > 0);
+        int w0 = 0, w6 = 0, g0 = 0, g6 = 0;
         for (const RecOp& o : b3.ops) {
             if (o.op != "ar_hc_write" && o.op != "ar_gather_hc_write") continue;
-            CHECK_EQ(pint(&o, "wire"), 0);
+            const int64_t wire = pint(&o, "wire");
+            CHECK(wire == 0 || wire == 6);
+            if (o.op == "ar_hc_write") (wire ? w6 : w0)++; else (wire ? g6 : g0)++;
             const RecParam* m = param(&o, "M");
             REQUIRE(m != nullptr);
             CHECK_EQ(m->ihi, c3.max_seqs * (1 + c3.max_spec));
         }
+        CHECK(w6 > 0);
+        CHECK_EQ(w6, w0);
+        CHECK(g6 > 0);
+        CHECK_EQ(g6, g0);
+        CHECK(count_op(b3, "ar_gather_hc_write") <= 2 * count_op(b3, "moe_gather"));
+    }
+    /* With --tp-wire exact no lossy form is declared, whatever the width. */
+    {
+        RadBuilder b3;
+        RadBuildCtx c3 = qwen4exp_ctx(0, world, 2048, 8, 3, 200000);
+        c3.tp_wire_lossy = 0;
+        c3.tp_wire_min_bytes = 128 * 1024;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b3, &meta, &c3), RAD_OK);
+        for (const RecOp& o : b3.ops)
+            if (o.op == "ar_hc_write" || o.op == "ar_gather_hc_write")
+                CHECK_EQ(pint(&o, "wire"), 0);
     }
 }
 
@@ -23881,4 +23945,50 @@ TEST(w3_llama_bf16_tp2_qwen35_bf16_i4r_and_unlimitedocr_vout_persist) {
         REQUIRE(vout > 0);
         CHECK_EQ(b.bufs[(size_t)(vout - 1)].d.kind, (int)RAD_BUF_PERSIST);
     }
+}
+
+/* The three-rank lossy fused write/gather is issued only inside its declared decode/verify band:
+ * no fused op is issued with an M the declared range does not cover (the run phase refuses such
+ * an issue as fatal), a step above the band writes plain, and the in-band lossy step issues the
+ * wire-6 rows. Reproduces the deployment's two-sequence setting (band 8 rows, floor 4 KiB), where
+ * a verify step is 8 rows and a prefill chunk 24. */
+TEST(a_world3_lossy_fused_write_stays_inside_its_declared_band) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuilder b;
+    RadBuildCtx c = qwen4exp_ctx(0, 3, 2048, 2, 3, 200000);
+    c.tp_wire_lossy = 1;
+    c.tp_wire_min_bytes = 4096;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    const int64_t band = c.max_seqs * (1 + c.max_spec);
+    CHECK_EQ(band, (int64_t)8);
+    const auto kd = kit(b, { 1, 1 }, {});      /* decode: 2 rows */
+    const auto kv = kit(b, { 4, 4 }, {});      /* verify: 8 rows, the band's top */
+    const auto kp = kit(b, {}, { 24 });        /* prefill chunk: 24 rows, above the band */
+    const auto s_dec = run_passes(b, qwen4exp_fp8::step, { kd.get() });
+    const auto s_ver = run_passes(b, qwen4exp_fp8::step, { kv.get() });
+    const auto s_pre = run_passes(b, qwen4exp_fp8::step, { kp.get() });
+    int fused_out_of_band = 0, lossy_issued = 0, lossy_gather_issued = 0, plain_above_band = 0;
+    for (const auto* sv : { &s_dec, &s_ver, &s_pre }) {
+        CHECK_PASSES(b, *sv);
+        for (const auto& cx : *sv) {
+            if (!cx) continue;
+            for (const RecIssue& i : cx->issues) {
+                const RecOp* o = b.op_of(i.op);
+                if (!o) continue;
+                if (o->op == "ar_hc_write" || o->op == "ar_gather_hc_write") {
+                    if (i.n > band) ++fused_out_of_band;
+                    if (pint(o, "wire") == 6) {
+                        if (o->op == "ar_hc_write") ++lossy_issued;
+                        else ++lossy_gather_issued;
+                    }
+                } else if (o->op == "hc_write" && i.n > band) {
+                    ++plain_above_band;   /* a step above the band writes plain */
+                }
+            }
+        }
+    }
+    CHECK_EQ(fused_out_of_band, 0);
+    CHECK(plain_above_band > 0);
+    CHECK(lossy_issued > 0);          /* the in-band lossy step issues the wire-6 op */
+    CHECK(lossy_gather_issued > 0);   /* and its gather form on the MoE connection */
 }

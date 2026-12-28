@@ -759,7 +759,8 @@ extern "C" int r2d_fuse_ar_gather_hc_write(const RadParam* p, int n_p, uint64_t 
     case 1: {
         Step s(out, "ar_hc_write");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc")
-         .mirror(p, n_p, "world_size").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wire");
+         .mirror(p, n_p, "world_size").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wire")
+         .mirror_opt(p, n_p, "min_bytes");
         return s.wire({ 5, 6, 7 });            /* y, inj, h */
     }
     default:
