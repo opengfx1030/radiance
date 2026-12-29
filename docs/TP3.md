@@ -144,19 +144,21 @@ fill to a range of a thread's allocation ordinals, for bisecting (`core/device/d
 ```yaml
 # radiance.yaml
 memory:
-  gpu-headroom-mib: 96
+  gpu-headroom-mib: 256   # 96 suffices without prefill-span; spans double the ER planes
 models:
   qwen3.8-next-flash:
     model: qwen3.8-next-flash-iqr-v4.rad
     tp: 3
     tp-wire: exact
-    max-num-seqs: 8
+    max-num-seqs: 2
     max-model-len: 262144
     placement: expert_tiered
     host-pool-mib: 24576
     kv-cache-dtype: i8
     num-speculative-tokens: 3
-    max-num-batched-tokens: 2048
+    max-num-batched-tokens: 6144
+    prefill-span: 3
+    checkpoint-interval: 2048
 ```
 
 ```sh
@@ -211,6 +213,57 @@ changes the order the all-reduce sums in, and near-ties flip.
 `tools/pad_tp.py` pads a checkpoint for an engine without an attention world (zero heads appended
 so that 36 / 3 / 18 / 54 divide, at the cost of a second container and of computing zeros), and
 `tools/pad_verify.py` verifies a pad; radiance needs neither.
+
+## Three-rank prefill notes (`tp: 3`)
+
+Measured on 3× Radeon PRO V620 (`gfx1030`, 32 GiB each, ROCm 10.2.0, `p2p: "off"`) with
+Qwen3.8-Flash-Next IQR-V4 (`qwen4exp`, 256K I8, `max-num-seqs: 2`,
+`num-speculative-tokens: 3`, `placement: expert_tiered`, `host-pool-mib: 24576`,
+`kv-cache-dtype: i8`, `tp-wire: exact`), regular suite, concurrency 1, 3 reps, all tiers.
+
+- **Recommended prefill-span geometry:** `max-num-batched-tokens: 6144`, `prefill-span: 3`,
+  `checkpoint-interval: 2048` (one span is 3 × 2048 = 6144 tokens), `gpu-headroom-mib: 256`,
+  and `prefill-span-min: auto` (16384). With the default `step` pass mode a spanned step runs
+  one 6144-row routed MoE pass instead of 2048-row pieces.
+- **Measured vs 4096 / span 2 / ckpt 2048** (3-rep all-tier prefill tok/s):
+
+| tier | 6144/span3 | 4096/span2 | Δ | TTFT (6144/span3) |
+|---|---:|---:|---:|---:|
+| 8K | 3161.7 | 3192.4 | −1.0% | 2.68 s |
+| 16K | 3287.9 | 3188.0 | +3.1% | 5.11 s |
+| 32K | 3282.2 | 3178.2 | +3.3% | 10.21 s |
+| 64K | 3214.9 | 3123.8 | +2.9% | 20.83 s |
+| 128K | 3182.6 | 3053.4 | +4.2% | 42.06 s |
+
+  15/15 valid groups, 0 content failures; decode is neutral within the c1 draft-acceptance
+  spread (0.218–0.279). The 8K prompts (median 8478 tokens) are below the auto 16384-token
+  span threshold and do not span, which is why 8K is −1.0%.
+- **Memory cost:** span doubles the shared ER planes, so `gpu-headroom-mib: 256` is required
+  (96 OOMs rank 1 with span). The activation arena grows 1.66 → 2.20 GiB and rank 1's weights
+  pool shrinks 26296 → 25746 MiB; cards settle at 609 / 587 MiB / 3.82 GiB free against the
+  367.75 MiB floor.
+- **Findings and pitfalls:**
+  - **`tp-wire: wht6` does not help this decode shape.** At the default
+    `tp-wire-min-kb: 128`, decode/verify steps are ≤8 rows (40 KiB) and stay below the floor on
+    the exact fused rows; only prefill takes the ti8 two-shot. 1-rep 8K was 3218.0 vs 3192.5
+    and 32K 3219.4 vs 3206.0 tok/s, decode unchanged; keep `tp-wire: exact` unless the lossy
+    wire is needed for larger steps and its numerics are acceptable.
+  - **`prefill-span-min: 4096` does not help 8K.** It makes 8K prompts span, but 8K prefill is
+    3191.1 vs 3192.5 tok/s with identical TTFT; keep `auto` (16384).
+  - **Do not use `max-num-batched-tokens: 8192` with span yet.** `--prefill-span-pass step`
+    sets `moecfg.rows = max_tok`, and `router_gemm_topk` is declared only when
+    `rows/world ≤ 2048`. At 8192, `rows/world = 2730`: the real declare drops the fused router
+    op while the 2048-row sizing declare keeps it, producing
+    `sizing declare: op ... is 'router_gemm_topk', and the real declare had 'all_reduce' there`
+    (885 error lines). All arena levels are refused (no lending) and prefill regresses: 32K
+    3157.9 tok/s for 8192/span4/ckpt2048 and 3126.5 for 8192/span2/ckpt4096 vs 3282.2 for
+    6144/span3.
+  - **`checkpoint-interval: 4096`** is worse for prefill at 8192 and showed no c1 decode gain;
+    the four-rank c8 tradeoff (ckpt 4096 + 8192 budget) did not reproduce at concurrency 1.
+- **Verification checklist:** startup `chunk geometry` shows `max_tok 6144` and chunks up to
+  6144; span lines activate for prompts ≥16384; boot has 0 unresolved/declare errors and
+  headroom settles above its floor. Use 3 reps and all tiers because c1 decode is dominated by
+  draft-acceptance variance.
 
 ## Four-rank PCIe notes (`tp: 4`)
 
