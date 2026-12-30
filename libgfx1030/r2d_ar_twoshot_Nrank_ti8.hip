@@ -20,6 +20,9 @@
 #include "r2d.h"
 #include "r2d_ar_ti8.h"
 #include "r2d_ar_wide.h"
+#include "r2d_ar_hc.h"      // the gather and hc write words, shared with the exact fused forms
+#include "r2d_chain.h"
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -533,6 +536,356 @@ void r2d_ar_twoshot_4rank_ti8_coarse(long peer_scratch0, long peer_scratch1, lon
   if (dtype == 0) R2D_TS4_TI8_C_LAUNCH(__hip_bfloat16);
   else R2D_TS4_TI8_C_LAUNCH(__half);
 #undef R2D_TS4_TI8_C_LAUNCH
+}
+
+// ---- fused write and gather-write on the three-rank tiered-int8 wire ----
+// The same reduce-scatter + all-gather as r2d_ar_twoshot_wide_ti8_kernel at three ranks, with the
+// gated residual's write (r2d_ar_hc_write_word) as its epilogue. The write is element-wise and
+// each message element is decoded exactly once per rank -- the owner's shard in the fold, the
+// peers' shards in the assemble -- so it rides the decode with no extra pass and no tail counter.
+//
+// Blocks partition the message's global groups rather than each shard's local groups: a block's
+// words are then one contiguous row range of the message, which is what lets the gather prologue's
+// slot table fit in LDS under the exact kernel's rule and keeps the epilogue's row arithmetic the
+// message's own. The per-group codec arithmetic is untouched (a group stays four adjacent lanes,
+// k % 4 == lane % 4), so the bytes equal r2d_ar_twoshot_3rank_ti8 then hc_write -- and moe_gather
+// in front when GATHER -- bit for bit.
+__device__ __forceinline__ size_t ti8_shard_off(int sh, int gbase, int grem) {
+  return (size_t)(sh * gbase + (sh < grem ? sh : grem)) * TI8_GROUP;
+}
+
+// The local group range [gA, gB) of shard `sh` that a block owning global groups [G0, G1) covers.
+__device__ __forceinline__ void ti8_block_shard_range(int G0, int G1, int sh, int gbase,
+                                                      int grem, int* gA, int* gB) {
+  const int off = sh * gbase + (sh < grem ? sh : grem);
+  const int len = gbase + (sh < grem ? 1 : 0);
+  int a = G0 - off; if (a < 0) a = 0; if (a > len) a = len;
+  int e = G1 - off; if (e > len) e = len;
+  if (e < a) e = a;
+  *gA = a; *gB = e;
+}
+
+template <int WS, bool GATHER, class CH = R2dUnchained>
+__global__ void r2d_ar_hc_write_ti8_kernel(
+    __hip_bfloat16* __restrict__ y, R2dArWidePeers<char, WS - 1> peers,
+    char* __restrict__ my_base, unsigned int* __restrict__ my_flags,
+    unsigned int* __restrict__ seq_ctrs, const unsigned short* __restrict__ inj,
+    unsigned short* __restrict__ h, int n_groups, long slot_stride_bytes, long b_off_bytes,
+    int n, int hc, long irow, long hrow, int rank, int drain, int acq, int pub,
+    R2dArGather G) {
+  if (CH::on) r2d_chain_wait();
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  __shared__ int   s_i[R2D_ARG_ROWS * R2D_ARG_SLOTS];
+  __shared__ float s_w[R2D_ARG_ROWS * R2D_ARG_SLOTS];
+  __shared__ float s_g[R2D_ARG_ROWS];
+  r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);  // device-resident, replay-safe
+  const unsigned int s = s_seq;
+  const int parity = (int)s_slot;
+  (void)G;
+
+  const int gbase = n_groups / WS, grem = n_groups % WS;
+  const int sg = gbase + (grem ? 1 : 0);
+  const int rec_off = TI8_REC_OFF * sg, sc_off = TI8_SC_OFF * sg;
+  const int wpr = n >> 3;                    // 16B words a row
+  const int gpb = (n_groups + nb - 1) / nb;  // global groups a block owns
+  const int G0 = b * gpb;
+  int G1 = G0 + gpb; if (G1 > n_groups) G1 = n_groups;
+
+  // ---- gather prologue: the block's contiguous word range [4*G0, 4*G1), slot table in LDS as
+  // moe_gather. The phases below read this block's words on any thread, hence the barrier.
+  if constexpr (GATHER) {
+    const int start = G0 * 4, end = G1 * 4;
+    const int row_lo = start / wpr;
+    const int nrow = end > start ? (end - 1) / wpr - row_lo + 1 : 0;
+    const int K = G.top_k;
+    for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
+    __syncthreads();
+    {
+      const int lo = row_lo * K, hi = (row_lo + nrow) * K;
+      for (int i = tid; i < G.T; i += nt) {
+        const int f = G.sorted[i];
+        if (f >= lo && f < hi) s_i[f - lo] = i;
+      }
+    }
+    for (int x = tid; x < nrow * K; x += nt)
+      s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
+    if (G.sh)
+      for (int r = tid; r < nrow; r += nt) {
+        const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
+        s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+      }
+    __syncthreads();
+    int4* y4 = reinterpret_cast<int4*>(y);
+    for (int widx = start + tid; widx < end; widx += nt) {
+      const int row = widx / wpr, i0 = (widx - row * wpr) * 8;
+      y4[widx] = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
+    }
+    __syncthreads();
+  }
+
+  char* pslot[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
+
+  // ---- phase 1: encode my contribution to each peer-owned shard into its owner's region A. My
+  // own shard's contribution stays exact, read from y at fold time.
+  for (int p = 0; p < NPEERS; ++p) {
+    const int owner = peers.rank[p];
+    int gA, gB;
+    ti8_block_shard_range(G0, G1, owner, gbase, grem, &gA, &gB);
+    const __hip_bfloat16* src = y + ti8_shard_off(owner, gbase, grem);
+    for (int k = 4 * gA + tid; k < 4 * gB; k += nt) {
+      const int lig = k & 3;
+      const int g = k >> 2;
+      uint2 codes;
+      unsigned int rec;
+      __half scale;
+      ti8_encode_group<__hip_bfloat16>(src + k * TI8_EPL, lig, &codes, &rec, &scale);
+      ((uint2*)pslot[p])[k] = codes;
+      if (lig == 0) {
+        ((unsigned int*)(pslot[p] + rec_off))[g] = rec;
+        ((__half*)(pslot[p] + sc_off))[g] = scale;
+      }
+    }
+  }
+  r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
+
+  // ---- reduce my shard: own contribution exact, peers decoded from region A, fp32 fold in
+  // ascending rank order. The reduced group is re-encoded to every peer's region B, and the owner
+  // stores the decode of its own words and writes the gated residual from them.
+  const size_t own_off = ti8_shard_off(rank, gbase, grem);
+  __hip_bfloat16* my_in = y + own_off;
+  __hip_bfloat16* my_out = my_in;
+  int gA_m, gB_m;
+  ti8_block_shard_range(G0, G1, rank, gbase, grem, &gA_m, &gB_m);
+  for (int k = 4 * gA_m + tid; k < 4 * gB_m; k += nt) {
+    const int lig = k & 3;
+    const int g = k >> 2;
+    float acc[TI8_EPL];
+#pragma unroll
+    for (int i = 0; i < TI8_EPL; ++i) acc[i] = 0.f;
+    for (int r = 0; r < WS; ++r) {  // ascending source order, own exact from the input
+      float v[TI8_EPL];
+      if (r == rank) {
+        ti8_load8(my_in + k * TI8_EPL, v);
+      } else {
+        const char* base =
+            my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
+        const uint2 c = ((const uint2*)base)[k];
+        const unsigned int rc = ((const unsigned int*)(base + rec_off))[g];
+        const float scl = __half2float(((const __half*)(base + sc_off))[g]);
+        ti8_decode_group<__hip_bfloat16>(c, rc, scl, lig, v);
+      }
+#pragma unroll
+      for (int i = 0; i < TI8_EPL; ++i) acc[i] += v[i];
+    }
+    uint2 codes;
+    unsigned int rc2;
+    __half scl2;
+    ti8_encode_group_v<__hip_bfloat16>(acc, lig, &codes, &rc2, &scl2);
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      char* bB = pslot[p] + b_off_bytes;
+      ((uint2*)bB)[k] = codes;
+      if (lig == 0) {
+        ((unsigned int*)(bB + rec_off))[g] = rc2;
+        ((__half*)(bB + sc_off))[g] = scl2;
+      }
+    }
+    float v2[TI8_EPL];
+    ti8_decode_group<__hip_bfloat16>(codes, rc2, __half2float(scl2), lig, v2);
+    union { uint4 u; __hip_bfloat16 t[8]; } o;
+#pragma unroll
+    for (int i = 0; i < TI8_EPL; ++i) ti8_from_f(v2[i], o.t[i]);
+    *reinterpret_cast<uint4*>(my_out + k * TI8_EPL) = o.u;
+    const int widx = (int)(own_off >> 3) + k;
+    const int row = widx / wpr, i0 = (widx - row * wpr) * 8;
+    r2d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                         reinterpret_cast<const unsigned short*>(&o));
+  }
+  r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
+
+  // ---- assemble: decode each peer-owned shard from region B, matching the owner's roundtrip
+  // store, and write the gated residual from those same decoded words.
+  for (int p = 0; p < NPEERS; ++p) {
+    const int owner = peers.rank[p];
+    int gA, gB;
+    ti8_block_shard_range(G0, G1, owner, gbase, grem, &gA, &gB);
+    const char* baseB = my_base +
+        ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes;
+    const size_t off = ti8_shard_off(owner, gbase, grem);
+    __hip_bfloat16* dst = y + off;
+    for (int k = 4 * gA + tid; k < 4 * gB; k += nt) {
+      const int lig = k & 3;
+      const int g = k >> 2;
+      const uint2 c = ((const uint2*)baseB)[k];
+      const unsigned int rc2 = ((const unsigned int*)(baseB + rec_off))[g];
+      const float scl = __half2float(((const __half*)(baseB + sc_off))[g]);
+      float v[TI8_EPL];
+      ti8_decode_group<__hip_bfloat16>(c, rc2, scl, lig, v);
+      union { uint4 u; __hip_bfloat16 t[8]; } o;
+#pragma unroll
+      for (int i = 0; i < TI8_EPL; ++i) ti8_from_f(v[i], o.t[i]);
+      *reinterpret_cast<uint4*>(dst + k * TI8_EPL) = o.u;
+      const int widx = (int)(off >> 3) + k;
+      const int row = widx / wpr, i0 = (widx - row * wpr) * 8;
+      r2d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&o));
+    }
+  }
+  if (CH::on) r2d_chain_done();
+}
+
+// ---------------------------------------------------------------------------------- host side
+// The fused write's launcher checks: ar_twoshot_ti8_launch's plus the write's shape rules (n
+// whole 32-element groups, the streams whole 16B words) and, for the gather, the exact launcher's
+// grid rule: enough blocks that no block spans more than R2D_ARG_ROWS rows (its words are 4*gpb
+// contiguous words of the message), refused above R2D_AR_WIDE_MAX_BLOCKS because the rotated
+// wire's slot table stays in LDS.
+template <int WS, bool GATHER>
+static void ar_hc_write_ti8_launch(const long* peer_scratch, const long* peer_flags,
+                                   long my_scratch, long my_flags, long seq_ctrs,
+                                   long slot_stride_bytes, long y, long inj, long h, long M,
+                                   long n, long hc, long irow, long hrow, long ye, long ew,
+                                   long sorted, long sh, long sg, long ye_ld, long ew_ld,
+                                   long sh_ld, long sg_ld, long top_k, long sig, long rank,
+                                   long stream_i, long nblocks, long nthreads, long drain,
+                                   long acq, long pub) {
+  constexpr int NPEERS = WS - 1;
+  if (rank < 0 || rank >= WS)
+    throw std::runtime_error("ar_hc_write_ti8: rank out of range for the " +
+                             std::to_string(WS) + " ranks this entry point is compiled for");
+  if (M <= 0 || n <= 0 || n % TI8_GROUP != 0)
+    throw std::runtime_error("ar_hc_write_ti8: n must be a positive multiple of 32");
+  if (hc < 1 || hrow % 8)
+    throw std::runtime_error("ar_hc_write_ti8: the streams must be whole 16B words");
+  const long n_elem = M * n;
+  const long n_groups = n_elem / TI8_GROUP;
+  if (n_groups < WS)
+    throw std::runtime_error("ar_hc_write_ti8: fewer groups than ranks");
+  const int sg_shard = (int)((n_groups + WS - 1) / WS);  // the longest shard, the slot layout's size
+  const long b_off = ((long)TI8_GROUP_BYTES * sg_shard + 15) / 16 * 16;  // one wire image
+  if (2 * b_off > slot_stride_bytes)
+    throw std::runtime_error("ar_hc_write_ti8: slot stride " + std::to_string(slot_stride_bytes) +
+                             " too small for two wire images (needs " +
+                             std::to_string(2 * b_off) + " bytes)");
+
+  int nb = (int)nblocks;
+  if (nb < 1) nb = R2D_AR_NB_DESIGN;
+  if (GATHER) {
+    if (top_k < 1 || top_k > R2D_ARG_SLOTS)
+      throw std::runtime_error("ar_hc_write_ti8: top_k " + std::to_string(top_k) +
+                               " outside 1.." + std::to_string(R2D_ARG_SLOTS));
+    if (!ye || !ew || !sorted || ye_ld % 8 || (sh && sh_ld < n) || (sh != 0) != (sg != 0))
+      throw std::runtime_error("ar_hc_write_ti8: the gather's operands are not 16B rows");
+    const int wpr = (int)(n / 8);
+    /* A block of w words starting anywhere touches at most (w - 1) / wpr + 2 rows. */
+    const int wmax = (R2D_ARG_ROWS - 2) * wpr + 1;
+    const int gpb_max = wmax / 4;
+    if (gpb_max < 1)
+      throw std::runtime_error("ar_hc_write_ti8: the row is too narrow for the slot table");
+    const long nb_min = (n_groups + gpb_max - 1) / gpb_max;
+    if (nb < nb_min) nb = (int)nb_min;
+    if (nb > R2D_AR_WIDE_MAX_BLOCKS)
+      throw std::runtime_error("ar_hc_write_ti8: the slot table needs " + std::to_string(nb) +
+                               " blocks, above the " + std::to_string(R2D_AR_WIDE_MAX_BLOCKS) +
+                               " the flags hold, and the rotated wire keeps no inverse table");
+  }
+  if (nb > n_groups) nb = (int)n_groups;
+  if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 1024) nt = 1024;
+  if (nt % TI8_LPG)
+    throw std::runtime_error("ar_hc_write_ti8: nthreads must be a multiple of " +
+                             std::to_string(TI8_LPG) + " (a wire group is that many adjacent "
+                             "lanes); got " + std::to_string(nt));
+
+  R2dArWidePeers<char, NPEERS> peers{};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!peer_scratch[i] || !peer_flags[i])
+      throw std::runtime_error("ar_hc_write_ti8: null peer scratch/flag pointer at index " +
+                               std::to_string(i));
+    peers.scratch[i] = (char*)peer_scratch[i];
+    peers.flags[i] = (unsigned int*)peer_flags[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+
+  const long slot_bytes = 2L * WS * slot_stride_bytes;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r2d_ar_check_extent(my_scratch, slot_bytes, "ar_hc_write_ti8", "my_scratch");
+  r2d_ar_check_extent(my_flags, flag_bytes, "ar_hc_write_ti8", "my_flags");
+  r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "ar_hc_write_ti8", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r2d_ar_check_extent(peer_scratch[i], slot_bytes, "ar_hc_write_ti8", "peer scratch");
+    r2d_ar_check_extent(peer_flags[i], flag_bytes, "ar_hc_write_ti8", "peer flags");
+  }
+
+  /* Zeroed including padding: the struct is passed by value, so its tail padding is part of the
+   * kernel-argument bytes a recorded pass's audit compares. */
+  R2dArGather G;
+  std::memset(&G, 0, sizeof G);
+  if (GATHER) {
+    G.ye = (const unsigned short*)ye;
+    G.ew = (const unsigned short*)ew;
+    G.sorted = (const int*)sorted;
+    G.sh = (const unsigned short*)sh;
+    G.sg = (const unsigned short*)sg;
+    G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
+    G.top_k = (int)top_k; G.T = (int)(M * top_k); G.sig = (int)sig;
+  }
+
+  hipStream_t st = (hipStream_t)stream_i;
+  if (r2d_chain_flag()) {
+    r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
+    r2d_ar_hc_write_ti8_kernel<WS, GATHER, r4dchain><<<nb, nt, 0, st>>>(
+        (__hip_bfloat16*)y, peers, (char*)my_scratch, (unsigned int*)my_flags,
+        (unsigned int*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, (int)n_groups,
+        slot_stride_bytes, b_off, (int)n, (int)hc, irow, hrow, (int)rank, (int)drain, (int)acq,
+        (int)pub, G);
+  } else {
+    r2d_ar_hc_write_ti8_kernel<WS, GATHER, R2dUnchained><<<nb, nt, 0, st>>>(
+        (__hip_bfloat16*)y, peers, (char*)my_scratch, (unsigned int*)my_flags,
+        (unsigned int*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, (int)n_groups,
+        slot_stride_bytes, b_off, (int)n, (int)hc, irow, hrow, (int)rank, (int)drain, (int)acq,
+        (int)pub, G);
+  }
+}
+
+void r2d_ar_hc_write_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                               long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
+                               long slot_stride_bytes, long y, long inj, long h, long M, long n,
+                               long hc, long irow, long hrow, long rank, long stream,
+                               long nblocks, long nthreads, long drain, long acq, long pub) {
+  const long ps[2] = {peer_scratch0, peer_scratch1};
+  const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
+  ar_hc_write_ti8_launch<3, false>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, y,
+                                    inj, h, M, n, hc, irow, hrow, 0L, 0L, 0L, 0L, 0L, 0L, 0L,
+                                    0L, 0L, 0L, 0L, rank, stream, nblocks, nthreads, drain, acq,
+                                    pub);
+}
+
+void r2d_ar_gather_hc_write_3rank_ti8(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                      long peer_flags1, long my_scratch, long my_flags,
+                                      long seq_ctrs, long slot_stride_bytes, long y, long inj,
+                                      long h, long M, long n, long hc, long irow, long hrow,
+                                      long ye, long ew, long sorted, long sh, long sg,
+                                      long ye_ld, long ew_ld, long sh_ld, long sg_ld, long top_k,
+                                      long sig, long rank, long stream, long nblocks,
+                                      long nthreads, long drain, long acq, long pub) {
+  const long ps[2] = {peer_scratch0, peer_scratch1};
+  const long pf[2] = {peer_flags0, peer_flags1};
+  /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
+  ar_hc_write_ti8_launch<3, true>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, y,
+                                   inj, h, M, n, hc, irow, hrow, ye, ew, sorted, sh, sg, ye_ld,
+                                   ew_ld, sh_ld, sg_ld, top_k, sig, rank, stream, nblocks,
+                                   nthreads, drain, acq, pub);
 }
 
 // Tiered-int8 wire format dimensions, for sizing the caller's packed scratch.

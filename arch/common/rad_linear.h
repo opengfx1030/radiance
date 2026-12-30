@@ -356,8 +356,8 @@ inline int64_t ar_exact_write_rows(const Geom& g) {
     return 0;
 }
 
-/* Whether a wide (three- or four-rank) step takes the fused write (ar_hc_write, exact one-shot
- * only). Both must hold:
+/* Whether a wide (three- or four-rank) step takes the fused write (ar_hc_write, exact one-shot).
+ * Both must hold:
  *
  *   rows      T <= ar_wide_write_rows (decode and verify steps). Larger steps keep the separate
  *             `all_reduce`, whose size bands choose one-shot or two-shot. This is a cost bound,
@@ -382,6 +382,23 @@ inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
     return numel * 2 < g.wire_min_bytes;   /* bf16 on the wire */
 }
 
+/* Whether a wide lossy step takes the fused write on the rotated tiered-int8 wire (ar_hc_write,
+ * wire 6). Three ranks only: the three-rank ti8 row splits whole 32-element groups unevenly over
+ * the ranks, so the message must be whole groups, at least one group per rank, and at or above
+ * the byte floor -- the three facts the standalone ti8 entry falls back to exact on
+ * (r2d_rad_ar_twoshot_3rank_ti8), plus the row's own bounds (world 3, n a multiple of 32 and the
+ * decode/verify band). Four ranks have no fused lossy form. Inside the band this is exactly the
+ * complement of ar_wide_write_exact, so together the two forms take every in-band step; above
+ * the band neither holds and the block keeps its own collective. */
+inline bool ar_wide_write6_takes(const Geom& g, int64_t T) {
+    if (g.world != 3 || g.wire_exact || T < 1 || T > ar_wide_write_rows(g))
+        return false;
+    const int64_t numel = T * g.n_embd;
+    if (numel <= 0 || (g.n_embd % 32) != 0 || numel % 32) return false;
+    if (numel / 32 < g.world) return false;
+    return numel * 2 >= g.wire_min_bytes;   /* bf16 on the wire */
+}
+
 /* Whether a gated residual's exact fused write takes the all-reduce at T rows: at two ranks when
  * the wire is exact, at three and four per ar_wide_write_exact. Asked by both the write
  * (HyperConn::ar_write) and the preceding block (ar_taken with kArOutExact). */
@@ -395,14 +412,19 @@ inline bool ar_exact_write_takes(const Geom& g, int64_t T) {
  *   kArOutNorm   the next block's norm, which takes either wire it has a fused form for
  *                (ar_fused_ok);
  *   kArOutExact  a gated residual's write with the exact fused form only, so a message that would
- *                go out compressed stays with the block (ar_exact_write_takes -- at three and
- *                four ranks also one of a step larger than a decode or verify step);
+ *                go out compressed stays with the block (ar_exact_write_takes -- at four and six
+ *                ranks also one of a step larger than a decode or verify step);
  *   kArOutBoth   a gated residual's write with a fused form on each wire, which takes every
- *                message (HyperConn::ar_take). */
+ *                message (HyperConn::ar_take at two ranks);
+ *   kArOutWide   a three-rank gated residual's write with a fused form on each wire, which takes
+ *                the decode and verify band: the exact form and the lossy form (ar_wide_write_exact
+ *                or ar_wide_write6_takes) cover every step in it, and a larger step keeps the
+ *                block's own collective (HyperConn::ar_take at three ranks on the lossy wire). */
 enum ArOut : int {
     kArOutNorm  = 0,
     kArOutExact = 1,
     kArOutBoth  = 2,
+    kArOutWide  = 3,
 };
 
 /* Whether a block skips its own all-reduce because its consumer takes it. The consumer asks the
@@ -411,6 +433,7 @@ inline bool ar_taken(const Geom& g, int64_t T, bool out, int take) {
     if (!out) return false;
     if (take == kArOutBoth)  return true;
     if (take == kArOutExact) return ar_exact_write_takes(g, T);
+    if (take == kArOutWide)  return ar_wide_write_exact(g, T) || ar_wide_write6_takes(g, T);
     return ar_fused_ok(g, T);
 }
 
@@ -443,10 +466,15 @@ struct ArPieces {
 /* Whether a MoE block's gather is folded into the following reduction (ar_gather_hc_write).
  * `rows` and `rows6` are the fused op's declared bounds on the exact and rotated wires (0 if not
  * declared), at most one MoE pass, so a served step is a single pass. The step's wire picks the
- * bound: `rows` wherever ar_exact_write_takes (at three and four ranks `rows6` is always 0). The
- * block and the write ask this with the same T and bounds, so they agree. */
+ * bound: `rows` wherever ar_exact_write_takes; on the rotated wire `rows6` wherever
+ * ar_wide_write6_takes (three ranks, in the decode and verify band and the standalone ti8 row's
+ * own eligibility) or, at two ranks, ar_wire_is_exact rejects the message (at four and six ranks
+ * `rows6` is always 0). The block and the write ask this with the same T and bounds, so they
+ * agree. */
 inline bool gather_taken(const Geom& g, int64_t T, int64_t rows, int64_t rows6) {
-    const int64_t r = ar_exact_write_takes(g, T) ? rows : rows6;
+    const int64_t r = ar_exact_write_takes(g, T) ? rows
+                    : (ar_wide_write6_takes(g, T) || (g.world == 2 && !ar_wire_is_exact(g, T)))
+                          ? rows6 : 0;
     return r > 0 && T <= r;
 }
 

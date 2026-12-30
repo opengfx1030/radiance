@@ -581,6 +581,29 @@ void r2d_ar_twoshot_8rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long my_flags, long seq_ctrs, long slot_stride_bytes, long inp,
                               long out, long n_elem, long dtype, long rank, long stream,
                               long nblocks, long nthreads, long drain, long acq, long pub);
+// r2d_ar_hc_write_3rank on the three-rank tiered-int8 wire: the same reduce-scatter + all-gather
+// and the same per-owner slots, flags and handshake as r2d_ar_twoshot_3rank_ti8, with the gated
+// residual's write as its epilogue. y is reduced in place; n must be a multiple of 32 and the
+// streams whole 16B words; irow/hrow as r2d_ar_hc_write. Byte-identical to
+// r2d_ar_twoshot_3rank_ti8 then hc_write. No link gate at three ranks.
+void r2d_ar_hc_write_3rank_ti8(long peer_scratch0, long peer_scratch1,
+                               long peer_flags0, long peer_flags1,
+                               long my_scratch, long my_flags, long seq_ctrs,
+                               long slot_stride_bytes, long y, long inj, long h, long M, long n,
+                               long hc, long irow, long hrow, long rank, long stream,
+                               long nblocks, long nthreads, long drain, long acq, long pub);
+// The same with the MoE gather as its prologue, byte-identical to moe_gather, the three-rank ti8
+// all-reduce, then hc_write. Gather operands as r2d_ar_gather_hc_write_3rank; the slot table is
+// built in LDS at every size (no inverse table).
+void r2d_ar_gather_hc_write_3rank_ti8(long peer_scratch0, long peer_scratch1,
+                                      long peer_flags0, long peer_flags1,
+                                      long my_scratch, long my_flags, long seq_ctrs,
+                                      long slot_stride_bytes, long y, long inj, long h, long M,
+                                      long n, long hc, long irow, long hrow, long ye, long ew,
+                                      long sorted, long sh, long sg, long ye_ld, long ew_ld,
+                                      long sh_ld, long sg_ld, long top_k, long sig, long rank,
+                                      long stream, long nblocks, long nthreads, long drain,
+                                      long acq, long pub);
 void r2d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------

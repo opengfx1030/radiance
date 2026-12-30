@@ -1830,13 +1830,19 @@ static const RadConstraint cArHcWrite[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
-/* The same at three ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only: the
- * three-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
- * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
- * absent key does not hold; init and the entry refuse other wires. */
+/* The same at three ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only:
+ * `wire` 6 selects the tiered-int8 row below. Callers must state `wire` 0, since a constraint on
+ * an absent key does not hold; init and the entry refuse other wires. */
 static const RadConstraint cArHcWrite3[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 3), C_EQ("wire", 0),
+    C_P2P,
+};
+/* The three-rank lossy fused write: the tiered-int8 wire's tile in whole 32-element groups, so n
+ * divides by 32; the exact row's bounds otherwise, stating `wire` 6. */
+static const RadConstraint cArHcWrite3Ti8[] = {
+    C_GE("M", 1), C_DIV("n", 32), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 3), C_EQ("wire", 6),
     C_P2P,
 };
 /* The same at four ranks, with the wide family's handshake (r2d_ar_wide.h). Exact wire only: the
@@ -1864,6 +1870,12 @@ static const RadConstraint cArGatherHcWrite[] = {
 static const RadConstraint cArGatherHcWrite3[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 3), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
+    C_P2P,
+};
+/* The same at three ranks on the tiered-int8 wire (see cArHcWrite3Ti8). */
+static const RadConstraint cArGatherHcWrite3Ti8[] = {
+    C_GE("M", 1), C_DIV("n", 32), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 3), C_EQ("wire", 6), C_GE("top_k", 1), C_LE("top_k", 64),
     C_P2P,
 };
 /* The same at four ranks, exact wire only (see cArHcWrite4). */
@@ -7180,6 +7192,22 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write_3rank, nullptr, nullptr, nullptr,
   r2d_shape_ar_hc_write },
 
+{ "ar_hc_write_3rank_ti8", "ar_hc_write", "norm",
+  "the three-rank tiered-int8 all-reduce and the gated residual's write that follows it, in one "
+  "kernel: h[s] += inj[s] * y over the reduced y -- lossy",
+  "exactly 3 ranks, all peer-accessible; wire 6 (tiered-int8, groups of 32); n a multiple of 32 and "
+  "y unpitched, because y is the message; the stream pitch a multiple of 8; hc 2..8; the ti8 "
+  "two-shot's uneven shard split, slots and handshake on an instance keyed by its own M bound; "
+  "under min_bytes or off the group tile the exact fused write; cudagraph-safe",
+  "bf16 throughout; the sum in fp32 in ascending rank order, the owner's shard and the peers' "
+  "decoded from the wire, rounded to bf16 exactly as the three-rank ti8 all-reduce stores it, and "
+  "the write in hc_write's arithmetic over that bf16 value -- byte-identical to the pair it "
+  "replaces",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArHcWrite3Ti8), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_hc_write_3rank, nullptr, nullptr, nullptr,
+  r2d_shape_ar_hc_write },
+
 { "ar_wres_write_4rank", "ar_wres_write", "norm",
   "four-rank exact coded two-shot all-reduce of u (after optional local bf16 add u2) fused with "
   "NemoChonk's wide-residual write port in one kernel",
@@ -7241,6 +7269,27 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cArGatherHcWrite3), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_hc_write_3rank,
+  r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
+  r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
+
+{ "ar_gather_hc_write_3rank_ti8", "ar_gather_hc_write", "norm",
+  "moe_gather folded in front of the three-rank ar_hc_write on the tiered-int8 wire: each block "
+  "sums its words' tokens back from the routed experts' rows, keeps the result as its message and "
+  "reduces it with the write as the epilogue -- lossy",
+  "exactly 3 ranks, all peer-accessible; wire 6 (tiered-int8, groups of 32); n a multiple of 32, y "
+  "unpitched and y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; "
+  "the stream pitch a multiple of 8; hc 2..8; the ti8 two-shot's uneven shard split, slots and "
+  "handshake on an instance keyed by its own M bound; the slot table is built in LDS at every "
+  "size, widening the grid until a block's table fits; under min_bytes or off the group tile the "
+  "exact fused gather; cudagraph-safe",
+  "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the "
+  "shared arm's product rounded before the add), the sum in fp32 in ascending rank order, the "
+  "owner's shard and the peers' decoded from the wire, rounded to bf16 exactly as the three-rank "
+  "ti8 all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- "
+  "byte-identical to the three kernels it replaces",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArGatherHcWrite3Ti8), ROW(tAr), nullptr,
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_hc_write_3rank,
   r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
   r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
@@ -8120,10 +8169,12 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "router_sigmoid_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4", "moe_gemm_iqr_gated", "moe_gemm_iqr_mod4_gated",
         "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gemm_i8a8h_gated_nt_m16", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
-        /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
-         * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
+        /* ...and the connection's write folded into the all-reduce, alone and behind the routed
+         * gather (the exact wire's kernels at two, three and four ranks; at three the tiered-int8
+         * ones too; the other rotated-wire forms stay plain) */
         "ar_hc_write", "ar_gather_hc_write",
         "ar_hc_write_3rank", "ar_gather_hc_write_3rank",
+        "ar_hc_write_3rank_ti8", "ar_gather_hc_write_3rank_ti8",
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
@@ -8217,6 +8268,7 @@ extern "C" int rad_kernel_chain(int i) {
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
         "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
+        "ar_hc_write_3rank_ti8_host", "ar_gather_hc_write_3rank_ti8_host",
         "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host",
     };
     for (const char* p : kChainedHostTwins)

@@ -173,7 +173,13 @@ at three ranks is the tiered-int8 wire over the same uneven two-shot for message
 
 Decode and verify steps at three ranks fold the block's all-reduce into the following gated
 residual's write (`ar_hc_write_3rank`, or `ar_gather_hc_write_3rank` with the MoE gather in front),
-as four ranks do; larger steps and the lossy wire above its floor keep the standalone all-reduce.
+as four ranks do. On `tp-wire: wht6` the fused form rides the tiered-int8 wire above its floor
+(`ar_hc_write_3rank_ti8`, `ar_gather_hc_write_3rank_ti8`), the same wire arithmetic as the
+standalone ti8 all-reduce followed by the write; under the floor or off the 32-element group tile
+it falls back to the exact fused form. Larger steps keep the standalone all-reduce. Because the
+fused write takes the collective on those steps, `hc_write_read` no longer folds the write into
+the next connection's read there (it requires the write not to take its own collective); the
+arithmetic differs only in the write/read rounding order, and greedy text can change on near ties.
 
 Startup logs the geometry:
 

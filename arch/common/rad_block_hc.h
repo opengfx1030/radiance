@@ -141,9 +141,11 @@ struct HyperConn {
      * the read writes its rotated codes directly there and omits plain codes. */
     bool       xrot = false;
     /* The write with the all-reduce folded in; 0 when not requested or not served.
-     * `op_ar_write6` is the same on the rotated 6-bit wire, declared only when a lossy payload is
-     * accepted and issued on the steps ar_wire_is_exact rejects (every trunk all-reduce at a
-     * prefill chunk); its payload is 2.6x smaller. */
+     * `op_ar_write6` is the same on the rotated wire, declared only when a lossy payload is
+     * accepted and issued on the steps the exact form does not take: at two ranks the rotated
+     * 6-bit wire's fused form (every trunk all-reduce at a prefill chunk, its payload 2.6x
+     * smaller), at three ranks the tiered-int8 wire's fused form over the decode and verify band
+     * (the steps above the byte floor that are whole 32-element groups). */
     rad_op     op_ar_write = 0;
     rad_op     op_ar_write6 = 0;
     /* The same with the MoE gather folded in front: the block leaves its routed experts' rows
@@ -161,17 +163,27 @@ struct HyperConn {
 
     int64_t hn() const { return c.hc * g.n_embd; }
     /* The reducing write for this step's wire, or 0 when that wire has no fused form (then the
-     * block's own collective runs before the plain write). At three and four ranks there is no
-     * rotated form, so steps ar_exact_write_takes declines get 0. */
+     * block's own collective runs before the plain write). The rotated op is declared only over
+     * the steps it covers -- at two ranks every step (the 6-bit wire's fused form), at three the
+     * decode and verify band where ar_wide_write6_takes holds (its row's M band is
+     * ar_exact_write_rows); outside those bands it is not declared, so this answers 0 and the
+     * block keeps its own all-reduce before the plain write. Four ranks have no rotated form. */
     rad_op ar_write(int64_t T) const {
-        return ar_exact_write_takes(g, T) ? op_ar_write : op_ar_write6;
+        if (ar_exact_write_takes(g, T)) return op_ar_write;
+        if (g.world == 2 || ar_wide_write6_takes(g, T)) return op_ar_write6;
+        return 0;
     }
     /* Whether this step's write reduces the block's output. The block asks the same of the same T
      * (ar_taken with ar_take()) before skipping its own collective. */
     bool takes_ar(int64_t T) const { return ar_write(T) != 0; }
     /* Which wires this write takes, for the block. The rotated form exists only beside the exact
-     * one, so together they take every message. */
-    int ar_take() const { return op_ar_write6 ? kArOutBoth : kArOutExact; }
+     * one: at two ranks together they take every message (kArOutBoth); at three they take the
+     * decode and verify band, the exact form off-tile or under the floor and the rotated form
+     * above it (kArOutWide); with no rotated form the exact one only (kArOutExact). */
+    int ar_take() const {
+        if (!op_ar_write6) return kArOutExact;
+        return g.world == 2 ? kArOutBoth : kArOutWide;
+    }
     bool takes_gather(int64_t T) const {
         return takes_ar(T) && gather_taken(g, T, gather_rows, gather_rows6);
     }
@@ -383,9 +395,12 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                      {w.x.x, w.inj, w.h}, {w.h});
         if (!op_write) return RAD_E_INVAL;
         /* An unresolved handle is 0, not an error: without the fused kernel the pair runs and
-         * takes_ar() always answers no. At three and four ranks only the exact form exists, declared
-         * over the decode and verify rows. `wire` 0 is stated, not omitted, because rows constrain
-         * it. */
+         * takes_ar() always answers no. At four ranks only the exact form exists, declared over
+         * the decode and verify rows; at three the rotated (tiered-int8) form is declared over the
+         * same band beside the exact one. `wire` 0 is stated, not omitted, because rows constrain
+         * it; the rotated op carries `min_bytes`, the lossy wire's byte floor, the same the
+         * standalone rows get, so the entry falls back to the exact form on exactly the steps the
+         * architecture expects (the exact op is left unchanged). */
         /* A library set none of whose rows is the fused write (Vega 20's, RDNA2's: libv20 or
          * libr2d with libgeneric) does not know the op's name at all, which declare refuses as a
          * misspelling rather than leaving the handle 0, so ask first. */
@@ -399,6 +414,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                     RAD_INT("world_size", g.world), RAD_STR("dtype", g.dtype),
                     RAD_INT("wire", wire),
                 };
+                if (wire != 0) arp.push_back(RAD_INT("min_bytes", g.wire_min_bytes));
                 const rad_op h = g.world == 2
                     ? rad_decl_op(b, "ar_hc_write", arp.data(), (int)arp.size(), nullptr, 0)
                     : rad_decl_op_optional(b, "ar_hc_write", arp.data(), (int)arp.size(),
@@ -406,11 +422,16 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                 return rw(b, h, {w.x.x, w.inj, w.h}, {w.x.x, w.h});
             };
             op_ar_write = decl_ar(0, ar_rows);
-            /* The rotated form at two ranks only: there is no wide form on that wire
-             * (docs/OPS.md), and an unresolvable op would be reported at startup as an
-             * unservable band. */
+            /* The rotated form: at two ranks over every step (the 6-bit wire's fused form),
+             * at three over the decode and verify rows the exact form is declared for (the
+             * tiered-int8 wire's fused form; its row tiles n by 32, so a width that does not
+             * divide resolves to 0 here and keeps the unfused pair). Four ranks have no wide
+             * form on that wire (docs/OPS.md), and an unresolvable op would be reported at
+             * startup as an unservable band. */
             if (op_ar_write && !g.wire_exact && g.world == 2)
                 op_ar_write6 = decl_ar(6, g.max_tok);
+            else if (op_ar_write && !g.wire_exact && g.world == 3)
+                op_ar_write6 = decl_ar(6, ar_rows);
         }
     }
     return RAD_OK;
@@ -418,8 +439,9 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
 
 inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     if (!op_ar_write || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
-    /* Two, three, four or six ranks. At three, four and six only the exact form exists
-     * (op_ar_write6 is 0). Other widths keep the block's own gather and both bounds stay 0. */
+    /* Two, three, four or six ranks. At four and six only the exact form exists
+     * (op_ar_write6 is 0); at three the rotated form is declared when the write's is. Other
+     * widths keep the block's own gather and both bounds stay 0. */
     if (g.world != 2 && g.world != 3 && g.world != 4 && g.world != 6) return RAD_OK;
     if (!rad_op_declared(b, "ar_gather_hc_write")) return RAD_OK;   /* as ar_hc_write, above */
     const bool shared = src.sh && src.sg;
@@ -455,7 +477,8 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
                                                 RAD_INT("world_size", g.world),
                                                 RAD_STR("dtype", g.dtype),
                                                 RAD_STR("act", shared ? "sigmoid" : "none"),
-                                                RAD_INT("wire", 6)),
+                                                RAD_INT("wire", 6),
+                                                RAD_INT("min_bytes", g.wire_min_bytes)),
                                      RAD_NOWEIGHTS);
         if (op_ar_gather_write6) {
             RAD_ARCH_TRY(rad_op_reads (b, op_ar_gather_write6, rd, shared ? 8 : 6));
