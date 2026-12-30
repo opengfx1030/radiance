@@ -815,6 +815,11 @@ void r2d_mla_rows_pin_form(int form);
 // push ~20 us later, so each reader finds a flag whose bytes have not landed; the push check
 // (r2d_ar_seq.h) must still give exact sums. 0 is the normal order.
 void r2d_ar_late_push_pin(int on);
+// Test hooks: force IqrWCache cold allocations to fail (recording the key in `failed`), and inspect
+// shared entry / total refcount counts for IqrWCache and HcWCache in r2d_selftest.
+void r2d_iqr_wcache_pin_fail(int fail);
+void r2d_iqr_wcache_stats(size_t* shared_entries, size_t* total_refs);
+void r2d_hc_wcache_stats(size_t* shared_entries, size_t* total_refs);
 // Test hook: records the function each launch dispatches into `fns[0..cap)`, in order, until the
 // next call, and returns how many launches the previous recording saw (which may exceed its cap).
 // Null `fns` stops recording. r2d_selftest uses it to show that a pinned form dispatches a kernel

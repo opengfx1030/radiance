@@ -566,21 +566,24 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         constexpr uint32_t NW = 8;
         const unsigned gw =
             (unsigned)((eff_n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
-        const int rc2 = top_k <= 10
-            ? R2D_EMIT(s, (gather_wide_kernel<NW, 10u, true, true>),
-                       dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
-                       (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
-                       Y_ptr, (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k,
-                       (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
-                       sh_ptr, sh ? (const uint16_t*)sg->data : nullptr,
-                       (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
-            : R2D_EMIT(s, (gather_wide_kernel<NW, kGatherWideSlots, true, true>),
-                       dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
-                       (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
-                       Y_ptr, (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k,
-                       (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
-                       sh_ptr, sh ? (const uint16_t*)sg->data : nullptr,
-                       (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        /* For small M (< 256, ye <= ~13 MB), routed outputs stay hot in L2/Infinity Cache:
+         * <false, false> restores cached loads/stores and the pre-cd9910c9 non-pipelined schedule
+         * after USE_NT+PIPE2 regressed M=32 (c=32) by +53%..+130%. */
+        const bool use_nt = (M >= 256);
+        const auto go = [&](auto k) {
+            return R2D_EMIT(s, k,
+                            dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
+                            (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
+                            Y_ptr, (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k,
+                            (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
+                            sh_ptr, sh ? (const uint16_t*)sg->data : nullptr,
+                            (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        };
+        const int rc2 = use_nt
+            ? (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, true, true>))
+                           : go((gather_wide_kernel<NW, kGatherWideSlots, true, true>)))
+            : (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, false, false>))
+                           : go((gather_wide_kernel<NW, kGatherWideSlots, false, false>)));
         if (rc2 != RAD_OK) return rc2;
         R2D_MOE_CHK();
         return RAD_OK;

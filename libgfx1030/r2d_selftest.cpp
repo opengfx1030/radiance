@@ -190,6 +190,9 @@ struct Plugin {
     void (*pin_late_push)(int) = nullptr;
     int (*record)(const void**, int) = nullptr;
     void (*ar8_settings)(const R2dAr8Settings*) = nullptr;
+    void (*iqr_wcache_pin_fail)(int) = nullptr;
+    void (*iqr_wcache_stats)(size_t*, size_t*) = nullptr;
+    void (*hc_wcache_stats)(size_t*, size_t*) = nullptr;
 };
 
 /* The eight-rank two-shot's settings (r2d_ar8_test_settings) with one of them changed for one scope
@@ -312,6 +315,9 @@ static bool load(Plugin* pl, const char* path) {
         okall &= sym(h, "r2d_ar_late_push_pin", &pl->pin_late_push);
         okall &= sym(h, "r2d_record_dispatches", &pl->record);
         hook(h, "r2d_ar8_test_settings", &pl->ar8_settings);
+        hook(h, "r2d_iqr_wcache_pin_fail", &pl->iqr_wcache_pin_fail);
+        hook(h, "r2d_iqr_wcache_stats", &pl->iqr_wcache_stats);
+        hook(h, "r2d_hc_wcache_stats", &pl->hc_wcache_stats);
     }
     ScopedAr8::apply = pl->ar8_settings;
     return okall;
@@ -4561,6 +4567,10 @@ static void moe_gather_case(const Plugin& pl) {
         {  100,  260, 10, nullptr,   false },   /* a width sixteen-byte pieces do not tile */
         {  113, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry (PR #109): gather_wide without shared arm */
         {  115, 2560, 10, nullptr,   true  },   /* TP8 c=2 geometry (PR #93): gather_wide without shared arm */
+        {  255, 2560, 10, "sigmoid", true  },   /* just below M=256 NT gate (<false, false>) */
+        {  256, 2560, 10, "sigmoid", true  },   /* exact M=256 NT gate (<true, true>) */
+        {  128,  512, 12, "sigmoid", true  },   /* 10 < top_k <= 16 below M=256 gate (<NW, 16, false, false>) */
+        {  256,  512, 12, nullptr,   true  },   /* 10 < top_k <= 16 at M=256 gate (<NW, 16, true, true>) */
         { 2048, 2560, 10, "sigmoid", true  },   /* Qwen3.8-Flash-Next's chunk, timed */
     };
     for (const MoeGatherShape& sh : kSh) moe_gather_at(pl, r, sh);
@@ -8469,6 +8479,229 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
                                std::to_string(h_bf16(yr[(size_t)first])) + ", rms " + std::to_string(rms)
                          : exact ? "the int8 row's bytes" : "the int8 row's to a rounding, rel_l2 " + std::to_string(rel));
     dfree_all();
+}
+
+/* Regression tests for IqrWCache cross-instance deduplication / refcount teardown and sticky
+ * `failed` stability across shared-cache fill (prevents RADIANCE_SP_HC=0 byte 41/42 tape-replay
+ * mismatch when one instance falls back to scratch while another populates the shared entry). */
+static void iqr_wcache_dedup_and_sticky_fail_case(const Plugin& pl) {
+    if (!sel("gemm_iqr_tiled") && !sel("gemm_iqr")) return;
+    const char* const nm_dedup = "gemm_iqr_tiled IqrWCache cross-instance dedup & refcount teardown";
+    const char* const nm_fail =
+        "gemm_iqr_tiled IqrWCache failed key stays sticky across shared-cache fill";
+    const RadKernelInfo* r = find(pl, "gemm_iqr_tiled");
+    if (!r || !r->init || !r->fini || !r->layout || !r->relayout || !r->scratch) {
+        skip(nm_dedup, "gemm_iqr_tiled or hooks absent");
+        skip(nm_fail, "gemm_iqr_tiled or hooks absent");
+        return;
+    }
+    if (!pl.iqr_wcache_stats || !pl.iqr_wcache_pin_fail) {
+        skip(nm_dedup, "plugin does not export IqrWCache test hooks");
+        skip(nm_fail, "plugin does not export IqrWCache test hooks");
+        return;
+    }
+    const int64_t M = 65, N = 512, K = 1024, nkb = K / 128;
+    const int B = 4, L = 16, run = 16;
+    uint64_t z = 0x243F6A8885A308D3ull;
+    auto rnd = [&]() {
+        z += 0x9E3779B97F4A7C15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    Planes p;
+    rad_enc_clear(&p.enc);
+    rad_enc_copy_str(p.enc.scheme, "trellis");
+    rad_enc_add_plane(&p.enc, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&p.enc, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
+    p.enc.plane[t].block[0] = run;
+    p.enc.plane[t].block[1] = 0;
+    rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&p.enc, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(p.enc.transform, "fwht128");
+    p.size(N, K);
+    const int ic = p.find("codes"), is = p.find("scale"), ia = p.find("trellis");
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t c = 0; c < K; ++c)
+            rad_store_bits(p.data[(size_t)ic].data() + n * p.row_bytes(ic), B, c,
+                           (uint32_t)(rnd() & ((1u << B) - 1u)));
+    const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
+    uint32_t* ab = (uint32_t*)p.data[(size_t)p.find("trellis.mad")].data();
+    ab[0] = A;
+    ab[1] = Bc;
+    for (uint32_t st = 0; st < (1u << L); ++st) {
+        const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
+        p.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) +
+                                                         ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
+    }
+    for (int64_t n = 0; n < N; ++n)
+        ((float*)p.data[(size_t)is].data())[n] =
+            std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
+    float* cfp = (float*)p.data[(size_t)p.find("scale.col")].data();
+    for (int64_t g = 0; g < nkb; ++g) cfp[g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
+
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+    std::vector<uint8_t> wq, wsc;
+    RadLayout lw, ls;
+    if (stored(r, lp, 2, p, { "codes", "trellis", "trellis.mad" }, &wq, &lw) != RAD_OK ||
+        stored(r, lp, 3, p, { "scale", "scale.col" }, &wsc, &ls) != RAD_OK) {
+        ok(nm_dedup, false, "relayout failed");
+        ok(nm_fail, false, "relayout failed");
+        return;
+    }
+    std::vector<int8_t> ha((size_t)(M * K));
+    std::vector<float> has((size_t)(M * nkb));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnd() % 256) / 256.0f, -7);
+
+    const size_t y_bytes = (size_t)(M * N) * 2;
+    void* d_a = dalloc(ha.size());
+    void* d_as = dalloc(has.size() * 4);
+    void* d_w = dalloc(wq.size());
+    void* d_s = dalloc(wsc.size());
+    void* d_y = dalloc(y_bytes);
+    if (!d_a || !d_as || !d_w || !d_s || !d_y) {
+        ok(nm_dedup, false, "hipMalloc failed");
+        ok(nm_fail, false, "hipMalloc failed");
+        dfree_all();
+        return;
+    }
+    st_memcpy(d_a, ha.data(), ha.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_as, has.data(), has.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, wsc.data(), wsc.size(), hipMemcpyHostToDevice);
+
+    std::vector<RadParam> gp = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+    std::vector<RadTensor> tq = {
+        T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), T(d_w, lw.dtype, { N, K }),
+        T(d_s, ls.dtype, { N, nkb }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
+        T(nullptr, RAD_U8, { 1 }),
+    };
+    absent(tq[5]);
+    absent(tq[6]);
+    RadArgs a{};
+    a.t = tq.data(); a.n_t = (int)tq.size();
+    a.p = gp.data(); a.n_p = (int)gp.size();
+    a.world_size = 1;
+    const int64_t need = r->scratch(&a);
+    if (need > 0) {
+        a.scratch = dalloc((size_t)need);
+        a.scratch_bytes = need;
+        if (!a.scratch) {
+            ok(nm_dedup, false, "scratch hipMalloc failed");
+            ok(nm_fail, false, "scratch hipMalloc failed");
+            dfree_all();
+            return;
+        }
+    }
+
+    void* inst1 = nullptr;
+    void* inst2 = nullptr;
+    void* inst_fail = nullptr;
+    void* inst_good = nullptr;
+    hipStream_t hs1 = nullptr, hs2 = nullptr;
+    auto cleanup = [&]() {
+        pl.iqr_wcache_pin_fail(0);
+        if (inst1)     { r->fini(inst1); inst1 = nullptr; }
+        if (inst2)     { r->fini(inst2); inst2 = nullptr; }
+        if (inst_fail) { r->fini(inst_fail); inst_fail = nullptr; }
+        if (inst_good) { r->fini(inst_good); inst_good = nullptr; }
+        if (hs2)       { (void)hipStreamDestroy(hs2); hs2 = nullptr; }
+        if (hs1)       { (void)hipStreamDestroy(hs1); hs1 = nullptr; }
+        (void)hipGetLastError();
+        dfree_all();
+    };
+    if (hipStreamCreateWithFlags(&hs1, hipStreamNonBlocking) != hipSuccess ||
+        hipStreamCreateWithFlags(&hs2, hipStreamNonBlocking) != hipSuccess) {
+        ok(nm_dedup, false, "hipStreamCreateWithFlags failed");
+        ok(nm_fail, false, "hipStreamCreateWithFlags failed");
+        cleanup();
+        return;
+    }
+
+    auto run_pass = [&](const char* tag, void* inst, hipStream_t hs,
+                        std::vector<uint8_t>& out, const char* nm) -> bool {
+        a.instance = inst;
+        (void)hipMemsetAsync(d_y, 0, y_bytes, hs);
+        const int rc = r->launch(&a, (RadStream)hs);
+        if (rc != RAD_OK || st_stream_sync(hs) != hipSuccess) {
+            ok(nm, false, fmt("%s launch rc=%d", tag, rc));
+            return false;
+        }
+        out.resize(y_bytes);
+        st_memcpy(out.data(), d_y, y_bytes, hipMemcpyDeviceToHost);
+        return true;
+    };
+
+    size_t e0 = 0, r0 = 0;
+    pl.iqr_wcache_stats(&e0, &r0);
+    std::vector<uint8_t> y_ref, y1, y2, y2_after;
+    if (!run_pass("ref", nullptr, hs1, y_ref, nm_dedup)) { cleanup(); return; }
+    int64_t nz = 0;
+    for (uint8_t v : y_ref) nz += v != 0;
+
+    /* Subtest A: cross-instance dedup + cross-stream hit + refcount teardown. */
+    if (r->init(nullptr, 0, 0, 1, &inst1) != RAD_OK || !inst1 ||
+        r->init(nullptr, 0, 0, 1, &inst2) != RAD_OK || !inst2) {
+        ok(nm_dedup, false, "init failed");
+        cleanup();
+        return;
+    }
+    size_t e1 = 0, r1 = 0, e2 = 0, r2 = 0, e3 = 0, r3 = 0, e4 = 0, r4 = 0;
+    bool dedup_ok = nz > 0;
+    if (!run_pass("inst1", inst1, hs1, y1, nm_dedup)) { cleanup(); return; }
+    pl.iqr_wcache_stats(&e1, &r1);
+    if (!run_pass("inst2", inst2, hs2, y2, nm_dedup)) { cleanup(); return; }
+    pl.iqr_wcache_stats(&e2, &r2);
+    r->fini(inst1); inst1 = nullptr;
+    pl.iqr_wcache_stats(&e3, &r3);
+    if (!run_pass("inst2_after_fini1", inst2, hs2, y2_after, nm_dedup)) { cleanup(); return; }
+    r->fini(inst2); inst2 = nullptr;
+    pl.iqr_wcache_stats(&e4, &r4);
+    dedup_ok = dedup_ok && y1 == y_ref && y2 == y_ref && y2_after == y_ref &&
+               e1 == e0 + 1 && r1 == r0 + 1 &&
+               e2 == e1 && r2 == r1 + 1 &&
+               e3 == e1 && r3 == r1 &&
+               e4 == e0 && r4 == r0;
+    ok(nm_dedup, dedup_ok,
+       fmt("entries=%zu->%zu->%zu->%zu->%zu refs=%zu->%zu->%zu->%zu->%zu eq=%d/%d/%d nz=%lld",
+           e0, e1, e2, e3, e4, r0, r1, r2, r3, r4,
+           (int)(y1 == y_ref), (int)(y2 == y_ref), (int)(y2_after == y_ref), (long long)nz));
+
+    /* Subtest B: a failed key must stay sticky on scratch even after another instance populates
+     * the shared cache entry for the same weight. */
+    if (r->init(nullptr, 0, 0, 1, &inst_fail) != RAD_OK || !inst_fail ||
+        r->init(nullptr, 0, 0, 1, &inst_good) != RAD_OK || !inst_good) {
+        ok(nm_fail, false, "init failed");
+        cleanup();
+        return;
+    }
+    std::vector<uint8_t> y_fail, y_good, y_fail2;
+    size_t ef1 = 0, rf1 = 0, eg = 0, rg = 0, ef2 = 0, rf2 = 0, ee = 0, re = 0;
+    pl.iqr_wcache_pin_fail(1);
+    const bool r_f1 = run_pass("inst_fail", inst_fail, hs1, y_fail, nm_fail);
+    pl.iqr_wcache_pin_fail(0);
+    if (!r_f1) { cleanup(); return; }
+    pl.iqr_wcache_stats(&ef1, &rf1);
+    if (!run_pass("inst_good", inst_good, hs1, y_good, nm_fail)) { cleanup(); return; }
+    pl.iqr_wcache_stats(&eg, &rg);
+    if (!run_pass("inst_fail_replay", inst_fail, hs1, y_fail2, nm_fail)) { cleanup(); return; }
+    pl.iqr_wcache_stats(&ef2, &rf2);
+    r->fini(inst_fail); inst_fail = nullptr;
+    r->fini(inst_good); inst_good = nullptr;
+    pl.iqr_wcache_stats(&ee, &re);
+    const bool fail_ok = y_fail == y_ref && y_good == y_ref && y_fail2 == y_ref &&
+                         ef1 == e0 && rf1 == r0 &&
+                         eg == e0 + 1 && rg == r0 + 1 &&
+                         ef2 == eg && rf2 == rg &&
+                         ee == e0 && re == r0;
+    ok(nm_fail, fail_ok,
+       fmt("entries=%zu->%zu->%zu->%zu->%zu refs=%zu->%zu->%zu->%zu->%zu eq=%d/%d/%d",
+           e0, ef1, eg, ef2, ee, r0, rf1, rg, rf2, re,
+           (int)(y_fail == y_ref), (int)(y_good == y_ref), (int)(y_fail2 == y_ref)));
+    cleanup();
 }
 
 /* moe_gemm_iqr against the dense IQR GEMM over the same expert buffers. Every expert is an IQR
@@ -27092,11 +27325,13 @@ static void hc_read_e4m3_hcwcache_parity(const Plugin& pl) {
     st_memcpy(d_iw, injw.data(), injw.size() * 2, hipMemcpyHostToDevice);
 
     void* inst = nullptr;
+    void* inst2 = nullptr;
     hipStream_t hs = nullptr, hs2 = nullptr;
     auto cleanup = [&]() {
-        if (hs2)  (void)hipStreamDestroy(hs2);
-        if (hs)   (void)hipStreamDestroy(hs);
-        if (inst) r->fini(inst);
+        if (hs2)   (void)hipStreamDestroy(hs2);
+        if (hs)    (void)hipStreamDestroy(hs);
+        if (inst2) r->fini(inst2);
+        if (inst)  r->fini(inst);
         (void)hipGetLastError();
     };
     const int irc = r->init(nullptr, 0, 0, 1, &inst);
@@ -27174,6 +27409,8 @@ static void hc_read_e4m3_hcwcache_parity(const Plugin& pl) {
         return true;
     };
 
+    size_t e0 = 0, r0 = 0;
+    if (pl.hc_wcache_stats) pl.hc_wcache_stats(&e0, &r0);
     Out out_ref, out_miss, out_hit, out_xstream;
     if (!run_pass("ref", nullptr, hs, out_ref) ||
         !run_pass("miss", inst, hs, out_miss) ||
@@ -27194,6 +27431,39 @@ static void hc_read_e4m3_hcwcache_parity(const Plugin& pl) {
     if (!dx.empty()) diff += " xstream[" + dx + "]";
     ok(nm, nz > (int64_t)qb / 2 && diff.empty(),
        diff.empty() ? fmt("%lld non-zero q codes", (long long)nz) : "mismatch:" + diff);
+
+    const char* const nm_dedup = "hc_read_e4m3 HcWCache cross-instance dedup & refcount teardown";
+    if (!pl.hc_wcache_stats) {
+        skip(nm_dedup, "plugin does not export r2d_hc_wcache_stats");
+        cleanup();
+        return;
+    }
+    size_t e1 = 0, r1 = 0, e2 = 0, r2 = 0, e3 = 0, r3 = 0, e4 = 0, r4 = 0;
+    pl.hc_wcache_stats(&e1, &r1);
+    const int irc2 = r->init(nullptr, 0, 0, 1, &inst2);
+    if (irc2 != RAD_OK || !inst2) {
+        ok(nm_dedup, false, fmt("inst2 init rc=%d", irc2));
+        cleanup();
+        return;
+    }
+    Out out_inst2, out_inst2_after;
+    if (!run_pass("inst2", inst2, hs2, out_inst2)) { cleanup(); return; }
+    pl.hc_wcache_stats(&e2, &r2);
+    r->fini(inst); inst = nullptr;
+    pl.hc_wcache_stats(&e3, &r3);
+    if (!run_pass("inst2_after_fini1", inst2, hs2, out_inst2_after)) { cleanup(); return; }
+    r->fini(inst2); inst2 = nullptr;
+    pl.hc_wcache_stats(&e4, &r4);
+    const std::string d2 = diff_out(out_inst2, out_ref);
+    const std::string d2a = diff_out(out_inst2_after, out_ref);
+    const bool dedup_ok = d2.empty() && d2a.empty() &&
+                          e1 == e0 + 1 && r1 == r0 + 1 &&
+                          e2 == e1 && r2 == r1 + 1 &&
+                          e3 == e1 && r3 == r1 &&
+                          e4 == e0 && r4 == r0;
+    ok(nm_dedup, dedup_ok,
+       fmt("entries=%zu->%zu->%zu->%zu->%zu refs=%zu->%zu->%zu->%zu->%zu d2=[%s] d2a=[%s]",
+           e0, e1, e2, e3, e4, r0, r1, r2, r3, r4, d2.c_str(), d2a.c_str()));
     cleanup();
 }
 
@@ -28435,15 +28705,15 @@ static void moefuse_gather(const Plugin& pl, int64_t rows, bool slice, int iters
  * moe_gather_bf16: 512 experts sliced to 64 ([64, 128)), top 10, width 2560, bf16 weights, no
  * shared arm, tokens 0/17/63/114 forced entirely non-local (all 10 slots dropped to -1), and
  * 64-byte 0xa5 sentinel tails on all 5 outputs. */
-static void moefuse_gather_tp8_qfn(const Plugin& pl) {
+static void moefuse_gather_tp8_qfn(const Plugin& pl, int64_t rows) {
     const char* what = "moe_gather_inv_bf16 TP8 QFN";
     const RadKernelInfo* si = find(pl, "moe_scatter_inv_i32");
     const RadKernelInfo* gi = find(pl, "moe_gather_inv_bf16");
     const RadKernelInfo* so = find(pl, "moe_scatter_i32");
     const RadKernelInfo* go = find(pl, "moe_gather_bf16");
     if (!si || !gi || !so || !go) { ok(what, false, "a row is absent"); return; }
-    const int64_t rows = 115, ne = 512, nl = 64, base = 64, k = 10, n = 2560, slots = rows * k;
-    auto is_all_dropped = [](int64_t r) { return r == 0 || r == 17 || r == 63 || r == 114; };
+    const int64_t ne = 512, nl = 64, base = 64, k = 10, n = 2560, slots = rows * k;
+    auto is_all_dropped = [rows](int64_t r) { return r == 0 || r == 17 || r == 63 || r == rows - 1; };
     std::vector<int32_t> ids((size_t)slots);
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t pool_n = is_all_dropped(r) ? base : ne;
@@ -28519,15 +28789,15 @@ static void moefuse_gather_tp8_qfn(const Plugin& pl) {
         for (int i = 0; i < 16; ++i) tail = tail && inv[(size_t)slots + (size_t)i] == (int32_t)0xa5a5a5a5;
         if (!tail || !std::equal(want.begin(), want.end(), inv.begin())) { same = false; if (first < 0) first = 4; }
         const std::vector<uint8_t> ybuf = fetch_bytes(o[1][3], sz[3]);
-        for (int64_t r : { (int64_t)0, (int64_t)17, (int64_t)63, (int64_t)114 }) {
+        for (int64_t r : { (int64_t)0, (int64_t)17, (int64_t)63, rows - 1 }) {
             const size_t off = (size_t)(r * n) * 2;
             for (size_t c = 0; c < (size_t)n * 2; ++c)
                 zero_ok = zero_ok && ybuf[off + c] == 0;
         }
     }
     static const char* const kOut[5] = { "sorted", "offsets", "counts", "gathered rows", "inverse" };
-    ok("moe_scatter_inv + moe_gather_inv at TP8 QFN M=115 slice [64,128) bf16 no-shared: "
-       "byte-identical to moe_scatter + moe_gather",
+    ok(fmt("moe_scatter_inv + moe_gather_inv at TP8 QFN M=%lld slice [64,128) bf16 no-shared: "
+           "byte-identical to moe_scatter + moe_gather", (long long)rows).c_str(),
        same && zero_ok,
        !ran ? fmt("rc %d / %d", orc, nrc)
             : !same ? fmt("%s differ", kOut[first])
@@ -45812,6 +46082,7 @@ static void device_phase(const Plugin& pl) {
             iqr_gemm_case(pl, half, 64, 512, 1024, 1024, 512);
             iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 512);
             iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 384);
+            iqr_wcache_dedup_and_sticky_fail_case(pl);
         }
         bias_gemm_numeric(pl, 1, 3072, 1536, 0, false, true);
         bias_gemm_numeric(pl, 2, 1001, 136, 1, true, false);
@@ -47287,7 +47558,8 @@ static void device_phase(const Plugin& pl) {
         /* 512 slots is moe_gather's self-scan bound, 1024 the sort's one workgroup. */
         for (int64_t rows : { 1, 6, 48, 64, 65, 128, 129, 256 })
             for (bool slice : { false, true }) moefuse_gather(pl, rows, slice, -1);
-        moefuse_gather_tp8_qfn(pl);
+        moefuse_gather_tp8_qfn(pl, 115);
+        moefuse_gather_tp8_qfn(pl, 256);
     }
     if (sel("moe_gather_inv_strip_bf16")) test_moe_gather_inv_strip(pl);
     if (sel("moe_gather_inv_had_quant_i8g") || sel("moe_gather_inv_had_quant_i8g_256")) {
