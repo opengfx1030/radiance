@@ -1347,6 +1347,14 @@ endif()
 # levels check in parallel instead of sitting serially on the fast tier's critical path.
 if(TARGET libavx AND TARGET rad-avx-check)
   set(env ${RAD_TEST_OMP_ENV} "ROCR_VISIBLE_DEVICES=99" ${RAD_TEST_SAN_ENV})
+  # The top level the machine supports also runs the 1000-call gathers and the read-ahead,
+  # lifecycle and TP8 stress cases on the table beside the binary (the stress case's phase C alone
+  # reports ~850K reads). That is ~8 s on NVMe, ~210 s on a hard disk, past 120 s on the hosted CI
+  # runner's disk, so these tests get at least 600 s instead of RAD_TEST_TIMEOUT's 120 s.
+  set(_avx_timeout ${RAD_TEST_TIMEOUT})
+  if(_avx_timeout LESS 600)
+    set(_avx_timeout 600)
+  endif()
   foreach(_lvl_spec IN ITEMS 0:scalar 1:avx 2:avx2 3:avx512)
     string(REPLACE ":" ";" _lvl_pair ${_lvl_spec})
     list(GET _lvl_pair 0 _lvl_num)
@@ -1356,7 +1364,7 @@ if(TARGET libavx AND TARGET rad-avx-check)
                                    --avx ${RAD_PLUGIN_OUT}/kernels/libavx.so
                                    --level ${_lvl_num})
     set_tests_properties(avx_check_${_lvl_name} PROPERTIES
-      TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${env}")
+      TIMEOUT ${_avx_timeout} ENVIRONMENT "${env}")
   endforeach()
 endif()
 

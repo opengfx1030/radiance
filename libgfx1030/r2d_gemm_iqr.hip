@@ -28,6 +28,9 @@
 #define R2D_IQR_HOST_ONLY 1
 #include "r2d_gemm_iqr_impl.h"
 
+#include <utility>
+#include <vector>
+
 namespace {
 
 using namespace r2d_iqr_impl;
@@ -116,6 +119,11 @@ int multi_launch(const RadArgs* a, RadStream stream) {
                 slots[i] = iqr_wcache_get_locked(static_cast<IqrWCacheInst*>(op[i].instance),
                                                  nullptr, c, stream, (uint32_t)op[i].N, op[i].K,
                                                  op[i].word);
+                if (slots[i].device_error) {
+                    for (uint32_t j = 0; j < i; ++j)
+                        iqr_wcache_finish_locked(slots[j], RAD_E_DEVICE);
+                    return R2D_NO(RAD_E_DEVICE);
+                }
                 if (!slots[i].ptr) { ok = false; break; }
                 const uint32_t s = S.n++;
                 S.c[s] = c;
@@ -261,24 +269,58 @@ extern "C" int r2d_init_iqr_wcache(const RadParam*, int, int rank, int, void** o
 extern "C" void r2d_fini_iqr_wcache(void* inst_v) {
     auto* inst = static_cast<IqrWCacheInst*>(inst_v);
     if (!inst) return;
-    int prev_dev = 0;
-    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
-    int cur_dev = have_prev ? prev_dev : -1;
+    std::vector<std::pair<int, int8_t*>> to_free;
     {
         std::lock_guard<std::mutex> lk(inst->mu);
+        std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
+        auto& smap = iqr_wcache_shared_map();
         for (const auto& kv : inst->map) {
-            if (kv.second.ptr) {
-                if (kv.second.dev != cur_dev) {
-                    if (hipSetDevice(kv.second.dev) != hipSuccess) continue;
-                    cur_dev = kv.second.dev;
+            if (!kv.second.ptr) continue;
+            if (kv.second.shared) {
+                const IqrWCacheSharedKey skey{ kv.second.dev, kv.first };
+                auto sit = smap.find(skey);
+                if (sit != smap.end() && sit->second.ent.ptr == kv.second.ptr) {
+                    if (sit->second.refs > 1) {
+                        --sit->second.refs;
+                    } else {
+                        smap.erase(sit);
+                        to_free.emplace_back(kv.second.dev, kv.second.ptr);
+                    }
+                } else {
+                    /* Orphaned shared entry: nobody else owns this block, so free it here. */
+                    to_free.emplace_back(kv.second.dev, kv.second.ptr);
                 }
-                (void)hipFree(kv.second.ptr);
+            } else {
+                to_free.emplace_back(kv.second.dev, kv.second.ptr);
             }
         }
         inst->map.clear();
     }
+    int prev_dev = 0;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
+    for (const auto& item : to_free) {
+        if (item.first != cur_dev) {
+            if (hipSetDevice(item.first) != hipSuccess) continue;
+            cur_dev = item.first;
+        }
+        (void)hipFree(item.second);
+    }
     if (have_prev && cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
     delete inst;
+}
+
+extern "C" void r2d_iqr_wcache_pin_fail(int fail) {
+    iqr_wcache_fail_pin().store(fail ? 1 : 0, std::memory_order_relaxed);
+}
+
+extern "C" void r2d_iqr_wcache_stats(size_t* shared_entries, size_t* total_refs) {
+    std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
+    const auto& smap = iqr_wcache_shared_map();
+    size_t refs = 0;
+    for (const auto& kv : smap) refs += kv.second.refs;
+    if (shared_entries) *shared_entries = smap.size();
+    if (total_refs) *total_refs = refs;
 }
 
 extern "C" int r2d_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return gated_launch(a, s); }

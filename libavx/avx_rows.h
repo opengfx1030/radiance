@@ -61,6 +61,20 @@ struct RowGather {
     void*          instance = nullptr;     /* kernel instance from avx_init_ngram, or null */
 };
 
+/* RowCache geometry and set hash shared between avx_ngram.cpp and rad-avx-check's
+ * set-colliding eviction test (avx_check_rows.cpp). A file-backed table's cache key is
+ * `file_offset + (id - voff) * row_bytes`, which equals `id * row_bytes` for a whole-file
+ * mmap at offset 0 with voff == 0. */
+static constexpr int      kRowCacheWays    = 8;
+static constexpr uint64_t kRowCacheRows    = 1ull << 21;
+static constexpr uint64_t kRowCacheSetMask = kRowCacheRows / kRowCacheWays - 1;
+
+static inline uint64_t row_cache_mix(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27; x *= 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
 /* The gather, through the row cache when a file backs the table and from the table's memory when
  * none does. Returns a RAD_* status; on anything but RAD_OK the output is not complete. */
 int row_gather(const RowGather& g, RowDecode decode);

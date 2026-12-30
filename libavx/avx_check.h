@@ -66,5 +66,9 @@ bool ngram_init_case(const Lib& lib);
 /* Repeated init -> mmap -> gather -> fini -> munmap cycles with two distinct files: verifies zero
  * leaked O_DIRECT file descriptors and no stale-VA aliasing across munmap/mmap. */
 bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose);
+/* Eight-rank (world_size=8) concurrent embed_lookup_q stress pass: shared prefill chunks above the
+ * DecodePool parallel threshold, a 100%-hit burst over ReaderEpoch, and concurrent eviction from
+ * streaming ranks while hot-set readers hold ReaderEpoch (avx_check_rows.cpp). */
+bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose);
 
 #endif /* RAD_AVX_CHECK_H */

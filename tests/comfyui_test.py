@@ -99,19 +99,18 @@ def main() -> int:
     has_numpy = importlib.util.find_spec("numpy") is not None
     has_pil = importlib.util.find_spec("PIL") is not None
 
-    if has_requests:
+    # radiance_client.py imports requests, numpy and PIL at module level, and every
+    # ComfyUI-Radiance suite imports radiance_client, so all three are needed to load any of them.
+    missing = [name for name, ok in (("requests", has_requests), ("numpy", has_numpy),
+                                     ("PIL", has_pil)) if not ok]
+    if not missing:
         test_dir = str(COMFY_DIR / "tests")
         if str(COMFY_DIR) not in sys.path:
             sys.path.insert(0, str(COMFY_DIR))
-        patterns = ["test_proxy.py", "test_payload.py", "test_client.py"]
-        if has_numpy and has_pil:
-            patterns.append("test_media.py")
-        else:
-            print("comfyui_test: skipping test_media.py (numpy/PIL unavailable)")
-        for pat in patterns:
+        for pat in ["test_proxy.py", "test_payload.py", "test_client.py", "test_media.py"]:
             suite.addTests(loader.discover(test_dir, pattern=pat))
     else:
-        print("comfyui_test: skipping ComfyUI-Radiance HTTP suites (requests unavailable)")
+        print(f"comfyui_test: skipping ComfyUI-Radiance suites ({'/'.join(missing)} unavailable)")
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

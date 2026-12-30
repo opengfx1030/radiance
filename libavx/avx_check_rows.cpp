@@ -21,6 +21,7 @@
  * rest of the process and is unlinked once the gather has opened it: the ISA levels share the file
  * reads and differ only in the decode. */
 #include "avx_check.h"
+#include "avx_rows.h"
 
 #include <barrier>
 #include <cerrno>
@@ -631,5 +632,282 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
                 pass ? "ok" : "FAIL");
     if (!pass && verbose)
         std::printf("    expected fds_after <= fds_before and zero wrong/failed rows\n");
+    return pass;
+}
+
+/* Eight-rank (world_size=8) concurrent embed_lookup_q stress pass over a file-backed E4M3 table:
+ *   Phase A: 4 shared prefill chunks (M=16384, above DecodePool's parallel threshold) with `ahead`
+ *            pointing to the next chunk on calls 0..2 and nullptr on call 3.
+ *   Phase B: 8 back-to-back 100%-hit calls (M=16384, ahead=nullptr) over chunk 0, exercising the
+ *            ReaderEpoch Dekker fast path and DecodePool::run_parallel under 8-rank contention.
+ *   Phase C: 48 calls where ranks 0..3 read M=8192 from a 256-ID hot set and ranks 4..7 stream
+ *            M=1024 from a set-colliding eviction pool (>= 1024 distinct IDs mapped onto the same
+ *            64 RowCache sets, 512 total slots) so CLOCK evictions race active ReaderEpoch readers
+ *            and DecodePool::run_parallel. Asserts phase_c_reads > 2 * pool_distinct. */
+bool row_tp8_stress_case(const Lib& lib, const std::string& dir, bool verbose) {
+    const char* what = "embed_lookup_q TP8 8-rank stress";
+    const RadKernelInfo* r = lib.row("embed_lookup_q");
+    auto reads = (uint64_t (*)())dlsym(lib.h, "avx_ngram_reads");
+    if (!r || !r->launch || !r->init || !r->fini || !reads) {
+        std::printf("  %s: %s\n", what, !reads ? "no avx_ngram_reads export" : "no row or init/fini");
+        return false;
+    }
+    if (const int e = ring_probe()) {
+        std::printf("  %s: SKIPPED -- %s\n", what,
+                    e == ENOMEM ? kRingMemory
+                                : (std::string("io_uring is unavailable here (") +
+                                   std::strerror(e) + ")").c_str());
+        return true;
+    }
+    constexpr int W = 8;
+    const int64_t n = 40, V = int64_t(1) << 21;
+    const size_t bytes = (size_t)(V * n);
+    const float scale = 0.375f;
+    /* Own temp file (not row_table()) so prior tests unlinking their path cannot break O_DIRECT
+     * reopen when inst[rk] triggers the per-instance table_file lookup. */
+    std::string path = dir + "/rad-avx-check-tp8.XXXXXX";
+    {
+        const int fd = ::mkostemp(path.data(), O_CLOEXEC);
+        if (fd < 0) {
+            std::printf("  %s: cannot create %s\n", what, path.c_str());
+            return false;
+        }
+        uint64_t x = 0x7a2f1e9c3b5d8041ull;
+        std::vector<uint64_t> chunk(1 << 16);
+        bool wrote = true;
+        for (size_t done = 0; done < bytes && wrote; done += chunk.size() * 8) {
+            for (auto& w : chunk) w = xorshift64(x);
+            const size_t want = std::min(bytes - done, chunk.size() * 8);
+            wrote = ::write(fd, chunk.data(), want) == (ssize_t)want;
+        }
+        wrote = wrote && ::fsync(fd) == 0;
+        ::close(fd);
+        if (!wrote) {
+            ::unlink(path.c_str());
+            std::printf("  %s: short write\n", what);
+            return false;
+        }
+    }
+    {
+        const int dfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        struct statx sx {};
+        const bool dio = dfd >= 0 &&
+                         ::statx(dfd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &sx) == 0 &&
+                         !((sx.stx_mask & STATX_DIOALIGN) && rad_stx_dio_offset_align(sx) == 0);
+        if (dfd >= 0) ::close(dfd);
+        if (!dio) {
+            ::unlink(path.c_str());
+            std::printf("  %s: SKIPPED -- %s cannot do direct I/O\n", what, dir.c_str());
+            return true;
+        }
+    }
+    const int map_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    void* map = map_fd < 0 ? MAP_FAILED : ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, map_fd, 0);
+    if (map_fd >= 0) ::close(map_fd);
+    if (map == MAP_FAILED) {
+        ::unlink(path.c_str());
+        std::printf("  %s: mmap failed\n", what);
+        return false;
+    }
+    const uint8_t* tab = static_cast<const uint8_t*>(map);
+    uint16_t lut[256];
+    build_e4m3_bf16_lut(lut, scale);
+    uint16_t sc = rad_f32_to_bf16(scale);
+
+    /* Phase A/B shared chunks: 4 x 16384 rows with periodic padding (-1). */
+    constexpr int64_t kPrefillCalls = 4, kPrefillM = 16384, kHitCalls = 8;
+    std::vector<int32_t> chunks((size_t)(kPrefillCalls * kPrefillM));
+    for (int64_t c = 0; c < kPrefillCalls; ++c)
+        for (int64_t m = 0; m < kPrefillM; ++m)
+            chunks[(size_t)(c * kPrefillM + m)] =
+                (m % 67 == 0) ? -1 : (int32_t)((0x100000 + c * kPrefillM + m) % V);
+
+    /* Phase C set-colliding hot set (ranks 0..3) and eviction pool (ranks 4..7).
+     * Uses avx_rows.h's shared RowCache geometry and hash. Because this dedicated mkostemp file is
+     * mapped at offset 0 with voff == 0, avx_ngram.cpp's cache key `tf.off + (tab - tf.lo) +
+     * (id - voff) * n` equals `(uint64_t)id * (uint64_t)n`. */
+    constexpr int64_t kEvictCalls = 48, kHotM = 8192, kEvictM = 1024;
+    constexpr int64_t kTargetSets = 64; /* 64 sets x avx::kRowCacheWays (8) = 512 cache slots */
+    constexpr int64_t kMinPerSet  = 2 * avx::kRowCacheWays; /* >= 2x ways keys per set */
+    constexpr int64_t kHotPerSet  = 4;  /* 256 hot keys sharing the same 64 sets */
+    std::vector<int32_t> hotset;
+    std::vector<int32_t> evict_pool;
+    {
+        std::vector<uint8_t> set_cnt((size_t)(avx::kRowCacheSetMask + 1), 0);
+        for (int64_t id = 0; id < V; ++id) {
+            const uint64_t s = avx::row_cache_mix((uint64_t)id * (uint64_t)n) & avx::kRowCacheSetMask;
+            if (set_cnt[(size_t)s] < 255) ++set_cnt[(size_t)s];
+        }
+        std::vector<int16_t> set_slot((size_t)(avx::kRowCacheSetMask + 1), -1);
+        int64_t picked = 0;
+        for (uint64_t s = 0; s <= avx::kRowCacheSetMask && picked < kTargetSets; ++s) {
+            if (set_cnt[(size_t)s] >= kMinPerSet)
+                set_slot[(size_t)s] = (int16_t)(picked++);
+        }
+        if (picked < kTargetSets) {
+            ::munmap(map, bytes);
+            ::unlink(path.c_str());
+            std::printf("  %s: only %lld/%lld sets with >=%lld colliding keys\n",
+                        what, (long long)picked, (long long)kTargetSets, (long long)kMinPerSet);
+            return false;
+        }
+        std::vector<int32_t> per_set_hot((size_t)kTargetSets, 0);
+        for (int64_t id = 0; id < V; ++id) {
+            const uint64_t s = avx::row_cache_mix((uint64_t)id * (uint64_t)n) & avx::kRowCacheSetMask;
+            const int16_t t = set_slot[(size_t)s];
+            if (t < 0) continue;
+            if (per_set_hot[(size_t)t] < kHotPerSet) {
+                ++per_set_hot[(size_t)t];
+                hotset.push_back((int32_t)id);
+            } else {
+                evict_pool.push_back((int32_t)id);
+            }
+        }
+    }
+    const size_t pool_distinct = hotset.size() + evict_pool.size();
+    uint64_t reads_before_c = 0, phase_c_reads = 0;
+
+    RadParam init_p[2]{};
+    init_p[0].key = "n_embd"; init_p[0].kind = RAD_P_INT; init_p[0].ival = n;
+    init_p[1].key = "dtype";  init_p[1].kind = RAD_P_STR; init_p[1].sval = "bf16";
+
+    int64_t bad[W]{}, refused[W]{}, failed[W]{};
+    auto check_rows = [&](int rk, const int32_t* ids, const uint16_t* out, int64_t M) {
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t id = ids[(size_t)m];
+            for (int64_t i = 0; i < n; ++i) {
+                const uint16_t want = id >= 0 ? lut[tab[(int64_t)id * n + i]] : (uint16_t)0;
+                if (out[(size_t)(m * n + i)] != want) { ++bad[rk]; break; }
+            }
+        }
+    };
+
+    auto run_attempt = [&] {
+        for (int rk = 0; rk < W; ++rk) bad[rk] = refused[rk] = failed[rk] = 0;
+        void* inst[W]{};
+        for (int rk = 0; rk < W; ++rk) {
+            if (r->init(init_p, 2, rk, W, &inst[rk]) != RAD_OK || !inst[rk]) {
+                ++failed[rk];
+            }
+        }
+        std::barrier go(W);
+        std::vector<std::thread> threads;
+        threads.reserve(W);
+        for (int rk = 0; rk < W; ++rk) {
+            threads.emplace_back([&, rk] {
+                const bool have_inst = inst[rk] != nullptr;
+                std::vector<uint16_t> out((size_t)(kPrefillM * n), 0xdead);
+                auto launch_checked = [&](const int32_t* ids, const int32_t* ahead, int64_t M) {
+                    if (!have_inst) return;
+                    std::vector<RadTensor> ts = {
+                        make_row_tensor((void*)ids, RAD_I32, {M}),
+                        make_row_tensor((void*)tab, RAD_F8E4M3, {V, n}),
+                        make_row_tensor(&sc, RAD_BF16, {1}),
+                        make_row_tensor(out.data(), RAD_BF16, {M, n}),
+                        make_row_tensor((void*)ahead, RAD_I32, {M}),
+                    };
+                    if (!ahead) ts[4].data = nullptr;
+                    RadParam ps[3]{};
+                    ps[0].key = "M";       ps[0].kind = RAD_P_INT; ps[0].ival = M;
+                    ps[1].key = "n_embd";  ps[1].kind = RAD_P_INT; ps[1].ival = n;
+                    ps[2].key = "n_vocab"; ps[2].kind = RAD_P_INT; ps[2].ival = V;
+                    RadArgs a{};
+                    a.t = ts.data(); a.n_t = (int)ts.size();
+                    a.p = ps; a.n_p = 3;
+                    a.rank = rk; a.world_size = W;
+                    a.instance = inst[rk];
+                    std::fill(out.begin(), out.begin() + (size_t)(M * n), (uint16_t)0xdead);
+                    if (const int rc = r->launch(&a, nullptr); rc != RAD_OK) {
+                        ++refused[rk];
+                        if (rc != RAD_E_UNSUPPORTED) ++failed[rk];
+                        return;
+                    }
+                    check_rows(rk, ids, out.data(), M);
+                };
+
+                /* Phase A: shared prefill chunks with read-ahead. */
+                for (int64_t c = 0; c < kPrefillCalls; ++c) {
+                    const int32_t* cur = chunks.data() + c * kPrefillM;
+                    const int32_t* nxt = (c + 1 < kPrefillCalls)
+                                             ? chunks.data() + (c + 1) * kPrefillM
+                                             : nullptr;
+                    go.arrive_and_wait();
+                    launch_checked(cur, nxt, kPrefillM);
+                }
+
+                /* Phase B: 100%-hit burst over chunk 0 across all 8 ranks. */
+                for (int64_t c = 0; c < kHitCalls; ++c) {
+                    go.arrive_and_wait();
+                    launch_checked(chunks.data(), nullptr, kPrefillM);
+                }
+
+                /* Phase C: concurrent eviction (ranks 4..7) vs hot-set readers (ranks 0..3)
+                 * over the same 64 colliding RowCache sets. */
+                go.arrive_and_wait();
+                if (rk == 0) reads_before_c = reads();
+                go.arrive_and_wait();
+                const int64_t c_M = (rk < 4) ? kHotM : kEvictM;
+                std::vector<int32_t> c_ids((size_t)c_M);
+                uint64_t x = 0x9e3779b97f4a7c15ull ^ ((uint64_t)(rk + 1) * 0xbf58476d1ce4e5b9ull);
+                for (int64_t c = 0; c < kEvictCalls; ++c) {
+                    for (int64_t m = 0; m < c_M; ++m) {
+                        const uint64_t v = xorshift64(x);
+                        if (v % 32 == 0) c_ids[(size_t)m] = -1;
+                        else if (rk < 4) c_ids[(size_t)m] = hotset[(v >> 8) % (uint64_t)hotset.size()];
+                        else             c_ids[(size_t)m] = evict_pool[(v >> 8) % (uint64_t)evict_pool.size()];
+                    }
+                    go.arrive_and_wait();
+                    launch_checked(c_ids.data(), nullptr, c_M);
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        phase_c_reads = reads() - reads_before_c;
+        for (int rk = 0; rk < W; ++rk)
+            if (inst[rk]) r->fini(inst[rk]);
+    };
+
+    bool pressure = false;
+    int64_t tot_bad = 0, tot_ref = 0, tot_fail = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        run_attempt();
+        tot_bad = tot_ref = tot_fail = 0;
+        for (int rk = 0; rk < W; ++rk) {
+            tot_bad += bad[rk];
+            tot_ref += refused[rk];
+            tot_fail += failed[rk];
+        }
+        const bool ring_refused = tot_ref > 0 && tot_bad == 0 && tot_fail == 0;
+        if (!ring_refused) break;
+        if (ring_probe() == ENOMEM) pressure = true;
+    }
+    ::munmap(map, bytes);
+    ::unlink(path.c_str());
+    if (pressure && tot_ref > 0 && tot_bad == 0 && tot_fail == 0) {
+        std::printf("  %s: SKIPPED -- %s\n", what, kRingMemory);
+        return true;
+    }
+    const bool evicted = phase_c_reads > (uint64_t)pool_distinct * 2;
+    const bool pass = tot_bad == 0 && tot_ref == 0 && tot_fail == 0 && evicted;
+    if (verbose || !pass)
+        std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld/%lld, "
+                    "phase_c_reads=%llu pool_distinct=%zu%s), "
+                    "rows wrong %lld, refused %lld, failed %lld %s\n",
+                    what, dir.c_str(),
+                    (long long)kPrefillCalls, (long long)kPrefillM,
+                    (long long)kHitCalls, (long long)kPrefillM,
+                    (long long)kEvictCalls, (long long)kHotM, (long long)kEvictM,
+                    (unsigned long long)phase_c_reads, pool_distinct,
+                    evicted ? "" : ", eviction check failed: expected >2x pool_distinct",
+                    (long long)tot_bad, (long long)tot_ref, (long long)tot_fail,
+                    pass ? "ok" : "FAIL");
+    else
+        std::printf("  %s in %s: 8 ranks (A:%lldx%lld B:%lldx%lld C:%lldx%lld/%lld, "
+                    "phase_c_reads=%llu pool_distinct=%zu), every row exact\n",
+                    what, dir.c_str(),
+                    (long long)kPrefillCalls, (long long)kPrefillM,
+                    (long long)kHitCalls, (long long)kPrefillM,
+                    (long long)kEvictCalls, (long long)kHotM, (long long)kEvictM,
+                    (unsigned long long)phase_c_reads, pool_distinct);
     return pass;
 }

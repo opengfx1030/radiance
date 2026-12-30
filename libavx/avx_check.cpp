@@ -946,6 +946,7 @@ int main(int argc, char** argv) {
              * there, so it runs once. */
             if (lvl == top && !row_ahead_case(lib, at, ck.verbose)) rc = 1;
             if (lvl == top && !row_lifecycle_case(lib, at, ck.verbose)) rc = 1;
+            if (lvl == top && !row_tp8_stress_case(lib, at, ck.verbose)) rc = 1;
             if (lvl == top) {
                 const char* tmp = std::getenv("TMPDIR");
                 if (!row_gather_case(lib, tmp && *tmp ? tmp : "/tmp", calls, seed, ck.verbose,

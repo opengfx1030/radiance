@@ -15,11 +15,13 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 
 namespace r2d_iqr_impl {
@@ -94,17 +96,58 @@ struct IqrWCacheEntry {
     size_t bytes;
     void* first_stream;
     bool host_synced;
+    bool shared;
 };
+
+struct IqrWCacheSharedKey {
+    int dev;
+    IqrWCacheKey k;
+    bool operator==(const IqrWCacheSharedKey& o) const {
+        return dev == o.dev && k == o.k;
+    }
+};
+
+struct IqrWCacheSharedHash {
+    size_t operator()(const IqrWCacheSharedKey& sk) const {
+        size_t h = IqrWCacheHash{}(sk.k);
+        h ^= std::hash<int>{}(sk.dev) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct IqrWCacheSharedEntry {
+    IqrWCacheEntry ent;
+    size_t refs = 0;
+};
+
+/* Lock ordering: always acquire IqrWCacheInst::mu before iqr_wcache_shared_mu(), and never
+ * hold iqr_wcache_shared_mu() across hipDeviceSynchronize(). */
+inline std::mutex& iqr_wcache_shared_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline std::unordered_map<IqrWCacheSharedKey, IqrWCacheSharedEntry, IqrWCacheSharedHash>&
+iqr_wcache_shared_map() {
+    static std::unordered_map<IqrWCacheSharedKey, IqrWCacheSharedEntry, IqrWCacheSharedHash> m;
+    return m;
+}
 
 struct IqrWCacheInst {
     std::mutex mu;
     int rank = -1;
+    std::unordered_set<IqrWCacheKey, IqrWCacheHash> failed;
     std::unordered_map<IqrWCacheKey, IqrWCacheEntry, IqrWCacheHash> map;
 };
 
 inline bool iqr_wcache_enabled() {
     const char* e = std::getenv("RADIANCE_IQR_W_CACHE");
     return !(e && e[0] == '0');
+}
+
+inline std::atomic<int>& iqr_wcache_fail_pin() {
+    static std::atomic<int> v{0};
+    return v;
 }
 
 struct IqrWSlot {
@@ -114,6 +157,7 @@ struct IqrWSlot {
     IqrWCacheKey key{};
     IqrWCacheEntry pending{};
     bool cache_miss = false;
+    bool device_error = false;
     std::unique_lock<std::mutex> lk;
 };
 
@@ -127,28 +171,122 @@ inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std:
     const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)K, word, c.N, c.w_row };
     auto it = inst->map.find(key);
     if (it != inst->map.end()) {
-        bool sync_ok = true;
         if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
-            if (hipDeviceSynchronize() == hipSuccess)
-                it->second.host_synced = true;
-            else
-                sync_ok = false;
+            if (hipDeviceSynchronize() != hipSuccess) {
+                (void)hipGetLastError();
+                out.device_error = true;
+                return out;
+            }
+            it->second.host_synced = true;
         }
-        if (sync_ok) {
-            out.ptr = it->second.ptr;
-            out.flag = it->second.done_flag;
-        }
+        out.ptr = it->second.ptr;
+        out.flag = it->second.done_flag;
         return out;
     }
+    /* Intentional: check `failed` before the shared map so an instance that fell back to scratch
+     * during AQL tape recording never later adopts a shared cached_w pointer on replay (which
+     * would cause a byte 41/42 argument mismatch). */
+    if (inst->failed.find(key) != inst->failed.end()) return out;
+
     const size_t w_bytes_aligned = align256((size_t)N * (size_t)K);
     const size_t alloc_bytes = w_bytes_aligned + 256;
     int prev_dev = 0;
     const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    if (!have_prev) {
+        (void)hipGetLastError();
+        inst->failed.insert(key);
+        return out;
+    }
     const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
-    if (target_dev != prev_dev && hipSetDevice(target_dev) != hipSuccess) return out;
+    const IqrWCacheSharedKey skey{ target_dev, key };
+    {
+        std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
+        auto& smap = iqr_wcache_shared_map();
+        auto sit = smap.find(skey);
+        if (sit != smap.end()) {
+            ++sit->second.refs;
+            IqrWCacheEntry ent = sit->second.ent;
+            ent.shared = true;
+            /* Unlock shared mutex before cross-stream sync. Defer inst->map insertion until
+             * sync succeeds so a failed sync never leaves an unsynced entry that could flip
+             * between scratch and cached on tape replay. */
+            if (!ent.host_synced && ent.first_stream != (void*)stream) {
+                out.pending = ent;
+                out.ptr = nullptr;
+            } else {
+                inst->map.emplace(key, ent);
+                out.ptr = ent.ptr;
+                out.flag = ent.done_flag;
+                return out;
+            }
+        }
+    }
+    if (out.pending.ptr) {
+        bool ok = true;
+        if (target_dev != prev_dev && hipSetDevice(target_dev) != hipSuccess)
+            ok = false;
+        if (ok && hipDeviceSynchronize() != hipSuccess)
+            ok = false;
+        if (ok) {
+            out.pending.host_synced = true;
+            inst->map.emplace(key, out.pending);
+            {
+                std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
+                auto& smap = iqr_wcache_shared_map();
+                auto sit = smap.find(skey);
+                if (sit != smap.end() && sit->second.ent.ptr == out.pending.ptr)
+                    sit->second.ent.host_synced = true;
+            }
+            out.ptr = out.pending.ptr;
+            out.flag = out.pending.done_flag;
+        } else {
+            (void)hipGetLastError();
+            int8_t* orphan = nullptr;
+            {
+                std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
+                auto& smap = iqr_wcache_shared_map();
+                auto sit = smap.find(skey);
+                if (sit != smap.end() && sit->second.ent.ptr == out.pending.ptr) {
+                    if (sit->second.refs > 1) {
+                        --sit->second.refs;
+                    } else {
+                        orphan = sit->second.ent.ptr;
+                        smap.erase(sit);
+                    }
+                }
+            }
+            if (orphan) {
+                (void)hipFree(orphan);
+                (void)hipGetLastError();
+            }
+            inst->failed.insert(key);
+            out.ptr = nullptr;
+            out.flag = nullptr;
+            /* Signal the caller via out.device_error so it returns RAD_E_DEVICE cleanly
+             * after we restore the previous HIP device below. */
+            out.device_error = true;
+        }
+        if (target_dev != prev_dev) {
+            (void)hipSetDevice(prev_dev);
+            if (!ok) (void)hipGetLastError();
+        }
+        out.pending = IqrWCacheEntry{};
+        return out;
+    }
+
+    if (target_dev != prev_dev && hipSetDevice(target_dev) != hipSuccess) {
+        (void)hipGetLastError();
+        inst->failed.insert(key);
+        return out;
+    }
+    if (iqr_wcache_fail_pin().load(std::memory_order_relaxed)) {
+        inst->failed.insert(key);
+        if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+        return out;
+    }
     size_t free_b = 0, tot_b = 0;
-    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-        free_b >= alloc_bytes + (1536ull << 20)) {
+    const hipError_t mem_err = hipMemGetInfo(&free_b, &tot_b);
+    if (mem_err == hipSuccess && free_b >= alloc_bytes + (1536ull << 20)) {
         int8_t* ptr = nullptr;
         if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
             uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
@@ -161,15 +299,23 @@ inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std:
                 out.inst = inst;
                 out.key = key;
                 out.pending = IqrWCacheEntry{
-                    target_dev, ptr, dflag, alloc_bytes, (void*)stream, false };
+                    target_dev, ptr, dflag, alloc_bytes, (void*)stream, false, false };
                 out.cache_miss = true;
                 if (held_lk) out.lk = std::move(*held_lk);
             } else {
                 (void)hipFree(ptr);
+                (void)hipGetLastError();
+                inst->failed.insert(key);
             }
+        } else {
+            (void)hipGetLastError();
+            inst->failed.insert(key);
         }
+    } else {
+        if (mem_err != hipSuccess) (void)hipGetLastError();
+        inst->failed.insert(key);
     }
-    if (have_prev && target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
     return out;
 }
 
@@ -184,13 +330,26 @@ inline IqrWSlot iqr_wcache_get(void* instance, const Ctx& c, RadStream stream,
 inline void iqr_wcache_finish_locked(IqrWSlot& slot, int rc) {
     if (!slot.cache_miss) return;
     if (rc == RAD_OK) {
+        const IqrWCacheSharedKey skey{ slot.pending.dev, slot.key };
+        {
+            std::lock_guard<std::mutex> slk(iqr_wcache_shared_mu());
+            auto& smap = iqr_wcache_shared_map();
+            if (smap.find(skey) == smap.end()) {
+                slot.pending.shared = true;
+                smap.emplace(skey, IqrWCacheSharedEntry{ slot.pending, 1 });
+            } else {
+                slot.pending.shared = false;
+            }
+        }
         slot.inst->map.emplace(slot.key, slot.pending);
     } else {
         int prev_dev = 0;
         const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
         if (slot.pending.dev != prev_dev) (void)hipSetDevice(slot.pending.dev);
         (void)hipFree(slot.pending.ptr);
+        (void)hipGetLastError();
         if (have_prev && slot.pending.dev != prev_dev) (void)hipSetDevice(prev_dev);
+        slot.inst->failed.insert(slot.key);
     }
     slot.cache_miss = false;
 }
@@ -1694,6 +1853,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
     if (M >= 33u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 &&
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
         IqrWSlot slot = iqr_wcache_get(g.instance, c, stream, N, g.K, g.word);
+        if (slot.device_error) return R2D_NO(RAD_E_DEVICE);
         int8_t* cached_w = slot.ptr;
         uint32_t* cached_flag = slot.flag;
         if (cached_w) {

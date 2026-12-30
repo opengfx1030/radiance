@@ -1425,7 +1425,7 @@ __device__ __forceinline__ uint32_t moeq_w4nl_nib4_to_i8x4(uint32_t nib) {
     const uint32_t m    = nib & 0x07070707u;
     const uint32_t pos  = __builtin_amdgcn_perm(kP1, kP0, m);
     const uint32_t s    = (nib >> 3) & 0x01010101u;
-    const uint32_t mask = __builtin_amdgcn_perm(0xFFFFFFFFu, 0x00000000u, (nib >> 1) & 0x04040404u);
+    const uint32_t mask = s * 0xFFu;
     return (pos ^ mask) + s;
 }
 

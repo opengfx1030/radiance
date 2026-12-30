@@ -35,6 +35,7 @@
 
 #include "rad_plugin.h"
 
+#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -122,7 +123,6 @@ struct Gather {
     std::vector<uint16_t*>      dst;
     std::vector<int64_t>        dm;
     std::vector<uint64_t>       dw;
-    std::vector<uint64_t>       dq;
     /* Sources, destinations and call indices for rows decoded from a read's bounce buffer. */
     std::vector<const uint8_t*> bsrc;
     std::vector<uint16_t*>      bdst;
@@ -257,43 +257,107 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
  * A set's eight words are one 64-byte line. The arrays are anonymous mappings, so memory is
  * committed only as slots fill. */
 struct RowCache {
-    static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 21;
+    static constexpr int      kWays = avx::kRowCacheWays;
+    static constexpr uint64_t kRows = avx::kRowCacheRows;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
+
+    struct alignas(64) ReaderEpoch {
+        std::atomic<uint64_t> epoch{0}; /* even = idle, odd = decoding from rc.data */
+    };
+    static constexpr size_t kMaxOwners = 256;
 
     long long              n        = 0;
     uint64_t               set_mask = 0;
     std::atomic<uint64_t>* word     = nullptr;
     std::atomic<uint64_t>* seq      = nullptr;
     std::atomic<uint8_t>*  ref      = nullptr;
-    std::atomic<uint32_t>* pin      = nullptr;
     std::atomic<uint8_t>*  hand     = nullptr;
     uint8_t*               data     = nullptr;
-    std::atomic<uint32_t>  published{0};    /* bumped (and waited on) as each batch lands */
-    std::atomic<uint32_t>  waiters{0};      /* threads currently blocked in wait_published() */
+    ReaderEpoch            readers[kMaxOwners]{};
+    std::atomic<uint32_t>  max_owner{0};      /* highest owner tag seen in enter_read() */
+    std::atomic<uint32_t>  active_readers{0}; /* count of owners currently inside ReadGuard */
+    std::atomic<uint32_t>  epoch_waiters{0};  /* threads sleeping in wait_readers() */
+    std::atomic<uint32_t>  published{0};      /* bumped (and waited on) as each batch lands */
+    std::atomic<uint32_t>  waiters{0};        /* threads currently blocked in wait_published() */
 
     ~RowCache() {
         if (word) ::munmap(word, kRows * sizeof(std::atomic<uint64_t>));
         if (seq)  ::munmap(seq,  kRows * sizeof(std::atomic<uint64_t>));
         if (ref)  ::munmap(ref,  kRows * sizeof(std::atomic<uint8_t>));
-        if (pin)  ::munmap(pin,  kRows * sizeof(std::atomic<uint32_t>));
         if (hand) ::munmap(hand, (kRows / kWays) * sizeof(std::atomic<uint8_t>));
         if (data) ::munmap(data, kRows * (size_t)n);
     }
 
-    /* Pin a READY slot against CLOCK eviction while a reader decodes from data[]. Dekker
-     * seq_cst ordering with find_or_claim()'s CAS ensures either try_pin() observes LOADING
-     * (and backs out without reading data[]) or find_or_claim() observes pin > 0 and waits
-     * for unpin() before rewriting data[]. */
-    bool try_pin(int64_t slot, uint64_t want) {
-        pin[slot].fetch_add(1, std::memory_order_seq_cst);
-        if (word[slot].load(std::memory_order_seq_cst) == want) return true;
-        pin[slot].fetch_sub(1, std::memory_order_release);
-        return false;
+    /* Per-owner reader epoch protecting READY slots against CLOCK eviction during decode()
+     * with zero per-row atomics. Dekker seq_cst fences pair with find_or_claim()'s CAS +
+     * wait_readers(): either the reader observes LOADING/new key and skips data[], or the
+     * evictor observes the active reader and waits until leave_read() completes.
+     *
+     * Tradeoff: the epoch is coarse per decode batch rather than per slot, so evicting a
+     * non-empty READY slot when decodes are active waits for those batches; active_readers == 0
+     * short-circuits in O(1) when no decode is running, and zero LOCK XADDs run per row. */
+    void enter_read(uint64_t me) {
+        assert(me > 0 && me < kMaxOwners); /* tied to owner_tag() (1..255) & 8-bit word owner */
+        uint32_t cur = max_owner.load(std::memory_order_relaxed);
+        const uint32_t m = (uint32_t)me;
+        while (m > cur && !max_owner.compare_exchange_weak(cur, m, std::memory_order_release,
+                                                           std::memory_order_relaxed)) {}
+        active_readers.fetch_add(1, std::memory_order_relaxed);
+        readers[me].epoch.fetch_add(1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
-    void unpin(int64_t slot) {
-        pin[slot].fetch_sub(1, std::memory_order_release);
+    void leave_read(uint64_t me) {
+        assert(me > 0 && me < kMaxOwners);
+        readers[me].epoch.fetch_add(1, std::memory_order_release);
+        active_readers.fetch_sub(1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (epoch_waiters.load(std::memory_order_relaxed) > 0)
+            readers[me].epoch.notify_all();
+    }
+
+    struct ReadGuard {
+        RowCache& rc;
+        uint64_t  me;
+        ReadGuard(RowCache& c, uint64_t owner) : rc(c), me(owner) { rc.enter_read(me); }
+        ~ReadGuard() { rc.leave_read(me); }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+    };
+
+    void wait_readers(uint64_t me) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (active_readers.load(std::memory_order_acquire) == 0) return;
+        const size_t hi = std::min<size_t>(max_owner.load(std::memory_order_acquire), kMaxOwners - 1);
+        struct Snap { size_t idx; uint64_t ep; };
+        Snap busy[kMaxOwners];
+        size_t n_busy = 0;
+        for (size_t i = 1; i <= hi; ++i) {
+            if (i == (size_t)me) continue; /* a reader never evicts while holding its own guard */
+            const uint64_t ep = readers[i].epoch.load(std::memory_order_acquire);
+            if (ep & 1u) busy[n_busy++] = {i, ep};
+        }
+        for (size_t k = 0; k < n_busy; ++k) {
+            const size_t idx = busy[k].idx;
+            const uint64_t ep = busy[k].ep;
+            int spins = 0;
+            while (readers[idx].epoch.load(std::memory_order_acquire) == ep) {
+                if (spins < 64) {
+                    ++spins;
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                } else if (spins < 80) {
+                    ++spins;
+                    std::this_thread::yield();
+                } else {
+                    epoch_waiters.fetch_add(1, std::memory_order_seq_cst);
+                    if (readers[idx].epoch.load(std::memory_order_seq_cst) == ep)
+                        readers[idx].epoch.wait(ep, std::memory_order_acquire);
+                    epoch_waiters.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+        }
     }
 
     void publish_slot(int64_t slot, uint64_t key, const uint8_t* src, long long n_bytes) {
@@ -331,9 +395,7 @@ struct RowCache {
     static uint64_t ready(uint64_t key) { return key << 10 | READY; }
 
     static uint64_t mix(uint64_t x) {
-        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
-        x ^= x >> 27; x *= 0x94d049bb133111ebull;
-        return x ^ (x >> 31);
+        return avx::row_cache_mix(x);
     }
 
     const void* set_line(uint64_t key) const { return &word[(mix(key) & set_mask) * kWays]; }
@@ -342,7 +404,7 @@ struct RowCache {
 
     /* The slot holding `key`: READY (HIT), loading by this thread (MINE) or another (THEIRS); or a
      * slot claimed for it now (CLAIMED); or NONE when every slot of the set is loading. */
-    Found find_or_claim(uint64_t key, uint64_t me, int64_t* slot, uint64_t* hit_word = nullptr) {
+    Found find_or_claim(uint64_t key, uint64_t me, int64_t* slot) {
         const uint64_t set = mix(key) & set_mask;
         const uint64_t s0  = set * kWays;
         for (;;) {
@@ -353,7 +415,6 @@ struct RowCache {
                 if (x != EMPTY && (x >> 10) == key) {
                     *slot = (int64_t)(s0 + w);
                     if ((x & 3) == READY) {
-                        if (hit_word) *hit_word = x;
                         if (!ref[s0 + w].load(std::memory_order_relaxed))
                             ref[s0 + w].store(1, std::memory_order_relaxed);
                         return HIT;
@@ -370,7 +431,6 @@ struct RowCache {
                 const uint64_t s = s0 + h % kWays;
                 const uint64_t x = word[s].load(std::memory_order_acquire);
                 if ((x & 3) != READY) continue;
-                if (pin[s].load(std::memory_order_acquire) != 0) continue;
                 if (ref[s].load(std::memory_order_relaxed)) {
                     ref[s].store(0, std::memory_order_relaxed);
                     continue;
@@ -381,8 +441,7 @@ struct RowCache {
             if (victim < 0) { *slot = -1; return NONE; }
             if (word[victim].compare_exchange_strong(vw, key << 10 | me << 2 | LOADING,
                                                      std::memory_order_seq_cst)) {
-                while (pin[victim].load(std::memory_order_seq_cst) != 0)
-                    std::this_thread::yield();
+                if (vw != EMPTY) wait_readers(me);
                 /* Bump seqlock to odd before rewriting payload bytes. */
                 seq[victim].fetch_add(1, std::memory_order_acq_rel);
                 *slot = victim;
@@ -440,14 +499,13 @@ struct OpenFile {
             if (c->n == n) return c;
         auto c = std::make_shared<RowCache>();
         c->n        = n;
-        c->set_mask = RowCache::kRows / RowCache::kWays - 1;
+        c->set_mask = avx::kRowCacheSetMask;
         c->word     = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
         c->seq      = anon_array<std::atomic<uint64_t>>(RowCache::kRows);
         c->ref      = anon_array<std::atomic<uint8_t>>(RowCache::kRows);
-        c->pin      = anon_array<std::atomic<uint32_t>>(RowCache::kRows);
         c->hand     = anon_array<std::atomic<uint8_t>>(RowCache::kRows / RowCache::kWays);
         c->data     = anon_array<uint8_t>(RowCache::kRows * (size_t)n);
-        if (!c->word || !c->seq || !c->ref || !c->pin || !c->hand || !c->data) return nullptr;
+        if (!c->word || !c->seq || !c->ref || !c->hand || !c->data) return nullptr;
         caches.push_back(c);
         return c;
     }
@@ -1380,7 +1438,6 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     g.dst.clear();
     g.dm.clear();
     g.dw.clear();
-    g.dq.clear();
     g.slot.resize((size_t)M);
     g.reads.clear();
     g.again.clear();
@@ -1485,31 +1542,29 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
         if (keep) rc.wait_published(e);
     }
     if (!g.dm.empty()) {
-        /* Pin each READY slot strictly around decode() (never across waits or claims) so
-         * eviction cannot overwrite data[] concurrently with decode(). */
+        /* Guard READY slots via per-owner reader epoch strictly around word recheck + decode()
+         * (never across waits or claims) so eviction cannot overwrite data[] concurrently. */
         g.src.clear();
         g.dst.clear();
-        g.dq.clear();
         g.src.reserve(g.dm.size());
         g.dst.reserve(g.dm.size());
-        g.dq.reserve(g.dm.size());
+        const RowCache::ReadGuard rg(rc, me);
         size_t keep = 0;
         for (size_t i = 0; i < g.dm.size(); ++i) {
             const long long m = g.dm[i];
             const int64_t s = g.slot[m];
-            if (rc.try_pin(s, g.dw[i])) {
+            if (rc.word[s].load(std::memory_order_acquire) == g.dw[i]) {
                 g.src.push_back(rc.data + (size_t)s * (size_t)n);
                 g.dst.push_back(q.out + m * x_ld);
                 g.dm[keep++] = m;
-                g.dq.push_back((uint64_t)s);
             } else {
                 g.again.push_back(m);
             }
         }
         g.dm.resize(keep);
+        g.dw.clear();
         if (!g.src.empty()) {
             decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
-            for (uint64_t s : g.dq) rc.unpin((int64_t)s);
         }
     }
     if (g.again.empty()) return RAD_OK;
@@ -1548,7 +1603,6 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     g.src.clear();
     g.dst.clear();
     g.dm.clear();
-    g.dw.clear();
     g.src.reserve((size_t)M);
     g.dst.reserve((size_t)M);
     g.dm.reserve((size_t)M);
@@ -1559,7 +1613,6 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
     const long long my_lo = ws > 1 ? (M * rank / ws) : 0;
     const long long my_hi = ws > 1 ? (M * (rank + 1) / ws) : M;
 
-    bool all_hit = true;
     auto claim_range = [&](long long lo, long long hi) {
         for (long long m = lo; m < hi; ++m) {
             if (m + kPrefetchRows < hi) {
@@ -1573,23 +1626,12 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
             }
             const uint64_t key = key_of(m);
             int64_t s = -1;
-            uint64_t hw = 0;
-            const RowCache::Found f = rc.find_or_claim(key, me, &s, &hw);
+            const RowCache::Found f = rc.find_or_claim(key, me, &s);
             g.slot[m] = s;
             g.kind[m] = (uint8_t)f;
-            if (f == RowCache::HIT) {
-                if (all_hit) {
-                    g.src.push_back(rc.data + (size_t)s * (size_t)n);
-                    g.dst.push_back(q.out + m * x_ld);
-                    g.dm.push_back(m);
-                    g.dw.push_back(hw);
-                }
-            } else {
-                all_hit = false;
-                if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
-                else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
-                else if (f == RowCache::THEIRS) g.waits.push_back(m);
-            }
+            if (f == RowCache::CLAIMED)     g.reads.push_back({m, key, s});
+            else if (f == RowCache::NONE) { g.reads.push_back({m, key, -1}); g.kind[m] = Gather::DONE; }
+            else if (f == RowCache::THEIRS) g.waits.push_back(m);
         }
     };
 
@@ -1638,36 +1680,35 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         if (keep) rc.wait_published(e);
     }
 
-    /* Pin READY rows for the duration of decode(), unpinning immediately after; rows evicted
-     * before try_pin() fall through to direct reads in g.again. */
+    /* Guard READY rows via per-owner reader epoch for the duration of word verification +
+     * parallel decode(); rows evicted before the acquire check fall through to g.again. */
     g.src.clear();
     g.dst.clear();
     g.dm.clear();
-    g.dw.clear();
-    g.dq.clear();
     g.src.reserve((size_t)M);
     g.dst.reserve((size_t)M);
     g.dm.reserve((size_t)M);
-    g.dq.reserve((size_t)M);
-    for (long long m = 0; m < M; ++m) {
-        uint16_t* dst = q.out + m * x_ld;
-        const uint8_t k = g.kind[m];
-        if (k == Gather::PAD)  { std::memset(dst, 0, (size_t)ne * sizeof(uint16_t)); continue; }
-        if (k == Gather::DONE) continue;
-        const int64_t  s    = g.slot[m];
-        const uint64_t want = RowCache::ready(key_of(m));
-        if (!rc.try_pin(s, want)) {
-            g.again.push_back(m);
-            continue;
+    {
+        const RowCache::ReadGuard rg(rc, me);
+        for (long long m = 0; m < M; ++m) {
+            uint16_t* dst = q.out + m * x_ld;
+            const uint8_t k = g.kind[m];
+            if (k == Gather::PAD)  { std::memset(dst, 0, (size_t)ne * sizeof(uint16_t)); continue; }
+            if (k == Gather::DONE) continue;
+            const int64_t  s    = g.slot[m];
+            const uint64_t want = RowCache::ready(key_of(m));
+            if (rc.word[s].load(std::memory_order_acquire) != want) {
+                g.again.push_back(m);
+                continue;
+            }
+            g.src.push_back(rc.data + (size_t)s * (size_t)n);
+            g.dst.push_back(dst);
+            g.dm.push_back(m);
         }
-        g.src.push_back(rc.data + (size_t)s * (size_t)n);
-        g.dst.push_back(dst);
-        g.dm.push_back(m);
-        g.dq.push_back((uint64_t)s);
-    }
-    if (!g.src.empty()) {
-        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
-        for (uint64_t s : g.dq) rc.unpin((int64_t)s);
+        if (!g.src.empty()) {
+            decode_pool().run_parallel(decode, g.src.data(), g.dst.data(), g.dm.data(),
+                                       (int64_t)g.src.size(), ne, lut);
+        }
     }
 
     if (g.again.empty()) return RAD_OK;
