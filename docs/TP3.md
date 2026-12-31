@@ -219,3 +219,76 @@ On 4x R9700 (PCIe Gen5 P2P, no NVLink):
 - **`ar_*_4rank` link-hold release** keeps yielding DMAs (stager copies, expert prefetch) from stalling behind collectives (+3.7% at c8).
 - **`tp-wire: wht6`** (`ti8` two-shot) runs near PCIe Gen5 x16 line rate (~60 GB/s peer push); `tp-wire: exact` is only faster at very small decode steps (≤25 tokens, which it already serves).
 - **`checkpoint-interval: 4096`** with an 8192-token budget trades ~2–4% prefill for +2–3% decode throughput at c8.
+
+## NemoChonk-Nano-95B (mistrallarge5) at three ranks
+
+Its SDSA blocks have 16 query heads and one KV head, so three ranks ride a 2-rank attention
+world: ranks 0 and 1 split the query heads as a two-rank serve does (8 heads each, the one
+KV head replicated), and rank 2 is an attention-zero rank. Rank 2 still declares both SDSA
+KV groups and their stores, so the shared block table's page units match every other rank's,
+one `fill` of zeros into the block output, and the three-way reduce it joins; the zero adds
+nothing to the reduce. It declares no qkv, no q/kv norms, no score, no select, no attention,
+no wo and no pruned variants, and its KV replicas are never written or read. This is the same
+contract as `rad_block_attn_gated_q.h`'s zero rank and the same `attn_world_ok` opt-in
+(`rad_arch.h` `geom_from`): the block's `declare` takes the zero branch when
+`attn_zero` is set, the two `KV` groups stay bound for the block table, and one `fill` plus
+the reduce replace the attention and its output projection.
+
+The rest of the model keeps an even share at world 3: the 24 GDP query/value heads go 8 per
+rank (8 x 128 = 1024 columns each), the 4-head DSA indexer and the MTP head's dsa replicate on
+every rank, and the 262144-row vocab takes the uneven-span path (87296 / 87424 / 87424).
+
+The 512-expert MoE takes the whole-expert window with an explicit even-count list. The
+NemoChonk container's experts are 4096 wide, and 4096 does not divide over 3, so the
+width-slice mode (`expert-split: width`; it cuts the expert width by the world -- a
+12288-wide expert goes 4096 columns a rank at world 3) is refused at declare for that
+container ("cannot split 4096-wide experts (layer 5) across 3 ranks"), and 512 experts have
+no even default split over 3 ranks (512 % 3 != 0). The `expert-split` list names the
+per-rank counts instead: `expert-split: "170,170,172"` -- 170 + 170 + 172 = 512, every
+rank's run even and at least 2 for the quantised grouped GEMM's two parity tables, rank 2
+(attention-zero, carrying no attention weights) taking the extra two. The width-vs-window
+decision runs in `declare` before the window gate, so `expert-split=width` at worlds where
+the expert width divides is not refused by the window either.
+
+The coupled-traversal MTP verify (`draft-coupling: on`, the container's native MTP shape at
+TP2 and TP4) needs the 2-bit draft head vocab-sharded at world > 1: `vocab_head_sharded`
+(`rad_arch.h`) requires an even, 16-aligned contiguous split of the 262144-row vocab
+(262144 % 3 != 0), and without the shard the top-k candidate merge op does not exist
+(`rad_block_ml5_mtp.h`: world > 1 without `op_merge` returns unsupported). The TP3 serve
+therefore runs the world>1-unsharded fallback: `draft-coupling: "off"`, `draft-verify: token`
+(rowwise; traversal needs coupling), `draft-depth: fixed` and `draft-depth-load: "off"`
+(adaptive depth reads the coupling's law), and plugin option `mtp-draft-head-q2: auto` (the
+2-bit head cannot be reranked without the shard, so it is skipped and the MTP draft rides the
+exact lm_head).
+
+```yaml
+# NemoChonk-Nano-95B (mistrallarge5) at tp: 3
+models:
+  nemochonk:
+    model: nemochonk-nano-mxfp4-iq8r-trunk-mtp.rad
+    tp: 3
+    p2p: "off"
+    tp-wire: exact
+    expert-split: "170,170,172"
+    draft-coupling: "off"
+    draft-verify: token
+    draft-depth: fixed
+    draft-depth-load: "off"
+    plugin-options:
+      mistrallarge5:
+        mtp-draft-head-q2: auto
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 3
+    max-num-seqs: 4
+    max-model-len: 262144
+```
+
+Device-validated on 3x Radeon PRO V620 (gfx1030, 32 GiB a card): the model declares, loads
+on all three cards in 64 s holding 25.98 GiB a card, and generates at 146 tok/s on a 24-token
+prompt (greedy, finish stop, exact reply).
+
+World 6 works the same way for attention: four query heads per attention rank over a 4-rank
+attention world, ranks 4 and 5 attention-zero (the 512 experts need their own even-count list
+there too: 512 % 6 != 0). Worlds 5 and 7 stay refused: the 24 GDP heads do not divide them.

@@ -759,4 +759,65 @@ TEST(sdsa_streamed_cache_only_pass_writes_mirror_only) {
     CHECK_EQ(idx, 1);
 }
 
+/* World 3 over a 2-rank attention world (docs/TP3.md §1): ranks 0-1 split the 16 query
+ * heads (8 each) with the one KV head replicated; rank 2 is an attention-zero rank
+ * holding none of them. Its step is one zero fill and a reduce join, so its block output adds
+ * nothing to the three-way all-reduce. */
+TEST(sdsa_world3_two_rank_attention_zero_rank) {
+    for (int r = 0; r < 3; ++r) {
+        Geom g = sdsa_geom(false, 3, r);
+        g.attn_world = 2;
+        g.attn_rank = r;
+        g.attn_zero = (r >= 2);
+        auto x = build(g, false);
+        REQUIRE(x != nullptr);
+        std::vector<std::string> ops;
+        run_step(*x, { 1 }, { 1 }, 1, &ops);
+        if (r >= 2) {
+            /* The zero rank: no score, no select, no attention, no wo; only fill and reduce. */
+            CHECK(std::find(ops.begin(), ops.end(), "mqa_attn_sparse") == ops.end());
+            CHECK(std::find(ops.begin(), ops.end(), "dsa_token_score") == ops.end());
+            CHECK(std::find(ops.begin(), ops.end(), "wo") == ops.end());
+            CHECK(std::find(ops.begin(), ops.end(), "all_reduce") != ops.end());
+        }
+    }
+}
+
+/* A world-3 rank past the 2-rank attention world that is not marked attention-zero: two ranks
+ * would own the same query heads, so the block refuses it (docs/TP3.md §1). */
+TEST(sdsa_world3_unmarked_zero_rank_refused) {
+    Geom g = sdsa_geom(false, 3, 2);
+    g.attn_world = 2;
+    g.attn_rank = 2;
+    g.attn_zero = false;
+    RadBuilder b;
+    sdsa_encs(b, false);
+    Names nm("");
+    Sdsa::Wire w{};
+    In in = make_in(b, nm, sdsa_geom(false));
+    w.in = in.a;
+    w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, Sdsa::kEmbd });
+    CHECK_EQ(Sdsa::declare_wire(&b, nm, g, &w), RAD_OK);
+    Sdsa s{};
+    Sdsa::Caches c{};
+    CHECK_EQ(s.declare(&b, nm, g, 5, w, "layers.5.attention", &c, {}), RAD_E_UNSUPPORTED);
+}
+
+/* The core cache at world 3 keeps the full one KV head on every rank (no split, no pad):
+ * the block table's page units stay byte-identical across the three ranks. */
+TEST(sdsa_world3_full_kv_head_and_index_page_units_equal) {
+    for (int r = 0; r < 3; ++r) {
+        Geom g = sdsa_geom(false, 3, r);
+        g.attn_world = 2;
+        g.attn_rank = r;
+        g.attn_zero = (r >= 2);
+        auto x = build(g, false);
+        REQUIRE(x != nullptr);
+        const int64_t core_bs = rad_kv_block_size(&x->b, x->caches.core);
+        const int64_t idx_bs = rad_kv_block_size(&x->b, x->caches.index);
+        CHECK_EQ(core_bs, (int64_t)Sdsa::kKvBlock);
+        CHECK_EQ(idx_bs, (int64_t)Sdsa::kKvBlock);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -214,7 +214,7 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
             native_encs(b);
-            const RadBuildCtx ctx = build_ctx(rank, world);
+            RadBuildCtx ctx = build_ctx(rank, world);
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
             CHECK(mistrallarge5::models[rank]->g.w_bf16);
             mistrallarge5::Shape s9;
@@ -2190,6 +2190,28 @@ TEST(mistrallarge5_tp4_sp_runs_on_mixed_decode_prefill_batch) {
             CHECK(count_issued(ops, "gdp_update") > 0);
             CHECK(count_issued(ops, "gdp_gate_norm_had_quant_i8g") > 0);
         }
+    }
+}
+
+/* World 3 (docs/TP3.md §1): the 16 SDSA query heads ride a 2-rank attention world, rank 2
+ * is attention-zero, and the 512 whole experts go to an even-count window (170+170+172):
+ * every rank declares, and the grouped-GEMM parity wants the even counts. */
+TEST(mistrallarge5_world3_attention_world2_even_count_expert_window_model) {
+    Chonk f;
+    f.release();
+    for (int r = 0; r < 3; ++r) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(r, 3);
+        ctx.expert_split = "170,170,172";   /* all even, summing to 512 */
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[r];
+        CHECK_EQ(m.g.world, 3);
+        CHECK_EQ(m.g.attn_world, 2);
+        CHECK_EQ(m.g.attn_zero, (r >= 2));
+        CHECK(m.g.attn_rank >= 0 && m.g.attn_rank < m.g.attn_world);
+        if (r < 2) CHECK_EQ(m.g.attn_rank, r);
+        else CHECK_EQ(m.g.attn_rank, 1);
     }
 }
 
