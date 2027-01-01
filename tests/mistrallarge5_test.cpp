@@ -2261,4 +2261,72 @@ TEST(mistrallarge5_world3_width_split_decided_before_the_expert_window) {
     }
 }
 
+/* World 3 concurrency (docs/TP3.md §1): every rank must issue the same all-reduce numel for a
+ * step. With prune_history on (max_seqs > 1) the multi-sequence MTP history pass prunes scoring,
+ * selection, attention and wo down to S rows a rank: its block all-reduce carries S * n_embd on
+ * every rank. The pass was chosen by the per-rank prune op handles, which the attention-zero
+ * rank never declares (Sdsa::declare returns before them), so rank 2 fell through to Sdsa::step
+ * and issued T * n_embd -- a different numel lands in a different all-reduce band instance at
+ * the same kernel symbol, and the three-rank handshake deadlocks (nemochonk tp: 3 hung on two
+ * concurrent streams, 2027-01-01). The all-reduce issue streams of a two-sequence verify pass,
+ * its history pass and the draft rounds must match across ranks 0, 1 and 2. */
+TEST(mistrallarge5_world3_attention_zero_rank_issues_the_same_all_reduces) {
+    Chonk f;
+    f.release();
+    constexpr int64_t kEmbd = 3072;
+    struct ArEv { std::string buf; int64_t n; };
+    auto ar_stream = [](const RadBuilder& b, const RadCtx& c) {
+        std::vector<ArEv> out;
+        for (const RecIssue& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o || o->op != "all_reduce") continue;
+            std::string bn;
+            if (!o->writes.empty())
+                for (size_t i = 0; i < b.bufs.size(); ++i)
+                    if ((rad_buf)(i + 1) == o->writes[0]) { bn = b.bufs[i].name; break; }
+            out.push_back({ bn, is.n });
+        }
+        return out;
+    };
+    std::vector<std::vector<std::vector<ArEv>>> streams(3);   /* rank -> pass -> ARs */
+    for (int r = 0; r < 3; ++r) {
+        RadBuilder b;
+        iq8r_encs(b);
+        RadBuildCtx ctx = build_ctx(r, 3);
+        ctx.max_tok = 2048;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.expert_split = "170,170,172";
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto trunk = kit(b, { 4, 4 }, {});
+        auto his = history_pass(b, *trunk);
+        CHECK(mistrallarge5::models[r]->mtp_sdsa.can_prune_history(&his->b));
+        auto r2 = round_pass(b, 2, 2);
+        auto r3 = round_pass(b, 2, 3);
+        auto v = run_passes(b, mistrallarge5::step,
+                            { trunk.get(), his.get(), r2.get(), r3.get() }, r, 3);
+        CHECK_PASSES(b, v);
+        for (const auto& c : v) streams[(size_t)r].push_back(ar_stream(b, *c));
+    }
+    for (size_t pass = 0; pass < streams[0].size(); ++pass) {
+        const auto& a = streams[0][pass];
+        for (int r = 1; r < 3; ++r) {
+            const auto& c = streams[(size_t)r][pass];
+            CHECK_EQ(a.size(), c.size());
+            for (size_t i = 0; i < a.size() && i < c.size(); ++i) {
+                CHECK_EQ(a[i].buf, c[i].buf);
+                CHECK_EQ(a[i].n, c[i].n);
+            }
+        }
+    }
+    /* The MTP history pass's block all-reduce is the S-row one (S = 2) on every rank. */
+    for (int r = 0; r < 3; ++r) {
+        int64_t branch_n = -1;
+        for (const ArEv& e : streams[(size_t)r][1])
+            if (e.buf.find("branch") != std::string::npos) branch_n = e.n;
+        CHECK_EQ(branch_n, 2 * kEmbd);
+    }
+}
+
 RAD_TEST_MAIN()

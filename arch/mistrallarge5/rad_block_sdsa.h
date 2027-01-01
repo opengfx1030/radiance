@@ -169,6 +169,14 @@ struct Sdsa {
     int64_t core_bs = kKvBlock;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
+    /* Whether this rank's declaration carries the pruned multi-sequence history ops: a
+     * rank-independent capability (cfg.prune_history && multi_chunk), set before the
+     * attention-zero early return, whose rank declares none of the five ops above. The history
+     * pass must be chosen the same way on every rank: choosing by the local op handles sent the
+     * attention-zero rank to Sdsa::step's T-row all-reduce while its peers issued the S-row one,
+     * and the two numels land in different band instances at the same kernel symbol (the
+     * world-3 two-sequence deadlock, 2027-01-01). */
+    bool prune_ops = false;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -297,6 +305,7 @@ struct Sdsa {
         if (multi_chunk && (!w.cu_step || !w.cu_part)) return RAD_E_INVAL;
         const bool rep = g.world > 1;
         const bool prune = cfg.prune_history && multi_chunk;
+        prune_ops = prune;
         pos_pruned = q_pruned = kw_pruned = 0;
         op_cu_iota = op_pos_sub = op_sel_in = op_sel_kw = op_sel_q = 0;
         if (prune) {
@@ -1064,10 +1073,10 @@ struct Sdsa {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         if (g.attn_zero) {
-            /* Attention-zero rank: branch rows zero-filled, all-reduce joined (see declare). */
-            const int64_t rows = std::max<int64_t>(batch->n_seq, 1);
-            if (op_zerofill) RAD_ISSUE_N(ctx, op_zerofill, rows, brows(w.out, rows));
-            if (op_ar) RAD_ISSUE_N(ctx, op_ar, rows * g.n_embd, brows(w.out, rows), RAD_NONE);
+            /* Attention-zero rank: the one proposal row gets the zero fill and joins the reduce
+             * (see declare); the non-zero path issues one row (callers gate n_seq == 1). */
+            if (op_zerofill) RAD_ISSUE_N(ctx, op_zerofill, 1, brows(w.out, 1));
+            if (op_ar) RAD_ISSUE_N(ctx, op_ar, g.n_embd, brows(w.out, 1), RAD_NONE);
             return;
         }
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
@@ -1146,8 +1155,7 @@ struct Sdsa {
      * where draft_out_ids[s] is sequence s's last row at position seqused[s] - 1) and all S rows
      * fit in one score plane slice when indexing is active. */
     bool can_prune_history(const RadBatch* batch) const {
-        if (!batch || !op_cu_iota || !op_pos_sub || !op_sel_in || !op_sel_kw || !op_sel_q)
-            return false;
+        if (!batch || !prune_ops) return false;
         if (batch->draft_pass >= 0 || batch->n_seq <= 1 || batch->n_draft_out != batch->n_seq ||
             batch->n_tok <= batch->n_seq || batch->n_seq > g.max_seqs || !batch->draft_out_ids)
             return false;

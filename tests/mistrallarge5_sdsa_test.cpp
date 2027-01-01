@@ -820,4 +820,39 @@ TEST(sdsa_world3_full_kv_head_and_index_page_units_equal) {
     }
 }
 
+/* World 3 with multi-sequence history pruning (max_seqs > 1): the attention-zero rank must
+ * choose the pruned S-row history pass exactly as its attention peers do, even though it
+ * declares none of the prune ops (docs/TP3.md §1; the world-3 two-sequence deadlock,
+ * 2027-01-01). can_prune_history answers the same on all three ranks for a two-sequence history
+ * batch, and the pruned pass's all-reduce on the zero rank carries S * n_embd. */
+TEST(sdsa_world3_attention_zero_rank_takes_the_pruned_history_pass) {
+    for (int r = 0; r < 3; ++r) {
+        Geom g = sdsa_geom(false, 3, r);
+        g.attn_world = 2;
+        g.attn_rank = r;
+        g.attn_zero = (r >= 2);
+        Sdsa::Config cfg;
+        cfg.prune_history = true;
+        auto x = build(g, false, cfg);
+        REQUIRE(x != nullptr);
+        auto trunk = kit(x->b, { 4, 4 }, {});
+        auto his = history_pass(x->b, *trunk);
+        std::vector<std::vector<int32_t>> tables;
+        set_group_pitches(*x, his.get(), tables);
+        CHECK(x->blk[0].can_prune_history(&his->b));
+        RadCtx c;
+        c.b = &x->b;
+        c.batch = &his->b;
+        x->in.issue(&c, his->b.n_tok);
+        x->blk[0].step_history_pruned(&c, &his->b);
+        CHECK(c.step_fail.empty());
+        int64_t ar_n = -1;
+        for (const RecIssue& is : c.issues) {
+            const RecOp* o = x->b.op_of(is.op);
+            if (o && o->op == "all_reduce") ar_n = is.n;
+        }
+        CHECK_EQ(ar_n, 2 * Sdsa::kEmbd);
+    }
+}
+
 RAD_TEST_MAIN()
