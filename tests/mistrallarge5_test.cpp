@@ -2215,4 +2215,50 @@ TEST(mistrallarge5_world3_attention_world2_even_count_expert_window_model) {
     }
 }
 
+/* World 3 with expert-split=width (docs/TP3.md §1): 512 experts do not divide over 3 ranks,
+ * so the whole-expert window has no default split -- the width decision must be resolved
+ * before the window is consulted, or declare refuses the mode the deployment asked for (the
+ * 2026-12-31 fleet roll hit exactly that). Every rank owns every expert at a 6144/3 = 2048
+ * column share, on the 2-rank attention world. */
+TEST(mistrallarge5_world3_width_split_decided_before_the_expert_window) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "6144");
+    RadParam opt = RAD_STR("expert-split", "width");
+    f.kv.m.options = &opt;
+    f.kv.m.n_options = 1;
+    for (int r = 0; r < 3; ++r) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(r, 3);
+        ctx.max_spec = 0;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[r];
+        CHECK(m.moe_cfg.width_split);
+        CHECK_EQ(m.moe_cfg.n_expert, (int64_t)512);
+        CHECK_EQ(m.moe_cfg.expert_base, (int64_t)0);
+        CHECK_EQ(m.g.attn_world, 2);
+        int moes = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            ++moes;
+            CHECK(lay.moe_cfg.width_split);
+            CHECK_EQ(lay.local_eff_w, (int64_t)2048);
+        }
+        CHECK(moes > 0);
+    }
+    /* A width that does not divide over 3 (the default fixture's 4096) is refused with the
+     * width message, not left to the window's. */
+    {
+        Chonk g;
+        RadParam opt2 = RAD_STR("expert-split", "width");
+        g.kv.m.options = &opt2;
+        g.kv.m.n_options = 1;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 3);
+        ctx.max_spec = 0;
+        REQUIRE_EQ(mistrallarge5::declare(&b, g.meta(), &ctx), (int)RAD_E_UNSUPPORTED);
+    }
+}
+
 RAD_TEST_MAIN()

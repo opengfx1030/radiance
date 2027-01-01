@@ -625,8 +625,7 @@ static thread_local std::unique_ptr<Model> probe_model;
 /* The trunk's format, read off the first dense FFN's w2 (its probe makes the name map, so the
  * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (), and block fp8 has no recipe here. */
-static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx,
-                       int world) {
+static int probe_trunk(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
@@ -663,49 +662,12 @@ static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         m.gdp_o_g8 = lay.gdp.out.probed_g8;
         break;
     }
-    const char* exp_split_opt =
-        rad_param_gets(meta->options, meta->n_options, "expert-split", "experts");
-    const bool want_width_split = !std::strcmp(exp_split_opt, "width");
-    auto width_ok_for = [&](int64_t w) {
-        return NemoChonkMoe::can_split_width(w, world, RAD_SCALE_GROUP) ||
-               NemoChonkMoe::can_split_width(w, world, 512);
-    };
-    bool can_width_split = world > 1 && !ctx->expert_file_tier;
-    int64_t bad_width = 0;
-    int bad_layer = -1;
-    if (can_width_split) {
-        for (const Layer& lay : m.layers) {
-            if (lay.bl.ffn != 'E') continue;
-            const int64_t lw = m.s.moe_ff_at(lay.bl.ffn_at);
-            if (!width_ok_for(lw)) {
-                can_width_split = false;
-                bad_width = lw;
-                bad_layer = lay.bl.ffn_at;
-                break;
-            }
-        }
-        if (can_width_split && m.want_mtp) {
-            const int ml = (int)m.s.n_sub;
-            const int64_t mw = m.s.moe_ff_at(ml);
-            if (!width_ok_for(mw)) {
-                can_width_split = false;
-                bad_width = mw;
-                bad_layer = ml;
-            }
-        }
-    }
-    bool use_width_split = can_width_split && want_width_split;
-    if (want_width_split && !can_width_split && world > 1) {
-        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
-                        "experts (layer %d) across %d ranks under this configuration\n",
-                (long long)(bad_layer >= 0 ? bad_width : m.s.moe.expert_ff), bad_layer, world);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (use_width_split && (m.s.n_moe || m.want_mtp)) {
-        m.moe_cfg.n_expert = m.s.moe.experts;
-        m.moe_cfg.expert_base = 0;
-        m.moe_cfg.width_split = true;
-    }
+    /* The width-vs-window decision (expert-split=width against a whole-expert window) is
+     * resolved in declare, before the window is consulted: m.moe_cfg.width_split is already
+     * set there when the option chose it, and the probes below apply the width share to each
+     * layer. Deciding it here instead ran after declare's window gate, which refuses a world
+     * that does not divide the expert count (3 over 512) -- the width mode a deployment asks
+     * for was refused before it could ever be chosen (docs/TP3.md §1). */
     bool probed_first_moe = false;
     auto probe_moe_layer = [&](int j, const char* pre, Names& lnm, NemoChonkFfnShape& ls,
                                NemoChonkMoe::Config& lc, MoeQ::Src& out_ms, bool& has_out,
@@ -1236,6 +1198,54 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
                         "serving with --kv-cache-dtype bf16 (pass --kv-cache-dtype fp8 for the "
                         "528-byte native cache)\n");
+    /* The width-vs-window decision is resolved here, before the whole-expert window: a
+     * world that does not divide the expert count (3 over 512) has no default window at
+     * all, and the width-slice mode owns every expert at a width share instead -- so the
+     * decision must precede the window, or the window refuses the mode a deployment asks
+     * for (docs/TP3.md §1). probe_trunk applies the per-layer width share once this has
+     * chosen it. */
+    const char* exp_split_opt =
+        rad_param_gets(meta->options, meta->n_options, "expert-split", "experts");
+    const bool want_width_split = !std::strcmp(exp_split_opt, "width");
+    auto width_ok_for = [&](int64_t w) {
+        return NemoChonkMoe::can_split_width(w, world, RAD_SCALE_GROUP) ||
+               NemoChonkMoe::can_split_width(w, world, 512);
+    };
+    bool can_width_split = world > 1 && !ctx->expert_file_tier;
+    int64_t bad_width = 0;
+    int bad_layer = -1;
+    if (can_width_split) {
+        for (const Block& bl : s.blocks) {
+            if (bl.ffn != 'E') continue;
+            const int64_t lw = s.moe_ff_at(bl.ffn_at);
+            if (!width_ok_for(lw)) {
+                can_width_split = false;
+                bad_width = lw;
+                bad_layer = bl.ffn_at;
+                break;
+            }
+        }
+        if (can_width_split && m.want_mtp) {
+            const int ml = (int)s.n_sub;
+            const int64_t mw = s.moe_ff_at(ml);
+            if (!width_ok_for(mw)) {
+                can_width_split = false;
+                bad_width = mw;
+                bad_layer = ml;
+            }
+        }
+    }
+    if (want_width_split && !can_width_split && world > 1) {
+        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
+                        "experts (layer %d) across %d ranks under this configuration\n",
+                (long long)(bad_layer >= 0 ? bad_width : s.moe.expert_ff), bad_layer, world);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (want_width_split && can_width_split && (s.n_moe || m.want_mtp)) {
+        m.moe_cfg.n_expert = s.moe.experts;
+        m.moe_cfg.expert_base = 0;
+        m.moe_cfg.width_split = true;
+    }
     if (s.n_moe || m.want_mtp) {
         /* Width-slice mode owns every expert at a width share: no whole-expert window,
          * and the count-list parser does not see the `width` mode keyword (docs/TP3.md §1). */
@@ -1253,7 +1263,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
-    RAD_ARCH_TRY(probe_trunk(b, m, meta, ctx, world));
+    RAD_ARCH_TRY(probe_trunk(b, m, ctx));
     RAD_ARCH_TRY(moe_order(b, m, world, ctx ? ctx->expert_split : nullptr));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
