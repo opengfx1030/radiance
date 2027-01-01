@@ -113,7 +113,8 @@ struct GdpQ {
         rad_buf qkv  = 0;   /* [max_tok, conv_dim]   the convolution's output */
         rad_buf core = 0;   /* [max_tok, z_dim]      the recurrence's output o */
         ActQ    o{};        /* [max_tok, z_dim]      the gated norm's output, wo's input */
-        rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (this rank's partial sum) */
+        ActQ    o_all{};    /* [max_tok, z_dim_all]  gathered bf16 + codes when z_dim % g8 != 0 */
+        rad_buf out  = 0;   /* [max_tok, n_embd]     wo's output (partial, or full if gathered) */
     };
 
     /* Checkpoint names, Mistral-native (`layers.N.attention.*`, §2). */
@@ -152,9 +153,12 @@ struct GdpQ {
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_update_ab = 0, op_chunk = 0;
-    rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_gate_fused = 0, op_ar = 0;
+    rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_gate_fused = 0, op_ag_o = 0, op_ar = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
+    /* Set at declare when local z_dim cuts an int8/FWHT group (e.g. TP8 K=192): gather full bf16
+     * gated-norm outputs across ranks, quantise full z_dim_all, and run replicated wo. */
+    bool       gather_o = false;
     /* Set at declare when the 4-tap causal conv + SiLU fuses into gdp_update's anchor v64 kernel. */
     bool       fuse_conv = false;
     /* Set at declare when the [a | b] bf16 projection also fuses into gdp_update's anchor v64 kernel. */
@@ -174,6 +178,20 @@ struct GdpQ {
                                : cfg.n_head;
     }
 
+    /* True when a quantised `wo` cannot be column-sharded on this rank because `z_dim` cuts a
+     * scale/FWHT group (e.g. Nano TP8: 1536/8 = 192 vs group 128/256; TP4: 384 vs group 256), while
+     * the gathered full width is group-aligned and 16B-aligned in bf16 for `all_gather`. */
+    static bool needs_gather_o(RadBuilder* b, const Geom& g, const Config& c,
+                               bool i8, int64_t g8) {
+        if (!b || !i8 || g.world <= 1 || g8 <= 0 || c.head_v <= 0 || c.n_head <= 0 ||
+            c.n_head_all != c.n_head * g.world)
+            return false;
+        const int64_t zd = c.z_dim();
+        const int64_t z_all = c.n_head_all * c.head_v;
+        return (zd % g8 != 0) && (z_all % g8 == 0) && ((zd * 2) % 16 == 0) &&
+               rad_op_declared(b, "all_gather") != 0;
+    }
+
     /* The transient buffers of Wire at this geometry, `w.h` and `w.out` excepted (the caller's).
      * `i8`/`g8` as ActQ::declare_qs takes them for the out projection's input. */
     static int buffers(RadBuilder* b, Names& nm, const Geom& g, const Config& c, Wire* w,
@@ -185,6 +203,13 @@ struct GdpQ {
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
         if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
+        if (needs_gather_o(b, g, c, i8, g8)) {
+            const int64_t z_all = c.n_head_all * c.head_v;
+            w->o_all.x = decl_b(b, nm.f("gdp_o_all"), RAD_BF16, { T, z_all });
+            if (!w->o_all.x) return RAD_E_INVAL;
+            return w->o_all.declare_pair(b, nm, g, "gdp_o_all", z_all, 0, i8, g8,
+                                         "had_quant_act_i8g");
+        }
         return w->o.declare_pair(b, nm, g, "gdp_o", c.z_dim(), 0, i8, g8,
                                  "gdp_gate_norm_had_quant_i8g");
     }
@@ -272,9 +297,15 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     const char* on = nm.f("blk.%d.gdp_out", l);
     if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
-    const bool out_needs_x = out.reads_x && !(w.o.q8_fed && out.probed_i8);
-    op_gate = op_norm = op_gain = op_gate_fused = 0;
-    if (!out_needs_x && w.o.q8_fed && w.o.q8_rot && w.o.cq() && w.o.cs() && w.o.cg() == 128 &&
+    const int64_t z_all = cfg.n_head_all * cfg.head_v;
+    gather_o = needs_gather_o(b, g, cfg, out.probed_i8, out.probed_g8) &&
+               w.o_all.x && w.o_all.cq() && w.o_all.cs() && w.o_all.cg() == out.probed_g8;
+    const ActQ& o_in = gather_o ? w.o_all : w.o;
+    const int64_t ok = gather_o ? z_all : zd;
+    const bool out_needs_x = out.reads_x && !(o_in.q8_fed && out.probed_i8);
+    op_gate = op_norm = op_gain = op_gate_fused = op_ag_o = op_ar = 0;
+    if (!gather_o && !out_needs_x && w.o.q8_fed && w.o.q8_rot && w.o.cq() && w.o.cs() &&
+        w.o.cg() == 128 &&
         cfg.head_v == 64 && (zd & 127) == 0 && rad_op_declared(b, "gdp_gate_norm_had_quant_i8g")) {
         op_gate_fused = rw(b, RAD_OP(b, "gdp_gate_norm_had_quant_i8g",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
@@ -394,12 +425,21 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                RAD_WEIGHTS(w_gain)),
                      { w.o.x }, { w.o.x });
         if (!op_gate || !op_norm || !op_gain) return RAD_E_INVAL;
-        if (!out_needs_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
+        if (gather_o) {
+            op_ag_o = rw(b, RAD_OP(b, "all_gather",
+                                   RAD_PARAMS(RAD_INT("world_size", g.world),
+                                              RAD_RANGE("numel", zd, g.max_tok * zd),
+                                              RAD_STR("dtype", "bf16"), RAD_INT("row", zd)),
+                                   RAD_NOWEIGHTS),
+                         { w.o.x }, { w.o_all.x });
+            if (!op_ag_o) return RAD_E_INVAL;
+        }
+        if (!out_needs_x) RAD_ARCH_TRY(q_o.declare(b, g, o_in, ok));
     }
     if (!op_ab || !op_conv || !op_update || !op_chunk) return RAD_E_INVAL;
-    RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
-                             w.out));
-    if (own_reduce && g.world > 1) {
+    RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, ok, gather_o ? RAD_SHARD_NONE : RAD_SHARD_COL,
+                             grp, { s.wo }, o_in, w.out));
+    if (!gather_o && own_reduce && g.world > 1) {
         op_ar = decl_all_reduce(b, g, w.out);
         if (!op_ar) return RAD_E_INVAL;
     }
@@ -504,9 +544,11 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool ab_done) const {
         RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
         RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
         RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
+        if (op_ag_o)
+            RAD_ISSUE_N(c, op_ag_o, T * zd, brows(w.o.x, T), brows(w.o_all.x, T));
         q_o.step(c, T);
     }
-    out.step(c, w.o, w.out, T);
+    out.step(c, gather_o ? w.o_all : w.o, w.out, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
 }
 
