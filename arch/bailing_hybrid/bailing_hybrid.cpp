@@ -86,7 +86,8 @@ struct Shape {
             ff_shared = 0, ff_dense = 0, dense_layers = 0, group_size = 0, conv = 0, q_lora = 0;
     double lower = -5, route_scale = 1;
     bool gguf = false;   /* the checkpoint spells its tensors blk. and ssm. names (the release GGUF) */
-    std::vector<double> lim_exp, lim_shared;
+    bool v33 = false;
+    std::vector<double> lim_exp, lim_shared, group_sizes;
 };
 
 /* A projection's checkpoint name: config.json's spelling under the layer prefix `pre`
@@ -658,6 +659,7 @@ static double limit_at(const std::vector<double>& v, int64_t l) {
 /* The last layer of each group of `layer_group_size` is MLA, and so is every layer of an
  * incomplete last group. */
 static bool is_mla(const Shape& s, int64_t l) {
+    if (l < (int64_t)s.group_sizes.size()) return s.group_sizes[(size_t)l] == 0;
     return (l + 1) % s.group_size == 0 || l >= s.n_layer / s.group_size * s.group_size;
 }
 
@@ -680,9 +682,11 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.ff_dense = cfg(meta, "intermediate_size", 0);
     s.dense_layers = cfg(meta, "first_k_dense_replace", 0);
     s.group_size = cfg(meta, "layer_group_size", 0);
+    s.group_sizes = cfg_list(meta, "layer_group_size");
     s.conv = cfg(meta, "short_conv_kernel_size", 0);
     s.q_lora = cfg(meta, "q_lora_rank", 0);
     s.gguf = cfg(meta, "gguf_source", 0) != 0;
+    s.v33 = !std::strcmp(rad_meta_gets(meta, "model_type", ""), "bailing_moe_v3_vl");
     s.lower = rad_meta_getf(meta, "kda_lower_bound", 0.0);
     s.route_scale = rad_meta_getf(meta, "routed_scaling_factor", 0.0);
     s.lim_exp = cfg_list(meta, "expert_swiglu_limit_list");
@@ -695,8 +699,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         { "qk_nope_head_dim == v_head_dim (mla_project's head)", s.nope > 0 && s.nope == s.v_dim },
         { "an even qk_rope_head_dim", s.rope > 0 && !(s.rope & 1) },
         { "an even kv_lora_rank + qk_rope_head_dim", s.latent > 0 && !((s.latent + s.rope) & 1) },
-        { "q_lora_rank null, or 256 for the tiny family's query LoRA",
-          s.q_lora == 0 || s.q_lora == 256 },
+        { "q_lora_rank null, 256, or 1536 for the tiny family's query LoRA",
+          s.q_lora == 0 || s.q_lora == 256 || s.q_lora == 1536 },
         { "the tiny family's query LoRA in a GGUF release (the reader splits its quantised q_b; "
           "a full-rank attn_q has no GGUF path)",
           !s.gguf || s.q_lora != 0 },
@@ -711,7 +715,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
                                                         rad_meta_gets(meta, "scoring_func", "")),
                                           "sigmoid") },
         { "one shared expert", cfg(meta, "num_shared_experts", 0) == 1 },
-        { "a layer group", s.group_size > 1 },
+        { "a layer group or per-layer group list", s.group_size > 1 ||
+          (int64_t)s.group_sizes.size() == s.n_layer },
         { "a 4-tap short convolution", s.conv == 4 },
         { "experts, top-k and groups", s.experts > 0 && s.top_k > 0 && s.groups >= 1 &&
                                            s.experts % s.groups == 0 && s.topk_groups >= 1 &&
@@ -1016,7 +1021,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- whole experts per rank for a calibration run, bf16 experts, and GGML experts
      * (a width slice of those formats is not one container run): rank r owns experts
      * [r E/W, (r+1) E/W). Served to calibrate and compare, not for decode speed. */
-    if (world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_ggml)) {
+    if (world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_ggml || (s.v33 && world == 4))) {
         int64_t per = 0;
         RAD_ARCH_TRY(divide_or_fail(s.experts, world, "num_experts", &per));
         for (int l = (int)s.dense_layers; l < (int)s.n_layer + (mtp ? 1 : 0); ++l) {
