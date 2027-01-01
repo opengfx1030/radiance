@@ -322,7 +322,7 @@ struct CardQueueLimits {
 
 CardQueueLimits card_queue_limits(int hqds, int64_t explicit_reserve) {
     CardQueueLimits lim;
-    if (explicit_reserve > 0) {
+    if (explicit_reserve >= 0) {
         lim.reserve = (int)std::min<int64_t>(explicit_reserve, kMaxQueuesAhead);
         lim.cap     = kMaxQueuesAhead;
     } else if (const int usable = usable_cp_queues(hqds); usable > 0) {
@@ -5354,7 +5354,7 @@ int Fleet::run() {
     if (fc_.models.size() >= 2) {
         int show_reserve = queue_reserve_;
         const auto& report_cards = default_cards();
-        if (fc_.queue_reserve == 0 && !report_cards.empty()) {
+        if (fc_.queue_reserve < 0 && !report_cards.empty()) {
             int eff = 0;
             for (int c : report_cards) eff = std::max(eff, queue_limits(c).reserve);
             if (eff > 0) show_reserve = eff;

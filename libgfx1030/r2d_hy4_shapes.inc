@@ -270,6 +270,49 @@ extern "C" int r2d_shape_engram_ids_multi(const RadParam* p, int n_p, int operan
     R2D_PICK(l);
 }
 
+static int shape_qsa_norm_work_pool_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out,
+                                         bool fp8) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t r = pi(p, n_p, "ratio", 4);
+    const int64_t g = pi(p, n_p, "ring", r);
+    const int64_t s = pi(p, n_p, "seqs", 1);
+    const int64_t W = pi(p, n_p, "work", 1);
+    if (n <= 0 || r <= 0 || g < r || s <= 0 || W <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const char* mode = rad_param_gets(p, n_p, "mode", "gptj");
+    const bool im = !std::strcmp(mode, "imrope") || !std::strcmp(mode, "imrope_gptj");
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd_idx(M, 1, M, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd(D, s, 1, g, n),
+        opd_idx(s, 1, s),
+        opd_idx(s, W, W),
+        opd((uint32_t)RAD_F32, n, n),
+        opd((uint32_t)RAD_F32, n, n),
+        opd((uint32_t)RAD_F32, r, n),
+        opd((uint32_t)RAD_F32, n),
+        im ? opd_idx(3, M, M) : opd_none(),
+        opd((uint32_t)RAD_I32, W),
+        im ? opd_idx(W, 3, M) : opd_idx(W, 0, M),
+        opd((uint32_t)RAD_I32, s),
+        fp8 ? opd((uint32_t)RAD_U8, W, 1, r, 34) : opd(D, W, 1, r, n / r),
+        opd((uint32_t)RAD_F32, n),
+    };
+    R2D_PICK(l);
+}
+
+extern "C" int r2d_shape_qsa_norm_work_pool_tail(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    return shape_qsa_norm_work_pool_tail(p, n_p, operand, out, false);
+}
+
+extern "C" int r2d_shape_qsa_norm_work_pool_tail_fp8(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    return shape_qsa_norm_work_pool_tail(p, n_p, operand, out, true);
+}
+
 extern "C" int r2d_shape_dfly_sel(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), blocks = pi(p, n_p, "blocks"), bin = pi(p, n_p, "blocks_in"),
                   ratio = pi(p, n_p, "ratio");

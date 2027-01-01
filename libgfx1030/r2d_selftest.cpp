@@ -3486,6 +3486,256 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
  *
  * The model's geometry: 4 heads of 128 at rot 64. The projection's fifth head is the raw key, which
  * this op must leave untouched; that is checked explicitly. */
+/* Fused indexer key side (`qsa_norm_work_pool_tail_{bf16,fp8,i8}`): verifies metadata (`page`,
+ * `bpos`, `nc`), ring tail (`state` including the multi-block FULL_TAIL last-block path), and
+ * pooled `cache` bytes bit-for-bit against `rmsnorm_bf16` + host gather/tail + `idx_pool_gated*`. */
+static void qsa_norm_work_pool_tail_case(const Plugin& pl) {
+    struct Variant {
+        const char* fused;
+        const char* pool;
+        bool        packed_u8;
+    };
+    const Variant variants[] = {
+        { "qsa_norm_work_pool_tail_bf16", "idx_pool_gated_f32", false },
+        { "qsa_norm_work_pool_tail_fp8",  "idx_pool_gated_fp8", true  },
+        { "qsa_norm_work_pool_tail_i8",   "idx_pool_gated_i8",  true  },
+    };
+    const RadKernelInfo* rn = find(pl, "rmsnorm_bf16");
+    for (const Variant& v : variants) {
+        if (!sel(v.fused)) continue;
+        const RadKernelInfo* rf = find(pl, v.fused);
+        const RadKernelInfo* rp = find(pl, v.pool);
+        if (!rf || !rp || !rn) { ok(v.fused, false, "row absent"); continue; }
+
+        struct Cfg {
+            const char* tag;
+            int64_t     T, seqs, ring, W;
+            int64_t     p0[2], len[2];
+            bool        imrope;
+        };
+        const Cfg cfgs[] = {
+            /* Short single-seq gptj: t1-t0 == 4 <= ring-ratio+1 == 5 (no atomics). */
+            { "short_gptj", 4, 1, 8, 2, { 0, 0 }, { 4, 0 }, false },
+            /* Multi-block long imrope_gptj: seq0 len=12 > 5 triggers FULL_TAIL last-block store
+             * across multiple workgroups with tail-seeded boundary at p0=2. */
+            { "long_imrope", 16, 2, 8, 8, { 2, 5 }, { 12, 4 }, true },
+        };
+
+        const int64_t n = 128, ratio = 4, rd = 64, slots = 2, pages = 16;
+        const double eps = 1e-6, key_eps = 1e-5, theta = 10000.0;
+        const char* sections = "12,10,10";
+        auto rnd = [](int64_t i) -> float {
+            uint64_t x = (uint64_t)i * 6364136223846793005ull + 1442695040888963407ull;
+            return ((float)((x >> 40) & 0xffffffu) / (float)0x800000u) - 1.0f;
+        };
+
+        std::vector<float> hwv((size_t)(n * n)), hwg((size_t)(n * n)), hape((size_t)(ratio * n));
+        std::vector<float> hgn((size_t)n), hkgn((size_t)n);
+        for (size_t i = 0; i < hwv.size(); ++i) hwv[i] = rnd((int64_t)i + 11) * 0.25f;
+        for (size_t i = 0; i < hwg.size(); ++i) hwg[i] = rnd((int64_t)i + 20011) * 0.25f;
+        for (size_t i = 0; i < hape.size(); ++i) hape[i] = rnd((int64_t)i + 40011) * 0.25f;
+        for (int64_t d = 0; d < n; ++d) {
+            hgn[(size_t)d]  = 0.5f + 0.5f * rnd(50011 + d);
+            hkgn[(size_t)d] = 0.7f + 0.3f * rnd(60011 + d);
+        }
+        void* d_wv  = dput(hwv);
+        void* d_wg  = dput(hwg);
+        void* d_ape = dput(hape);
+        void* d_gn  = dput(hgn);
+        void* d_kgn = dput(hkgn);
+
+        for (const Cfg& cfg : cfgs) {
+            const int64_t Tok = cfg.T, seqs = cfg.seqs, ring = cfg.ring, W = cfg.W;
+            const int64_t bstep = cfg.imrope ? 3 : 1;
+            const int64_t bt_cols = 8;
+
+            std::vector<uint16_t> hk((size_t)(Tok * n));
+            for (size_t i = 0; i < hk.size(); ++i) hk[i] = h_to_bf16(rnd(70011 + (int64_t)i));
+
+            std::vector<uint16_t> hstate0((size_t)(slots * ring * n));
+            for (size_t i = 0; i < hstate0.size(); ++i)
+                hstate0[i] = h_to_bf16(rnd(90011 + (int64_t)i) * 0.5f);
+
+            std::vector<int32_t> hcu((size_t)(seqs + 1), 0), hpos((size_t)Tok, 0);
+            std::vector<int32_t> hsidx((size_t)seqs, 0), hbt((size_t)(seqs * bt_cols), -1);
+            std::vector<int32_t> hrope((size_t)(3 * Tok), 0);
+            int64_t cur = 0;
+            for (int64_t s = 0; s < seqs; ++s) {
+                hcu[(size_t)s] = (int32_t)cur;
+                hsidx[(size_t)s] = (int32_t)s;
+                for (int64_t i = 0; i < cfg.len[s]; ++i) {
+                    const int64_t t = cur + i;
+                    hpos[(size_t)t] = (int32_t)(cfg.p0[s] + i);
+                    hrope[(size_t)(0 * Tok + t)] = (int32_t)(cfg.p0[s] + i);
+                    hrope[(size_t)(1 * Tok + t)] = (int32_t)(cfg.p0[s] + i + 3);
+                    hrope[(size_t)(2 * Tok + t)] = (int32_t)(cfg.p0[s] + i + 7);
+                }
+                for (int64_t b = 0; b < bt_cols; ++b)
+                    hbt[(size_t)(s * bt_cols + b)] = (int32_t)((s * 7 + b) % pages);
+                cur += cfg.len[s];
+            }
+            hcu[(size_t)seqs] = (int32_t)cur;
+
+            /* 1) Reference rmsnorm_bf16 on k */
+            void* d_k = dput(hk);
+            void* d_kn = dalloc(hk.size() * 2);
+            {
+                std::vector<RadTensor> ts = {
+                    T(d_k, RAD_BF16, { Tok, n }),
+                    T(d_kgn, RAD_F32, { n }),
+                    T(d_kn, RAD_BF16, { Tok, n }),
+                };
+                std::vector<RadParam> ps = {
+                    PI("M", Tok), PI("n", n), PF("eps", key_eps), PS("dtype", "bf16"), PF("wadd", 0.0),
+                };
+                run_case(rn, ts, ps, RAD_OK, nullptr, fmt("%s/%s rmsnorm_ref", v.fused, cfg.tag).c_str());
+            }
+            const std::vector<uint16_t> hkn = dget<uint16_t>(d_kn, hk.size());
+
+            /* 2) Host reference qsa_work gather + qsa_tail_store */
+            std::vector<int32_t> r_page((size_t)W, -1), r_bpos((size_t)(W * bstep), 0), r_nc((size_t)seqs, 0);
+            std::vector<uint16_t> r_stage((size_t)(W * ratio * n), 0);
+            int64_t run = 0;
+            for (int64_t s = 0; s < seqs; ++s) {
+                const int64_t t0 = hcu[(size_t)s], t1 = hcu[(size_t)(s + 1)];
+                if (t1 <= t0) continue;
+                const int64_t p0 = hpos[(size_t)t0], p1 = hpos[(size_t)(t1 - 1)];
+                r_nc[(size_t)s] = p1 >= 0 ? (int32_t)((p1 + 1) / ratio) : 0;
+                const int64_t lo = p0 / ratio, hi = (p1 + 1) / ratio - 1;
+                for (int64_t b = lo; b <= hi; ++b) {
+                    const int64_t w = run + (b - lo);
+                    if (w >= W) break;
+                    const int64_t first = b * ratio;
+                    r_page[(size_t)w] = hbt[(size_t)(s * bt_cols + b)];
+                    if (cfg.imrope) {
+                        for (int64_t j = 0; j < 3; ++j)
+                            r_bpos[(size_t)(w * bstep + j)] = first >= p0
+                                ? hrope[(size_t)(j * Tok + t0 + (first - p0))]
+                                : (int32_t)(first + (hrope[(size_t)t0] - p0));
+                    } else {
+                        r_bpos[(size_t)(w * bstep)] = (int32_t)first;
+                    }
+                    const int64_t sl = hsidx[(size_t)s];
+                    for (int64_t i = 0; i < ratio; ++i) {
+                        const int64_t q = first + i;
+                        uint16_t* dst = &r_stage[(size_t)((w * ratio + i) * n)];
+                        const uint16_t* src = (q < p0)
+                            ? &hstate0[(size_t)((sl * ring + (q % ring)) * n)]
+                            : &hkn[(size_t)((t0 + (q - p0)) * n)];
+                        std::memcpy(dst, src, (size_t)n * 2);
+                    }
+                }
+                run += hi >= lo ? hi - lo + 1 : 0;
+            }
+            std::vector<uint16_t> r_state = hstate0;
+            for (int64_t s = 0; s < seqs; ++s) {
+                const int64_t t0 = hcu[(size_t)s], t1 = hcu[(size_t)(s + 1)];
+                const int64_t sl = hsidx[(size_t)s];
+                const int64_t start = t0 > t1 - ring ? t0 : t1 - ring;
+                for (int64_t t = start; t < t1; ++t) {
+                    const int64_t p = hpos[(size_t)t];
+                    std::memcpy(&r_state[(size_t)((sl * ring + (p % ring)) * n)],
+                                &hkn[(size_t)(t * n)], (size_t)n * 2);
+                }
+            }
+
+            /* 3) Reference idx_pool_gated* on gathered keys */
+            const size_t cache_bytes = v.packed_u8 ? (size_t)(pages * 1 * 4 * 34)
+                                                   : (size_t)(pages * 1 * ratio * (n / ratio) * 2);
+            void* d_stage = dput(r_stage);
+            void* d_rpage = dput(r_page);
+            void* d_rbpos = dput(r_bpos);
+            void* d_rcache = dalloc(cache_bytes);
+            st_memset(d_rcache, 0x3C, cache_bytes);
+            {
+                std::vector<RadTensor> ts = {
+                    T(d_stage, RAD_BF16, { W * ratio, n }),
+                    T(d_wv, RAD_F32, { n, n }),
+                    T(d_wg, RAD_F32, { n, n }),
+                    T(d_ape, RAD_F32, { ratio, n }),
+                    T(d_gn, RAD_F32, { n }),
+                    cfg.imrope ? T(d_rbpos, RAD_I32, { W, 3 }) : T(d_rbpos, RAD_I32, { W }),
+                    T(d_rpage, RAD_I32, { W }),
+                    v.packed_u8 ? T(d_rcache, RAD_U8, { pages, 1, 4, 34 })
+                                : T(d_rcache, RAD_BF16, { pages, 1, ratio, n / ratio }),
+                };
+                std::vector<RadParam> ps = {
+                    PI("M", W), PI("n", n), PI("ratio", ratio), PI("rotary_dim", rd),
+                    PF("eps", eps), PF("theta", theta),
+                    PS("mode", cfg.imrope ? "imrope_gptj" : "gptj"),
+                    PI("block_size", ratio), PS("dtype", "bf16"),
+                };
+                if (cfg.imrope) ps.push_back(PS("sections", sections));
+                run_case(rp, ts, ps, RAD_OK, nullptr, fmt("%s/%s pool_ref", v.fused, cfg.tag).c_str());
+            }
+
+            /* 4) Fused kernel */
+            void* d_pos   = dput(hpos);
+            void* d_cu    = dput(hcu);
+            void* d_state = dput(hstate0);
+            void* d_sidx  = dput(hsidx);
+            void* d_bt    = dput(hbt);
+            void* d_rope  = cfg.imrope ? dput(hrope) : nullptr;
+            void* d_page  = dalloc((size_t)W * 4);
+            void* d_bpos  = dalloc((size_t)(W * bstep) * 4);
+            void* d_nc    = dalloc((size_t)seqs * 4);
+            void* d_cache = dalloc(cache_bytes);
+            st_memset(d_page, 0x77, (size_t)W * 4);
+            st_memset(d_bpos, 0x77, (size_t)(W * bstep) * 4);
+            st_memset(d_nc,   0x77, (size_t)seqs * 4);
+            st_memset(d_cache, 0x3C, cache_bytes);
+            {
+                RadTensor rope_t = cfg.imrope ? T(d_rope, RAD_I32, { 3, Tok }) : RadTensor{};
+                std::vector<RadTensor> ts = {
+                    T(d_k, RAD_BF16, { Tok, n }),
+                    T(d_pos, RAD_I32, { Tok }),
+                    T(d_cu, RAD_I32, { seqs + 1 }),
+                    T(d_state, RAD_BF16, { slots, 1, ring, n }),
+                    T(d_sidx, RAD_I32, { seqs }),
+                    T(d_bt, RAD_I32, { seqs, bt_cols }),
+                    T(d_wv, RAD_F32, { n, n }),
+                    T(d_wg, RAD_F32, { n, n }),
+                    T(d_ape, RAD_F32, { ratio, n }),
+                    T(d_gn, RAD_F32, { n }),
+                    rope_t,
+                    T(d_page, RAD_I32, { W }),
+                    cfg.imrope ? T(d_bpos, RAD_I32, { W, 3 }) : T(d_bpos, RAD_I32, { W }),
+                    T(d_nc, RAD_I32, { seqs }),
+                    v.packed_u8 ? T(d_cache, RAD_U8, { pages, 1, 4, 34 })
+                                : T(d_cache, RAD_BF16, { pages, 1, ratio, n / ratio }),
+                    T(d_kgn, RAD_F32, { n }),
+                };
+                std::vector<RadParam> ps = {
+                    PI("M", Tok), PI("n", n), PI("ratio", ratio), PI("ring", ring),
+                    PI("seqs", seqs), PI("work", W), PI("rotary_dim", rd),
+                    PF("eps", eps), PF("theta", theta),
+                    PS("mode", cfg.imrope ? "imrope_gptj" : "gptj"),
+                    PI("block_size", ratio), PS("dtype", "bf16"), PF("key_eps", key_eps),
+                };
+                if (cfg.imrope) ps.push_back(PS("sections", sections));
+                run_case(rf, ts, ps, RAD_OK, nullptr, fmt("%s/%s", v.fused, cfg.tag).c_str());
+            }
+
+            const std::vector<int32_t>  g_page  = dget<int32_t>(d_page, (size_t)W);
+            const std::vector<int32_t>  g_bpos  = dget<int32_t>(d_bpos, (size_t)(W * bstep));
+            const std::vector<int32_t>  g_nc    = dget<int32_t>(d_nc, (size_t)seqs);
+            const std::vector<uint16_t> g_state = dget<uint16_t>(d_state, r_state.size());
+            const std::vector<uint8_t>  g_cache = dget<uint8_t>(d_cache, cache_bytes);
+            const std::vector<uint8_t>  r_cache = dget<uint8_t>(d_rcache, cache_bytes);
+
+            int bad_meta = 0, bad_state = 0, bad_cache = 0;
+            for (size_t i = 0; i < r_page.size(); ++i)  bad_meta  += (g_page[i] != r_page[i]);
+            for (size_t i = 0; i < r_bpos.size(); ++i)  bad_meta  += (g_bpos[i] != r_bpos[i]);
+            for (size_t i = 0; i < r_nc.size(); ++i)    bad_meta  += (g_nc[i] != r_nc[i]);
+            for (size_t i = 0; i < r_state.size(); ++i) bad_state += (g_state[i] != r_state[i]);
+            for (size_t i = 0; i < cache_bytes; ++i)    bad_cache += (g_cache[i] != r_cache[i]);
+            const std::string cname = fmt("%s %s matches unfused ref", v.fused, cfg.tag);
+            ok(cname.c_str(), bad_meta == 0 && bad_state == 0 && bad_cache == 0,
+               fmt("bad_meta=%d bad_state=%d bad_cache=%d", bad_meta, bad_state, bad_cache));
+        }
+    }
+}
+
 static void qsa_qprep_case(const Plugin& pl) {
     if (!sel("qk_norm_rope_gate") && !sel("rope_table_f32")) return;
     const RadKernelInfo* rf = find(pl, "qk_norm_rope_gate");
@@ -46964,6 +47214,7 @@ static void device_phase(const Plugin& pl) {
             qk_kv_fold_case(pl, false, 5);
         }
         qsa_qprep_case(pl);
+        qsa_norm_work_pool_tail_case(pl);
         topk_scatter_case(pl);
         router_gemm_topk_case(pl);
         router_gemm_fused_case(pl);

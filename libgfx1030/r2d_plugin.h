@@ -1184,6 +1184,8 @@ int     r2d_rad_rmsnorm_ihc_junction      (const RadArgs*, RadStream);
 int     r2d_rad_gate_mul                  (const RadArgs*, RadStream);
 int     r2d_rad_qsa_work_pool_tail        (const RadArgs*, RadStream);
 int     r2d_rad_qsa_norm_work_pool_tail   (const RadArgs*, RadStream);
+int     r2d_rad_qsa_norm_work_pool_tail_fp8(const RadArgs*, RadStream);
+int     r2d_rad_qsa_norm_work_pool_tail_i8(const RadArgs*, RadStream);
 int     r2d_rad_idx_pool_gated            (const RadArgs*, RadStream);
 int     r2d_rad_idx_pool_gated_fp8        (const RadArgs*, RadStream);
 int     r2d_rad_idx_pool_gated_i8         (const RadArgs*, RadStream);
@@ -1210,6 +1212,8 @@ int     r2d_shape_engram_ids              (const RadParam*, int, int, RadOpdDesc
 int     r2d_shape_engram_ids_multi        (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_engram_norm             (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_gate_mul                (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_qsa_norm_work_pool_tail (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_shape_qsa_norm_work_pool_tail_fp8(const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_ihc_post                (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_ihc_pre                 (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_mla_attn_paged_sink     (const RadParam*, int, int, RadOpdDesc*);
