@@ -625,8 +625,7 @@ static thread_local std::unique_ptr<Model> probe_model;
 /* The trunk's format, read off the first dense FFN's w2 (its probe makes the name map, so the
  * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
  * recipe). Anything else is refused: the release's MXFP8 pairs are not served (), and block fp8 has no recipe here. */
-static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx,
-                       int world) {
+static int probe_trunk(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
@@ -663,49 +662,12 @@ static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         m.gdp_o_g8 = lay.gdp.out.probed_g8;
         break;
     }
-    const char* exp_split_opt =
-        rad_param_gets(meta->options, meta->n_options, "expert-split", "experts");
-    const bool want_width_split = !std::strcmp(exp_split_opt, "width");
-    auto width_ok_for = [&](int64_t w) {
-        return NemoChonkMoe::can_split_width(w, world, RAD_SCALE_GROUP) ||
-               NemoChonkMoe::can_split_width(w, world, 512);
-    };
-    bool can_width_split = world > 1 && !ctx->expert_file_tier;
-    int64_t bad_width = 0;
-    int bad_layer = -1;
-    if (can_width_split) {
-        for (const Layer& lay : m.layers) {
-            if (lay.bl.ffn != 'E') continue;
-            const int64_t lw = m.s.moe_ff_at(lay.bl.ffn_at);
-            if (!width_ok_for(lw)) {
-                can_width_split = false;
-                bad_width = lw;
-                bad_layer = lay.bl.ffn_at;
-                break;
-            }
-        }
-        if (can_width_split && m.want_mtp) {
-            const int ml = (int)m.s.n_sub;
-            const int64_t mw = m.s.moe_ff_at(ml);
-            if (!width_ok_for(mw)) {
-                can_width_split = false;
-                bad_width = mw;
-                bad_layer = ml;
-            }
-        }
-    }
-    bool use_width_split = can_width_split && want_width_split;
-    if (want_width_split && !can_width_split && world > 1) {
-        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
-                        "experts (layer %d) across %d ranks under this configuration\n",
-                (long long)(bad_layer >= 0 ? bad_width : m.s.moe.expert_ff), bad_layer, world);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (use_width_split && (m.s.n_moe || m.want_mtp)) {
-        m.moe_cfg.n_expert = m.s.moe.experts;
-        m.moe_cfg.expert_base = 0;
-        m.moe_cfg.width_split = true;
-    }
+    /* The width-vs-window decision (expert-split=width against a whole-expert window) is
+     * resolved in declare, before the window is consulted: m.moe_cfg.width_split is already
+     * set there when the option chose it, and the probes below apply the width share to each
+     * layer. Deciding it here instead ran after declare's window gate, which refuses a world
+     * that does not divide the expert count (3 over 512) -- the width mode a deployment asks
+     * for was refused before it could ever be chosen (docs/TP3.md §1). */
     bool probed_first_moe = false;
     auto probe_moe_layer = [&](int j, const char* pre, Names& lnm, NemoChonkFfnShape& ls,
                                NemoChonkMoe::Config& lc, MoeQ::Src& out_ms, bool& has_out,
@@ -797,14 +759,14 @@ static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
  * units) needs each rate in one run of a rank's labels; one that has a single rate keeps the
  * checkpoint's numbering. One rank owns every expert and MoeQ relabels the layer itself; a width
  * split gives every rank a slice of each. */
-static int moe_order(RadBuilder* b, Model& m, int world) {
+static int moe_order(RadBuilder* b, Model& m, int world, const char* split) {
     m.moe_order.clear();
     if (world < 2 || !m.s.n_moe || m.moe_cfg.width_split || m.calib_out_dir) return RAD_OK;
     const int64_t ne = m.s.moe.experts;
     std::vector<int64_t> base((size_t)world), count((size_t)world);
     for (int r = 0; r < world; ++r) {
         NemoChonkMoe::Config c;
-        RAD_ARCH_TRY(NemoChonkMoe::expert_window(m.s.moe, world, r, &c));
+        RAD_ARCH_TRY(NemoChonkMoe::expert_window(m.s.moe, world, r, &c, split));
         base[(size_t)r] = c.expert_base;
         count[(size_t)r] = c.n_expert;
     }
@@ -1135,9 +1097,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     RAD_ARCH_TRY(read_shape(meta, s));
-    if (world != 1 && world != 2 && world != 4 && world != 8) {
-        fprintf(stderr, "radiance: mistrallarge5: --tp %d; the head splits are built for 1, 2, 4 or 8 "
-                        "ranks\n", world);
+    /* Serve at any world size: a world that does not divide the 16 SDSA query
+     * heads splits them over a smaller attention world (docs/TP3.md §1): at world 3 the
+     * heads ride a 2-rank attention world, and rank 2 carries no SDSA attention and
+     * contributes a zero block output. The GDP 24-head gate below still refuses worlds
+     * that do not divide 24 (5, 7); world 6 now also works (4 heads over a
+     * 4-rank attention world, ranks 4-5 carry none). A whole-expert MoE needs an
+     * even-count deployment list at a world that does not divide 512. */
+    if (world != 1 && world != 2 && world != 4 && world != 8 &&
+        s.n_gdp && s.gdp.n_head_all % world) {
+        fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads do not split over %d ranks\n",
+                (long long)s.gdp.n_head_all, world);
         return RAD_E_UNSUPPORTED;
     }
     if (s.n_gdp && s.gdp.n_head_all % world) {
@@ -1180,10 +1150,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(check_mtp(meta, s));
     }
-    RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16, false, true));
     if (m.want_mtp && !m.mtp_calib)
         RAD_ARCH_TRY(read_draft_vocab(meta, g, ctx->rank, world, &m.draft_vocab));
-    /* geom_from checked the SDSA core's heads (n_head / world, the one KV head replicated). */
+    /* geom_from checked the SDSA core's heads (n_head over the attention world,
+     * the one KV head replicated on every rank; ranks past the attention world carry no
+     * SDSA attention and a zero block output, docs/TP3.md §1). */
 
     m.gdp_cfg = s.gdp;
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
@@ -1226,21 +1198,73 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
                         "serving with --kv-cache-dtype bf16 (pass --kv-cache-dtype fp8 for the "
                         "528-byte native cache)\n");
+    /* The width-vs-window decision is resolved here, before the whole-expert window: a
+     * world that does not divide the expert count (3 over 512) has no default window at
+     * all, and the width-slice mode owns every expert at a width share instead -- so the
+     * decision must precede the window, or the window refuses the mode a deployment asks
+     * for (docs/TP3.md §1). probe_trunk applies the per-layer width share once this has
+     * chosen it. */
+    const char* exp_split_opt =
+        rad_param_gets(meta->options, meta->n_options, "expert-split", "experts");
+    const bool want_width_split = !std::strcmp(exp_split_opt, "width");
+    auto width_ok_for = [&](int64_t w) {
+        return NemoChonkMoe::can_split_width(w, world, RAD_SCALE_GROUP) ||
+               NemoChonkMoe::can_split_width(w, world, 512);
+    };
+    bool can_width_split = world > 1 && !ctx->expert_file_tier;
+    int64_t bad_width = 0;
+    int bad_layer = -1;
+    if (can_width_split) {
+        for (const Block& bl : s.blocks) {
+            if (bl.ffn != 'E') continue;
+            const int64_t lw = s.moe_ff_at(bl.ffn_at);
+            if (!width_ok_for(lw)) {
+                can_width_split = false;
+                bad_width = lw;
+                bad_layer = bl.ffn_at;
+                break;
+            }
+        }
+        if (can_width_split && m.want_mtp) {
+            const int ml = (int)s.n_sub;
+            const int64_t mw = s.moe_ff_at(ml);
+            if (!width_ok_for(mw)) {
+                can_width_split = false;
+                bad_width = mw;
+                bad_layer = ml;
+            }
+        }
+    }
+    if (want_width_split && !can_width_split && world > 1) {
+        fprintf(stderr, "radiance: mistrallarge5: -o expert-split=width cannot split %lld-wide "
+                        "experts (layer %d) across %d ranks under this configuration\n",
+                (long long)(bad_layer >= 0 ? bad_width : s.moe.expert_ff), bad_layer, world);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (want_width_split && can_width_split && (s.n_moe || m.want_mtp)) {
+        m.moe_cfg.n_expert = s.moe.experts;
+        m.moe_cfg.expert_base = 0;
+        m.moe_cfg.width_split = true;
+    }
     if (s.n_moe || m.want_mtp) {
-        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg,
-                                                 ctx->expert_split));
-        if (world > 1 && m.moe_cfg.n_expert * world != s.moe.experts)
-            rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld "
-                        "a layer, from %lld", ctx->rank, (long long)m.moe_cfg.n_expert,
-                     (long long)s.moe.experts, (long long)m.moe_cfg.expert_base);
+        /* Width-slice mode owns every expert at a width share: no whole-expert window,
+         * and the count-list parser does not see the `width` mode keyword (docs/TP3.md §1). */
+        if (!m.moe_cfg.width_split) {
+            RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg,
+                                                     ctx->expert_split));
+            if (world > 1 && m.moe_cfg.n_expert * world != s.moe.experts)
+                rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld "
+                            "of %lld a layer, from %lld", ctx->rank, (long long)m.moe_cfg.n_expert,
+                         (long long)s.moe.experts, (long long)m.moe_cfg.expert_base);
+        }
     }
     /* The routed and shared updates are summed in the wide write (§4.5), not in the MoE. */
     m.moe_cfg.combine = false;
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
-    RAD_ARCH_TRY(probe_trunk(b, m, meta, ctx, world));
-    RAD_ARCH_TRY(moe_order(b, m, world));
+    RAD_ARCH_TRY(probe_trunk(b, m, ctx));
+    RAD_ARCH_TRY(moe_order(b, m, world, ctx ? ctx->expert_split : nullptr));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
      * so this is a speculative serve: refused by name rather than left to the missing weight.

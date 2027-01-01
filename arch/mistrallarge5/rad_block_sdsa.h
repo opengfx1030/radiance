@@ -157,6 +157,9 @@ struct Sdsa {
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
     rad_op op_cu_fill_step[3] = { 0, 0, 0 }; /* -64, -128, -256 */
     rad_op op_cu_fill_base[kMaxBaseShift] = {}; /* -(k+1)*256 */
+    /* Attention-zero rank: one fill zeroes the block output and the step joins
+     * the all-reduce (the attn-zero contract of rad_block_attn_gated_q.h). Zero elsewhere. */
+    rad_op op_zerofill = 0;
     /* The streamed core path: the store into the host mirror and the ring, and the resolve that
      * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
      * (kvstream_op_gated), and the step then runs the resident path unchanged. */
@@ -166,6 +169,14 @@ struct Sdsa {
     int64_t core_bs = kKvBlock;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
+    /* Whether this rank's declaration carries the pruned multi-sequence history ops: a
+     * rank-independent capability (cfg.prune_history && multi_chunk), set before the
+     * attention-zero early return, whose rank declares none of the five ops above. The history
+     * pass must be chosen the same way on every rank: choosing by the local op handles sent the
+     * attention-zero rank to Sdsa::step's T-row all-reduce while its peers issued the S-row one,
+     * and the two numels land in different band instances at the same kernel symbol (the
+     * world-3 two-sequence deadlock, 2027-01-01). */
+    bool prune_ops = false;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -208,12 +219,13 @@ struct Sdsa {
                             int64_t idx_heads = kIdxHeads) {
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;
+        const int64_t aw = g.attn_world > 0 ? (int64_t)g.attn_world : (int64_t)g.world;
         if (!b || !w || g.n_embd < 1 || g.n_embd % RAD_MX_GROUP || hdim != kHeadDim ||
             heads_all < 1 || idx_heads < 1 || idx_heads > 64 || g.max_tok < 1 || g.max_ctx < 1 ||
-            g.max_seqs < 1 || g.world < 1 || heads_all % g.world)
+            g.max_seqs < 1 || g.world < 1 || aw < 1 || heads_all % aw)
             return RAD_E_INVAL;
         if (!w->in.x || !w->out) return RAD_E_INVAL;
-        const int64_t T = g.max_tok, q_dim = heads_all * kHeadDim, lq = q_dim / g.world;
+        const int64_t T = g.max_tok, q_dim = heads_all * kHeadDim, lq = q_dim / aw;
         const int64_t idx_kw = kIdxDim + idx_heads;
         int64_t sc_cols = 0, sc_rows = 0;
         score_bounds(g, &sc_cols, &sc_rows);
@@ -262,11 +274,23 @@ struct Sdsa {
             hdim != kHeadDim || heads_all < 1 || idx_heads < 1 || idx_heads > 64 ||
             g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1)
             return RAD_E_INVAL;
-        if (heads_all % g.world || g.attn_world != g.world || g.attn_zero) {
+        const int64_t aw = g.attn_world > 0 ? (int64_t)g.attn_world : (int64_t)g.world;
+        if (aw < 1 || heads_all % aw) {
             fprintf(stderr, "radiance: mistrallarge5's sparse attention splits its %lld query heads "
-                            "evenly and replicates its one K/V head; world_size %d (attention "
+                            "evenly over the attention world; world_size %d (attention "
                             "world %d) does not divide %lld\n",
                     (long long)heads_all, g.world, g.attn_world, (long long)heads_all);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* A rank past the attention world must carry the attention-zero mark (docs/TP3.md §1):
+         * without it, two ranks would own the same query heads (both mapped into the
+         * 2-rank attention world with the same attn_rank), so refuse it rather than
+         * double-owning. */
+        if ((int64_t)g.attn_rank >= aw && !g.attn_zero) {
+            fprintf(stderr, "radiance: mistrallarge5: attention rank %d is past the attention "
+                            "world of %d ranks but is not marked attention-zero; a rank past "
+                            "the attention world must set attn_zero (docs/TP3.md §1)\n",
+                    g.attn_rank, (int)aw);
             return RAD_E_UNSUPPORTED;
         }
         if (!w.in.x || !w.out || !w.qkv || !w.qin.x || !w.iq || !w.iqq || !w.iqs || !w.kw ||
@@ -275,12 +299,13 @@ struct Sdsa {
         const int64_t T = g.max_tok, embd = g.n_embd, q_dim = heads_all * kHeadDim;
         const int64_t idx_kw = kIdxDim + idx_heads;
         const auto wg = grp_layer(l);
-        local_q = q_dim / g.world;
+        local_q = q_dim / aw;
         score_bounds(g, &score_cols, &score_rows);
         multi_chunk = g.max_seqs > 1;
         if (multi_chunk && (!w.cu_step || !w.cu_part)) return RAD_E_INVAL;
         const bool rep = g.world > 1;
         const bool prune = cfg.prune_history && multi_chunk;
+        prune_ops = prune;
         pos_pruned = q_pruned = kw_pruned = 0;
         op_cu_iota = op_pos_sub = op_sel_in = op_sel_kw = op_sel_q = 0;
         if (prune) {
@@ -303,16 +328,18 @@ struct Sdsa {
         const char* wqb_stem = resolve_stem(b, nm, wqb_buf);
         const char* wkw_stem = resolve_stem(b, nm, wkw_buf);
         const char* wo_stem  = resolve_stem(b, nm, wo_buf);
-        RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
-                                 embd, RAD_SHARD_ROW, wg,
-                                 { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
-                                   nm.ckpt("%s.wv.weight", ckpt) },
-                                 w.in, w.qkv, 0, { local_q, kHeadDim, kHeadDim }));
-        if (g.world > 1) {
-            const int64_t lo[3] = { (int64_t)g.rank * local_q, 0, 0 };
-            const int64_t hi[3] = { lo[0] + local_q, kHeadDim, kHeadDim };
-            const int64_t tot[3] = { q_dim, kHeadDim, kHeadDim };
-            RAD_ARCH_TRY(qkv.span_parts(b, lo, hi, tot, 3));
+        if (!g.attn_zero) {
+            RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
+                                     embd, RAD_SHARD_ROW, wg,
+                                     { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
+                                       nm.ckpt("%s.wv.weight", ckpt) },
+                                     w.in, w.qkv, 0, { local_q, kHeadDim, kHeadDim }));
+            if (rep) {
+                const int64_t lo[3] = { (int64_t)g.attn_rank * local_q, 0, 0 };
+                const int64_t hi[3] = { lo[0] + local_q, kHeadDim, kHeadDim };
+                const int64_t tot[3] = { q_dim, kHeadDim, kHeadDim };
+                RAD_ARCH_TRY(qkv.span_parts(b, lo, hi, tot, 3));
+            }
         }
 
         /* 2. The core cache: declared by the first layer, the store declared right after it so it
@@ -445,6 +472,28 @@ struct Sdsa {
                           { w.kw }, { w.gate });
         if (!op_idx_store || rad_kv_block_size(b, out_caches->index) != kKvBlock)
             return RAD_E_INVAL;
+        if (g.attn_zero) {
+            /* An attention-zero rank (a smaller attention world, docs/TP3.md §1) holds
+             * none of the 16 query heads. The core and index groups stay declared and
+             * bound for the shared block table (the stores pin their page units), but no
+             * KV op runs here and the replica is never read; the step issues one `fill`
+             * of zeros into the block output and joins the all-reduce, the zero adding
+             * nothing to the reduce (the contract of rad_block_attn_gated_q.h). Score,
+             * select, attention, wo and the pruned variants are never declared. */
+            op_zerofill = rw(b, RAD_OP(b, "fill",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", embd),
+                                                 RAD_STR("dtype", "bf16"),
+                                                 RAD_F64("value", 0.0)),
+                                    RAD_NOWEIGHTS),
+                            {}, {w.out});
+            if (!op_zerofill) return RAD_E_INVAL;
+            if (rep && cfg.reduce_out) {
+                op_ar = decl_all_reduce(b, g, w.out);
+                if (!op_ar) return RAD_E_INVAL;
+            }
+            caches = *out_caches;
+            return RAD_OK;
+        }
         if (prune) {
             op_sel_kw = rw(b, RAD_OP(b, "gather_rows",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
@@ -581,7 +630,7 @@ struct Sdsa {
                       w.attn.cq() && w.attn.cs() &&
                       (w.attn.cg() == RAD_SCALE_GROUP || w.attn.cg() == RAD_I8_GROUP_WIDE);
         op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", heads_all / g.world),
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", heads_all / aw),
                                           RAD_INT("head_dim", kHeadDim),
                                           RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
                                           RAD_STR("dtype", "bf16"),
@@ -598,6 +647,17 @@ struct Sdsa {
         RAD_ARCH_TRY(wo.declare(b, nm, g, wo_stem, embd, local_q,
                                 RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
                                 w.out));
+        /* A smaller attention world (docs/TP3.md): wo's columns are the attn world's
+         * even 2-way cut, not the 3-rank even share; the spans are the authoritative
+         * cut (and the i8-trunk scale plane takes the same columns in its group units). */
+        if (rep && aw != (int64_t)g.world) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, wo.w, (int64_t)g.attn_rank * local_q,
+                                               ((int64_t)g.attn_rank + 1) * local_q));
+            if (wo.ws)
+                RAD_ARCH_TRY(rad_weight_shard_span(
+                    b, wo.ws, (int64_t)g.attn_rank * local_q / RAD_SCALE_GROUP,
+                    ((int64_t)g.attn_rank + 1) * local_q / RAD_SCALE_GROUP));
+        }
         if (g.world > 1 && cfg.reduce_out) {
             op_ar = decl_all_reduce(b, g, w.out);
             if (!op_ar) return RAD_E_INVAL;
@@ -680,6 +740,12 @@ struct Sdsa {
     void step(RadCtx* ctx, const RadBatch* batch, bool idx_done = false) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
+        if (g.attn_zero) {
+            /* Attention-zero rank: zero fill and join the all-reduce (see declare). */
+            if (op_zerofill) RAD_ISSUE_N(ctx, op_zerofill, T, brows(w.out, T));
+            if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+            return;
+        }
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
         const RadKVGroupBatch* ib = kv_batch(batch, caches.index);
         if (!cb || !ib || !cb->slot_mapping || !ib->slot_mapping || !cb->block_table ||
@@ -979,6 +1045,7 @@ struct Sdsa {
     void step_kv_only(RadCtx* ctx, const RadBatch* batch) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
+        if (g.attn_zero) return;  /* its cache replica is never read: nothing to populate */
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
         const RadKVGroupBatch* ib = kv_batch(batch, caches.index);
         if (!cb || !ib || !cb->slot_mapping || !ib->slot_mapping) {
@@ -1005,6 +1072,13 @@ struct Sdsa {
     void step_history_tail1(RadCtx* ctx, const RadBatch* batch) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
+        if (g.attn_zero) {
+            /* Attention-zero rank: the one proposal row gets the zero fill and joins the reduce
+             * (see declare); the non-zero path issues one row (callers gate n_seq == 1). */
+            if (op_zerofill) RAD_ISSUE_N(ctx, op_zerofill, 1, brows(w.out, 1));
+            if (op_ar) RAD_ISSUE_N(ctx, op_ar, g.n_embd, brows(w.out, 1), RAD_NONE);
+            return;
+        }
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
         const RadKVGroupBatch* ib = kv_batch(batch, caches.index);
         if (!cb || !ib || !cb->slot_mapping || !ib->slot_mapping || !cb->block_table ||
@@ -1081,8 +1155,7 @@ struct Sdsa {
      * where draft_out_ids[s] is sequence s's last row at position seqused[s] - 1) and all S rows
      * fit in one score plane slice when indexing is active. */
     bool can_prune_history(const RadBatch* batch) const {
-        if (!batch || !op_cu_iota || !op_pos_sub || !op_sel_in || !op_sel_kw || !op_sel_q)
-            return false;
+        if (!batch || !prune_ops) return false;
         if (batch->draft_pass >= 0 || batch->n_seq <= 1 || batch->n_draft_out != batch->n_seq ||
             batch->n_tok <= batch->n_seq || batch->n_seq > g.max_seqs || !batch->draft_out_ids)
             return false;
@@ -1108,6 +1181,14 @@ struct Sdsa {
     void step_history_pruned(RadCtx* ctx, const RadBatch* batch) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok, S = batch->n_seq;
+        if (g.attn_zero) {
+            /* Attention-zero rank: the S proposal rows get the zero fill and join the
+             * reduce (see declare). */
+            const int64_t rows = std::max<int64_t>(S, 1);
+            if (op_zerofill) RAD_ISSUE_N(ctx, op_zerofill, rows, brows(w.out, rows));
+            if (op_ar) RAD_ISSUE_N(ctx, op_ar, rows * g.n_embd, brows(w.out, rows), RAD_NONE);
+            return;
+        }
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
         const RadKVGroupBatch* ib = kv_batch(batch, caches.index);
         if (!cb || !ib || !cb->slot_mapping || !ib->slot_mapping || !cb->block_table ||

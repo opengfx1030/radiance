@@ -214,7 +214,7 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
             native_encs(b);
-            const RadBuildCtx ctx = build_ctx(rank, world);
+            RadBuildCtx ctx = build_ctx(rank, world);
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
             CHECK(mistrallarge5::models[rank]->g.w_bf16);
             mistrallarge5::Shape s9;
@@ -2190,6 +2190,142 @@ TEST(mistrallarge5_tp4_sp_runs_on_mixed_decode_prefill_batch) {
             CHECK(count_issued(ops, "gdp_update") > 0);
             CHECK(count_issued(ops, "gdp_gate_norm_had_quant_i8g") > 0);
         }
+    }
+}
+
+/* World 3 (docs/TP3.md §1): the 16 SDSA query heads ride a 2-rank attention world, rank 2
+ * is attention-zero, and the 512 whole experts go to an even-count window (170+170+172):
+ * every rank declares, and the grouped-GEMM parity wants the even counts. */
+TEST(mistrallarge5_world3_attention_world2_even_count_expert_window_model) {
+    Chonk f;
+    f.release();
+    for (int r = 0; r < 3; ++r) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(r, 3);
+        ctx.expert_split = "170,170,172";   /* all even, summing to 512 */
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[r];
+        CHECK_EQ(m.g.world, 3);
+        CHECK_EQ(m.g.attn_world, 2);
+        CHECK_EQ(m.g.attn_zero, (r >= 2));
+        CHECK(m.g.attn_rank >= 0 && m.g.attn_rank < m.g.attn_world);
+        if (r < 2) CHECK_EQ(m.g.attn_rank, r);
+        else CHECK_EQ(m.g.attn_rank, 1);
+    }
+}
+
+/* World 3 with expert-split=width (docs/TP3.md §1): 512 experts do not divide over 3 ranks,
+ * so the whole-expert window has no default split -- the width decision must be resolved
+ * before the window is consulted, or declare refuses the mode the deployment asked for (the
+ * 2026-12-31 fleet roll hit exactly that). Every rank owns every expert at a 6144/3 = 2048
+ * column share, on the 2-rank attention world. */
+TEST(mistrallarge5_world3_width_split_decided_before_the_expert_window) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "6144");
+    RadParam opt = RAD_STR("expert-split", "width");
+    f.kv.m.options = &opt;
+    f.kv.m.n_options = 1;
+    for (int r = 0; r < 3; ++r) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(r, 3);
+        ctx.max_spec = 0;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[r];
+        CHECK(m.moe_cfg.width_split);
+        CHECK_EQ(m.moe_cfg.n_expert, (int64_t)512);
+        CHECK_EQ(m.moe_cfg.expert_base, (int64_t)0);
+        CHECK_EQ(m.g.attn_world, 2);
+        int moes = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            ++moes;
+            CHECK(lay.moe_cfg.width_split);
+            CHECK_EQ(lay.local_eff_w, (int64_t)2048);
+        }
+        CHECK(moes > 0);
+    }
+    /* A width that does not divide over 3 (the default fixture's 4096) is refused with the
+     * width message, not left to the window's. */
+    {
+        Chonk g;
+        RadParam opt2 = RAD_STR("expert-split", "width");
+        g.kv.m.options = &opt2;
+        g.kv.m.n_options = 1;
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 3);
+        ctx.max_spec = 0;
+        REQUIRE_EQ(mistrallarge5::declare(&b, g.meta(), &ctx), (int)RAD_E_UNSUPPORTED);
+    }
+}
+
+/* World 3 concurrency (docs/TP3.md §1): every rank must issue the same all-reduce numel for a
+ * step. With prune_history on (max_seqs > 1) the multi-sequence MTP history pass prunes scoring,
+ * selection, attention and wo down to S rows a rank: its block all-reduce carries S * n_embd on
+ * every rank. The pass was chosen by the per-rank prune op handles, which the attention-zero
+ * rank never declares (Sdsa::declare returns before them), so rank 2 fell through to Sdsa::step
+ * and issued T * n_embd -- a different numel lands in a different all-reduce band instance at
+ * the same kernel symbol, and the three-rank handshake deadlocks (nemochonk tp: 3 hung on two
+ * concurrent streams, 2027-01-01). The all-reduce issue streams of a two-sequence verify pass,
+ * its history pass and the draft rounds must match across ranks 0, 1 and 2. */
+TEST(mistrallarge5_world3_attention_zero_rank_issues_the_same_all_reduces) {
+    Chonk f;
+    f.release();
+    constexpr int64_t kEmbd = 3072;
+    struct ArEv { std::string buf; int64_t n; };
+    auto ar_stream = [](const RadBuilder& b, const RadCtx& c) {
+        std::vector<ArEv> out;
+        for (const RecIssue& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o || o->op != "all_reduce") continue;
+            std::string bn;
+            if (!o->writes.empty())
+                for (size_t i = 0; i < b.bufs.size(); ++i)
+                    if ((rad_buf)(i + 1) == o->writes[0]) { bn = b.bufs[i].name; break; }
+            out.push_back({ bn, is.n });
+        }
+        return out;
+    };
+    std::vector<std::vector<std::vector<ArEv>>> streams(3);   /* rank -> pass -> ARs */
+    for (int r = 0; r < 3; ++r) {
+        RadBuilder b;
+        iq8r_encs(b);
+        RadBuildCtx ctx = build_ctx(r, 3);
+        ctx.max_tok = 2048;
+        ctx.max_seqs = 4;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.expert_split = "170,170,172";
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto trunk = kit(b, { 4, 4 }, {});
+        auto his = history_pass(b, *trunk);
+        CHECK(mistrallarge5::models[r]->mtp_sdsa.can_prune_history(&his->b));
+        auto r2 = round_pass(b, 2, 2);
+        auto r3 = round_pass(b, 2, 3);
+        auto v = run_passes(b, mistrallarge5::step,
+                            { trunk.get(), his.get(), r2.get(), r3.get() }, r, 3);
+        CHECK_PASSES(b, v);
+        for (const auto& c : v) streams[(size_t)r].push_back(ar_stream(b, *c));
+    }
+    for (size_t pass = 0; pass < streams[0].size(); ++pass) {
+        const auto& a = streams[0][pass];
+        for (int r = 1; r < 3; ++r) {
+            const auto& c = streams[(size_t)r][pass];
+            CHECK_EQ(a.size(), c.size());
+            for (size_t i = 0; i < a.size() && i < c.size(); ++i) {
+                CHECK_EQ(a[i].buf, c[i].buf);
+                CHECK_EQ(a[i].n, c[i].n);
+            }
+        }
+    }
+    /* The MTP history pass's block all-reduce is the S-row one (S = 2) on every rank. */
+    for (int r = 0; r < 3; ++r) {
+        int64_t branch_n = -1;
+        for (const ArEv& e : streams[(size_t)r][1])
+            if (e.buf.find("branch") != std::string::npos) branch_n = e.n;
+        CHECK_EQ(branch_n, 2 * kEmbd);
     }
 }
 
