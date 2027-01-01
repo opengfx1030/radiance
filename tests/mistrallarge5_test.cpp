@@ -2193,4 +2193,143 @@ TEST(mistrallarge5_tp4_sp_runs_on_mixed_decode_prefill_batch) {
     }
 }
 
+
+/* Quantised GDP `wo` whose per-rank K cuts a scale/FWHT group (Nano TP8: 1536/8 = 192 vs group
+ * 128 or 256; Nano TP4: 384 vs group 256) gathers full bf16 gated-norm rows via row-interleaved
+ * `all_gather`, quantises full K=1536, runs replicated `wo` (`RAD_SHARD_NONE`), and suppresses
+ * both GDP's own all_reduce and `mix_write.reduce` (zero double-reduction). TP4 group=128 and TP8
+ * plain bf16 stay on the existing column-sharded path. */
+TEST(mistrallarge5_tp8_and_tp4_g256_gather_gdp_out_without_double_reduce) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    auto make_encs = [&](const RadEncoding& wo_enc, bool bf16_trunk) {
+        if (bf16_trunk) return std::vector<std::pair<std::string, RadEncoding>>{};
+        return std::vector<std::pair<std::string, RadEncoding>>{
+            { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
+            { "attn_idx_wkw", rad_enc_plain(RAD_BF16) }, { "mtp.", rad_enc_plain(RAD_BF16) },
+            { "gdp_out", wo_enc }, { "ffn_latent_out", i8_128 },
+            { "gdp_in", iq8r }, { "attn_qkv", iq8r }, { "attn_output", iq8r },
+            { "attn_idx_wq_b", iq8r }, { "ffn_up", iq8r }, { "ffn_down", iq8r },
+            { "ffn_latent_in", iq8r }, { "ffn_up_shexp", iq8r }, { "ffn_down_shexp", iq8r },
+            { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+    };
+    auto find_param = [](const RecOp& o, const char* key) -> const RecParam* {
+        for (const auto& p : o.p) if (p.key == key) return &p;
+        return nullptr;
+    };
+
+    struct Case {
+        int world;
+        bool bf16_trunk;
+        bool use_g256;
+        bool expect_gather;
+    };
+    const Case cases[] = {
+        { 8, false, false, true  },  /* mistral-5-nano-iq8r-rtn.rad at TP8 (K=192 vs g=128) */
+        { 8, false, true,  true  },  /* nemochonk-nano-iq8r.recipe at TP8 (K=192 vs g=256) */
+        { 4, false, true,  true  },  /* nemochonk-nano-iq8r.recipe at TP4 (K=384 vs g=256) */
+        { 4, false, false, false },  /* mistral-5-nano-iq8r-rtn.rad at TP4 (K=384 % 128 == 0) */
+        { 8, true,  false, false },  /* nemochonk-nano-95b-mxfp4.rad at TP8 (bf16 wo) */
+    };
+
+    for (const Case& tc : cases) {
+        for (int rank = 0; rank < tc.world; ++rank) {
+            RadBuilder b;
+            if (tc.bf16_trunk) native_encs(b);
+            else               b.encs = make_encs(tc.use_g256 ? iq8r : i8_128, false);
+            RadBuildCtx ctx = build_ctx(rank, tc.world);
+            ctx.max_tok = 288;
+            ctx.max_spec = 3;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            const int64_t zd = 1536 / tc.world;
+            const int64_t g8 = tc.use_g256 ? 256 : 128;
+            int n_gdp = 0;
+            for (size_t bi = 0; bi < m.layers.size(); ++bi) {
+                const auto& lay = m.layers[bi];
+                if (lay.bl.mixer != 'M') continue;
+                ++n_gdp;
+                CHECK_EQ(lay.gdp.gather_o, tc.expect_gather);
+                if (tc.expect_gather) {
+                    CHECK_EQ(lay.gdp.op_ag_o != 0, true);
+                    CHECK_EQ(lay.gdp.op_ar, (rad_op)0);
+                    CHECK_EQ(lay.gdp.op_gate_fused, (rad_op)0);
+                    CHECK_EQ(lay.mix_write.reduce, false);
+                    if (lay.bl.ffn)
+                        CHECK_EQ(lay.ffn_junc.op_arw, (rad_op)0);
+                    else if (bi + 1 < m.layers.size())
+                        CHECK_EQ(m.layers[bi + 1].mix_junc.op_arw, (rad_op)0);
+                    const RecOp& ag = b.ops[(size_t)lay.gdp.op_ag_o - 1];
+                    CHECK_EQ(ag.op, std::string("all_gather"));
+                    const RecParam* ws = find_param(ag, "world_size");
+                    const RecParam* rw = find_param(ag, "row");
+                    REQUIRE(ws && rw);
+                    CHECK_EQ(ws->ival, (int64_t)tc.world);
+                    CHECK_EQ(rw->ival, zd);
+                    const RecWeight& ww = b.weights[(size_t)lay.gdp.out.w - 1];
+                    CHECK_EQ(ww.d.shard, (int)RAD_SHARD_NONE);
+                    CHECK_EQ(ww.d.shape[0], (int64_t)3072);
+                    CHECK_EQ(ww.d.shape[1], (int64_t)1536);
+                    CHECK_EQ(lay.gdp.out.w_group, g8);
+                } else {
+                    CHECK_EQ(lay.gdp.op_ag_o, (rad_op)0);
+                    const RecWeight& ww = b.weights[(size_t)lay.gdp.out.w - 1];
+                    CHECK_EQ(ww.d.shard, (int)RAD_SHARD_COL);
+                    CHECK_EQ(ww.d.shape[1], zd);
+                }
+            }
+            CHECK_EQ(n_gdp, 4);
+            if (tc.expect_gather) CHECK_EQ(m.sp_wres_ok, false);
+
+            /* Verify sizing shape_probe matches when gather_o is enabled. */
+            if (tc.expect_gather && rank == 0) {
+                RadBuilder bp;
+                bp.encs = b.encs;
+                RadBuildCtx pctx = ctx;
+                pctx.max_tok = 64;
+                pctx.shape_probe = 1;
+                REQUIRE_EQ(mistrallarge5::declare(&bp, f.meta(), &pctx), RAD_OK);
+            }
+
+            /* Step decode, prefill, and mixed decode+prefill passes lint-clean. */
+            auto dec = kit(b, { 2, 2 }, {});
+            auto pre = kit(b, {}, { 64 });
+            auto mix = kit(b, { 2, 2 }, { 64 });
+            auto v = run_passes(b, mistrallarge5::step, { dec.get(), pre.get(), mix.get() },
+                                rank, tc.world);
+            CHECK_PASSES(b, v);
+            for (size_t pi = 0; pi < v.size(); ++pi) {
+                const auto ops = issued_ops(b, *v[pi]);
+                if (tc.expect_gather) {
+                    CHECK(count_issued(ops, "all_gather") >= n_gdp);
+                    CHECK(count_issued(ops, "had_quant_act_i8g") >= n_gdp);
+                    CHECK_EQ(count_issued(ops, "gdp_gate_norm_had_quant_i8g"), 0);
+                } else if (!tc.bf16_trunk) {
+                    if (pi == 0) CHECK_EQ(count_issued(ops, "gdp_gate_norm_had_quant_i8g"), 0);
+                    else         CHECK(count_issued(ops, "gdp_gate_norm_had_quant_i8g") > 0);
+                }
+            }
+        }
+    }
+
+    /* Without all_gather declared, TP8 quantised gdp_out refuses cleanly instead of crashing. */
+    {
+        RadBuilder b;
+        b.encs = make_encs(i8_128, false);
+        b.refuse.insert("all_gather");
+        RadBuildCtx ctx = build_ctx(0, 8);
+        ctx.max_tok = 64;
+        CHECK(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }) < 0);
+    }
+}
+
 RAD_TEST_MAIN()

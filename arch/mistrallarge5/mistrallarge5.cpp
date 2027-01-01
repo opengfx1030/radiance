@@ -1321,8 +1321,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             s.n_sdsa == 0 ||
             (((8 * (Sdsa::kIdxDim + s.idx_heads) * 2) % 16) == 0 &&
              ((8 * s.idx_heads * 4) % 16) == 0);
+        const bool gdp_gather_o =
+            s.n_gdp > 0 && GdpQ::needs_gather_o(b, g, m.gdp_cfg, m.gdp_o_i8, m.gdp_o_g8);
         m.sp_wres_ok = env_sp_on && g.world == 4 && g.wire_exact && m.trunk_i8 && !g.w_bf16 &&
-                       !m.want_df && !m.calib_out_dir &&
+                       !m.want_df && !m.calib_out_dir && !gdp_gather_o &&
                        (g.n_embd % 64) == 0 && (g.n_embd % m.trunk_g8) == 0 &&
                        (m.trunk_g8 == 128 || m.trunk_g8 == 256) &&
                        g.max_tok >= 256 && (g.max_tok % 32) == 0 &&
@@ -1401,11 +1403,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         last_sc_mix == 'M' ? s.n_gdp >= 2 : (last_sc_mix == '*' ? s.n_sdsa >= 2 : false);
     m.headstart = g.world == 1 && m.uniq_eff_w_count == 1 && s.n_moe >= 2 &&
                   last_mix_ok && !m.calib_out_dir;
+    const bool gdp_gather_o =
+        s.n_gdp > 0 && GdpQ::needs_gather_o(b, g, m.gdp_cfg, m.gdp_o_i8, m.gdp_o_g8);
+    const bool gdp_o_i8_ok =
+        m.gdp_o_i8 && (gdp_gather_o || (m.gdp_cfg.v_dim() % m.gdp_o_g8 == 0));
     if ((m.headstart || lane1_win) && s.n_gdp > 0) {
         m.gdp_wire.h = m.act;
         m.gdp_wire.out = m.y;
-        const bool gdp_o_i8 = m.gdp_o_i8 && (m.gdp_cfg.v_dim() % m.gdp_o_g8 == 0);
-        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, gdp_o_i8, m.gdp_o_g8));
+        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, gdp_o_i8_ok, m.gdp_o_g8));
     }
     if ((m.headstart || lane1_win) && s.n_sdsa > 0) {
         m.sdsa_wire.in = m.act;
@@ -1462,7 +1467,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The mixer and its write, then the FFN's read (the junction declares the write's ops). */
         auto mixer_and_ffn_read = [&]() -> int {
             if (bl.mixer == 'M') {
-                lay.gdp.own_reduce = !fuse_ar_wres;
+                /* When gdp_gather_o replicates wo across ranks, w.out is already full/reduced. */
+                lay.gdp.own_reduce = !(fuse_ar_wres && !gdp_gather_o);
                 lay.gdp.ab_all = m.sp_wres_ok;
                 if (m.gdp_wire.in != 0) {
                     GdpQ::Wire gw = m.gdp_wire;
@@ -1475,8 +1481,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     gw.h = m.act;
                     gw.out = m.y;
                     if (m.sp_wres_ok) gw.ab = m.ab_all;
-                    const bool gdp_o_i8 = m.gdp_o_i8 && (m.gdp_cfg.v_dim() % m.gdp_o_g8 == 0);
-                    RAD_ARCH_TRY(GdpQ::buffers(b, lnm, g, m.gdp_cfg, &gw, gdp_o_i8, m.gdp_o_g8));
+                    RAD_ARCH_TRY(GdpQ::buffers(b, lnm, g, m.gdp_cfg, &gw, gdp_o_i8_ok, m.gdp_o_g8));
                     RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
                                                  gw, GdpQ::Src::from(nm, pre)));
                 }
@@ -1505,9 +1510,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                   trunk_sdsa_cfg));
                 }
             }
+            const bool mix_reduce =
+                fuse_ar_wres && !(bl.mixer == 'M' && lay.gdp.gather_o);
             RAD_ARCH_TRY(lay.mix_write.declare_weights(
                 b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
-                write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres));
+                write_src(nm, i, "attention_connection"), m.y, 0, m.S, mix_reduce));
             pending = &lay.mix_write;
             if (!bl.ffn) return RAD_OK;
             ActQ ffn_act = m.act;
@@ -1821,6 +1828,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw,
             m.gdp_wire.in, m.gdp_wire.ab, m.gdp_wire.qkv, m.gdp_wire.core,
             m.gdp_wire.o.x, m.gdp_wire.o.cq(), m.gdp_wire.o.cs(),
+            m.gdp_wire.o_all.x, m.gdp_wire.o_all.cq(), m.gdp_wire.o_all.cs(),
             m.sdsa_wire.qkv, m.sdsa_wire.qin.x, m.sdsa_wire.qin.cq(), m.sdsa_wire.qin.cs(),
             m.sdsa_wire.iq, m.sdsa_wire.iqq, m.sdsa_wire.iqs, m.sdsa_wire.kw,
             m.sdsa_wire.gate, m.sdsa_wire.scores, m.sdsa_wire.slots, m.sdsa_wire.length,
