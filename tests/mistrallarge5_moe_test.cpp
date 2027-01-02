@@ -710,12 +710,12 @@ TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
         const RecOp* fc1f = find_op(b, "gemm_nt_q_quant_fp8");
         const RecOp* upf  = find_op(b, "gemm_nt_q_relu2_had_i8g");
         REQUIRE(fc1f != nullptr && upf != nullptr);
-        CHECK_EQ(param(fc1f, "M")->ihi, 64);
+        CHECK_EQ(param(fc1f, "M")->ihi, g.max_tok);
         CHECK_EQ(pint(fc1f, "N"), 768);
         CHECK_EQ(pint(fc1f, "K"), 3072);
         CHECK_EQ(pint(fc1f, "out_group"), 32);
         CHECK_EQ(pint(fc1f, "ue8m0"), 1);
-        CHECK_EQ(param(upf, "M")->ihi, 64);
+        CHECK_EQ(param(upf, "M")->ihi, g.max_tok);
         CHECK_EQ(pint(upf, "N"), 2048);
         CHECK_EQ(pint(upf, "K"), 3072);
         CHECK_NEAR(pflt(upf, "limit"), 16.0, 0);
@@ -731,13 +731,13 @@ TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
         CHECK_EQ(count_issued(got_dec, "quant_act_fp8"), 0);
         CHECK_EQ(count_issued(got_dec, "gemm_nt_q_relu2_had_i8g"), 1);
         CHECK_EQ(count_issued(got_dec, "relu2_clamped_had_quant_i8g"), 0);
-        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_quant_fp8"), 0);
-        CHECK_EQ(count_issued(got_pre, "quant_act_fp8"), 1);
-        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 0);
-        CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 1);
+        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_quant_fp8"), 1);
+        CHECK_EQ(count_issued(got_pre, "quant_act_fp8"), 0);
+        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 1);
+        CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 0);
     }
 
-    /* Dense FFN: fuses up + act into gemm_nt_q_relu2_had_i8g for T <= 64, fallback for T > 64. */
+    /* Dense FFN: fuses up + act into gemm_nt_q_relu2_had_i8g for both decode and prefill (C2). */
     {
         RadBuilder b;
         setup_i8_encs(b, false);
@@ -767,8 +767,8 @@ TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
         const auto got_pre = issued_ops(b, *v[1]);
         CHECK_EQ(count_issued(got_dec, "gemm_nt_q_relu2_had_i8g"), 1);
         CHECK_EQ(count_issued(got_dec, "relu2_clamped_had_quant_i8g"), 0);
-        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 0);
-        CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 1);
+        CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 1);
+        CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 0);
     }
 }
 

@@ -93,7 +93,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_kernel(
     const uint8_t* __restrict__ k, const float* __restrict__ ks,
     const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     int M, int n, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_index_store_body(k, ks, sm, cache, M, n, bs, pages, kp, ksp, smp, cp, ct);
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -1342,7 +1342,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     int nb, int bs, int topk, int win, int nseq, int s_cols,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
     extern __shared__ uint32_t sh_key[];
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_token_select_body(scores, bt, pos, cu, slots, length, nb, bs, topk, win, nseq, s_cols,
                           s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, cap, sh_key);
     if constexpr (CH::on) r2d_chain_done();
@@ -1385,8 +1385,10 @@ struct DsaSelSplitRow {
 static inline int dsa_sel_choose_splits(int M, long max_rem) {
     if (M < 1 || M > kSelSplitMaxM || max_rem <= kSelLdsCap) return 1;
     int s = kSelSplitTargetWgs / M;
-    if (s > kSelSplitMaxSplits) s = kSelSplitMaxSplits;
-    long by_len = (max_rem + 2047L) / 2048L;
+    /* Cap split count at 16 so p2_red12 never drags 512 KB of part_hist through 1 WG. */
+    if (s > 16) s = 16;
+    /* Require >= 8K tokens (32 KB scores) per split so part_hist (16 KB/split) stays smaller than scores. */
+    long by_len = (max_rem + 8191L) / 8192L;
     if ((long)s > by_len) s = (int)by_len;
     if (s < 2) return 1;
     return s;
@@ -1425,20 +1427,24 @@ __device__ __forceinline__ void dsa_sel_split_p1_body(
     uint32_t* __restrict__ part_hist, DsaSelSplitRow* __restrict__ row_st,
     int nb, int bs, int win, int nseq, int s_cols, int S,
     long s_ld, long bt_rs, long bt_cs, long pos_s, long cu_s) {
-    __shared__ uint32_t sh_hist[kSelSplitBins];
+    __shared__ __align__(16) uint32_t sh_hist[kSelSplitBins];
     __shared__ int sh_seq;
 
     const int s = (int)blockIdx.x;
     const int m = (int)blockIdx.y;
     const int t = (int)threadIdx.x;
 
-    if (t == 0) sh_seq = -1;
-    __syncthreads();
-    for (int i = t; i < nseq; i += kSelThreads)
-        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
-    __syncthreads();
-
-    const int seq = sh_seq;
+    int seq;
+    if (nseq == 1) {
+        seq = (m >= cu[0] && m < cu[cu_s]) ? 0 : -1;
+    } else {
+        if (t == 0) sh_seq = -1;
+        __syncthreads();
+        for (int i = t; i < nseq; i += kSelThreads)
+            if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+        __syncthreads();
+        seq = sh_seq;
+    }
     const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
     if (seq < 0 || p < 0) {
         if (s == 0 && t == 0) {
@@ -1471,7 +1477,11 @@ __device__ __forceinline__ void dsa_sel_split_p1_body(
         row_st[m] = r;
     }
 
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) sh_hist[i] = 0u;
+    {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int i4 = t; i4 < (kSelSplitBins >> 2); i4 += kSelThreads)
+            *(uint4*)(sh_hist + (i4 << 2)) = z4;
+    }
     __syncthreads();
 
     const int blk_lo = s * bps;
@@ -1520,7 +1530,12 @@ __device__ __forceinline__ void dsa_sel_split_p1_body(
     }
 
     uint32_t* dst = part_hist + ((size_t)m * (size_t)S + (size_t)s) * (size_t)kSelSplitBins;
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) dst[i] = sh_hist[i];
+    if ((((uintptr_t)dst) & 15u) == 0u) {
+        for (int i4 = t; i4 < (kSelSplitBins >> 2); i4 += kSelThreads)
+            *(uint4*)(dst + (i4 << 2)) = *(const uint4*)(sh_hist + (i4 << 2));
+    } else {
+        for (int i = t; i < kSelSplitBins; i += kSelThreads) dst[i] = sh_hist[i];
+    }
 }
 
 template <class CH = R2dUnchained>
@@ -1530,7 +1545,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p1_hist12(
     uint32_t* __restrict__ part_hist, DsaSelSplitRow* __restrict__ row_st,
     int nb, int bs, int win, int nseq, int s_cols, int S,
     long s_ld, long bt_rs, long bt_cs, long pos_s, long cu_s) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p1_body(scores, bt, pos, cu, part_hist, row_st,
                           nb, bs, win, nseq, s_cols, S,
                           s_ld, bt_rs, bt_cs, pos_s, cu_s);
@@ -1692,7 +1707,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p2_red12(
     const uint32_t* __restrict__ part_hist,
     uint32_t* __restrict__ off_cand, DsaSelSplitRow* __restrict__ row_st,
     int topk, int S) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p2_body(part_hist, off_cand, row_st, topk, S);
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -1837,7 +1852,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p3_collect(
     uint64_t* __restrict__ cand,
     int nb, int bs, int S, int cand_stride,
     long s_ld, long bt_rs, long bt_cs) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p3_body(scores, bt, off_cand, row_st, cand,
                           nb, bs, S, cand_stride, s_ld, bt_rs, bt_cs);
     if constexpr (CH::on) r2d_chain_done();
@@ -2177,7 +2192,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p4_finalize(
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols, int cand_stride,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p4_body(scores, bt, pos, cu, cand, row_st, slots, length,
                           nb, bs, topk, win, nseq, s_cols, cand_stride,
                           s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s);
@@ -2202,7 +2217,7 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
-    __shared__ union {
+    __shared__ __align__(16) union {
         uint32_t suf[kSelSplitBins];
         struct {
             uint32_t key[kSelPfCandCap];
@@ -2222,13 +2237,17 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
     const int lane = t & 31;
     const int wave = t >> 5;
 
-    if (t == 0) sh_seq = -1;
-    __syncthreads();
-    for (int i = t; i < nseq; i += kSelThreads)
-        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
-    __syncthreads();
-
-    const int seq = sh_seq;
+    int seq;
+    if (nseq == 1) {
+        seq = (m >= cu[0] && m < cu[cu_s]) ? 0 : -1;
+    } else {
+        if (t == 0) sh_seq = -1;
+        __syncthreads();
+        for (int i = t; i < nseq; i += kSelThreads)
+            if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+        __syncthreads();
+        seq = sh_seq;
+    }
     const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
     int32_t* ou   = slots + (size_t)m * (size_t)o_ld;
 
@@ -2259,7 +2278,11 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
     };
 
     /* Pass 1: 12-bit coarse histogram over [0, rem_end). */
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) u_lds.suf[i] = 0u;
+    {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int i4 = t; i4 < (kSelSplitBins >> 2); i4 += kSelThreads)
+            *(uint4*)(u_lds.suf + (i4 << 2)) = z4;
+    }
     __syncthreads();
 
     if (vec4_ok) {
@@ -2965,7 +2988,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_prefill12_kernel
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_token_select_prefill12_body(scores, bt, pos, cu, slots, length,
                                     nb, bs, topk, win, nseq, s_cols,
                                     s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s);
@@ -2992,6 +3015,21 @@ __device__ __forceinline__ float dsa_isf_bf16_rne(float f) {
     uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
     return __uint_as_float(r);
 }
+/* Branchless bit-exact f32 -> E4M3FN RNE (verified 0 mismatches over all 2^31 magnitudes +
+ * negative sign symmetry against r2d_fp8::f32_to_e4m3 / rad_f32_to_fp8e4m3). */
+__device__ __forceinline__ uint32_t dsa_isf_f32_to_e4m3(float f) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    const uint32_t s = (u >> 24) & 0x80u;
+    const uint32_t a = u & 0x7fffffffu;
+    const uint32_t n_u = a - (120u << 23);
+    const uint32_t n_q = (n_u + 0x7ffffu + ((n_u >> 20) & 1u)) >> 20;
+    const uint32_t sub = __builtin_bit_cast(uint32_t, __builtin_bit_cast(float, a) + 16384.0f) - 0x46800000u;
+    uint32_t r = (a < 0x3c800000u) ? sub : n_q;
+    r = (r > 0x7eu) ? 0x7eu : r;
+    r = (a >= 0x43e00000u) ? 0x7eu : r;
+    r = (a >  0x7f800000u) ? 0x7fu : r;
+    return s | r;
+}
 
 __device__ __forceinline__ void dsa_index_store_fused_body(
     const uint16_t* __restrict__ k, const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
@@ -3008,10 +3046,18 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
     const float w2 = norm_w[lane * 4 + 2];
     const float w3 = norm_w[lane * 4 + 3];
     const bool has_b = norm_b != nullptr;
-    const float b0 = has_b ? norm_b[lane * 4 + 0] : 0.0f;
-    const float b1 = has_b ? norm_b[lane * 4 + 1] : 0.0f;
-    const float b2 = has_b ? norm_b[lane * 4 + 2] : 0.0f;
-    const float b3 = has_b ? norm_b[lane * 4 + 3] : 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    if (has_b) {
+        if ((((uintptr_t)norm_b) & 15u) == 0u) {
+            const float4 bv = *(const float4*)(norm_b + lane * 4);
+            b0 = bv.x; b1 = bv.y; b2 = bv.z; b3 = bv.w;
+        } else {
+            b0 = norm_b[lane * 4 + 0];
+            b1 = norm_b[lane * 4 + 1];
+            b2 = norm_b[lane * 4 + 2];
+            b3 = norm_b[lane * 4 + 3];
+        }
+    }
 
     const int32_t slot = __builtin_amdgcn_readfirstlane(sm[(long)m * smp]);
     const uint16_t* xp = k + (long)m * kp + lane * 4;
@@ -3049,8 +3095,10 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
     const float sc  = dsa_isf_ceil_pow2(__fdiv_rn(amax, 448.0f));
     const float inv = dsa_isf_pow2_rcp(sc);
 
-    int pk = r2d_fp8::cvt_pk_fp8_f32(dsa_isf_clamp448(y0 * inv), dsa_isf_clamp448(y1 * inv), 0, false);
-    pk = r2d_fp8::cvt_pk_fp8_f32(dsa_isf_clamp448(y2 * inv), dsa_isf_clamp448(y3 * inv), pk, true);
+    const uint32_t pk = dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y0 * inv))
+                      | (dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y1 * inv)) << 8)
+                      | (dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y2 * inv)) << 16)
+                      | (dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y3 * inv)) << 24);
 
     const long page = (long)(bs == 16 ? (slot >> 4) : (slot / bs));
     const long off  = (long)(bs == 16 ? (slot & 15) : (slot % bs));
@@ -3066,7 +3114,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
     const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
     int M, int bs, int gate_cols, float eps, long pages, long kp, long smp, long cp, long ct,
     long gip, long gop) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_index_store_fused_body(k, sm, cache, norm_w, norm_b, gate_in, gate_out,
                                M, bs, gate_cols, eps, pages, kp, smp, cp, ct, gip, gop);
     if constexpr (CH::on) r2d_chain_done();
@@ -3394,7 +3442,8 @@ extern "C" int r2d_rad_dsa_token_select(const RadArgs* a, RadStream stream) {
     const long max_rem_l = std::min<long>((long)s_cols, live_cols);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
 
-    if (scores && M <= kSelSplitMaxM && max_rem_l > kSelLdsCap && topk <= kSelSplitMaxTopk) {
+    const bool prefer_pf12 = (max_rem_l <= 16384L && topk <= kSelPfCandCap);
+    if (scores && !prefer_pf12 && M <= kSelSplitMaxM && max_rem_l > kSelLdsCap && topk <= kSelSplitMaxTopk) {
         const int S = dsa_sel_choose_splits((int)M, max_rem_l);
         if (S >= 2 && a->scratch && a->scratch_bytes > 0) {
             const DsaSelScratchLayout L = dsa_sel_scratch_layout((int)M, S, (int)topk);

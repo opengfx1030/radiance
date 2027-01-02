@@ -249,7 +249,7 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,
     uint32_t nkb, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld,
     uint32_t q_ld, uint32_t s_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     __shared__ float lds[THR / kWave];
     const uint32_t row = blockIdx.x;
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
@@ -317,7 +317,7 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
     float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld, uint32_t y_ld,
     uint32_t q_ld, uint32_t s_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
@@ -382,7 +382,7 @@ __global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(
     const uint16_t* __restrict__ g, const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
     uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t g_ld,
     uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint16_t* __restrict__ gr = g + (size_t)row * g_ld;
@@ -810,7 +810,7 @@ __global__ __launch_bounds__(THR) void rmsnorm_post_had_quant_i8g_kernel(
     const void* __restrict__ w, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t n, uint32_t nkb, float eps_post, float eps, float wadd_post, float wadd,
     uint32_t a_ld, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     __shared__ float lds[2][THR / kWave];
     const uint32_t row = blockIdx.x, tid = threadIdx.x;
     const uint16_t* __restrict__ ar = a + (size_t)row * a_ld;
@@ -1297,7 +1297,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
     uint32_t q_ld, uint32_t s_ld, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
     constexpr int WS = 4, NPEERS = 3;
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     R2dArWidePeers<int4, NPEERS> peers;
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
@@ -1638,7 +1638,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_4rank_kernel(
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* __restrict__ gate, unsigned int* __restrict__ gate_ctr) {
     constexpr int WS = 4, NPEERS = 3;
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     R2dArWidePeers<int4, NPEERS> peers;
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
@@ -1916,7 +1916,7 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int slot_stride16, int rank, int drain, int acq, int pub) {
     constexpr int WS = 4, NPEERS = 3;
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     extern __shared__ uint16_t dyn[];
     __shared__ float lds[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -2233,7 +2233,7 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int slot_stride16, int rank, int drain, int acq, int pub) {
     constexpr int WS = 4, NPEERS = 3;
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     R2dArWidePeers<int4, NPEERS> peers;
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
@@ -2667,7 +2667,7 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
 // ar_wres_write_read_had_quant_i8g_4rank after u2 has already been reduced across ranks).
 template <bool WF32, int PORTS, uint32_t THR, uint32_t SUB, class CH>
 __global__ __launch_bounds__(THR) void wres_write_read_had_quant_i8g_kernel(R2dArWresI8gArgs A) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     extern __shared__ uint16_t sh_dyn[];
     __shared__ float lds[PORTS][THR / kWave];
     __shared__ float s_beta[R2D_ARWRES_MAX];
@@ -2822,6 +2822,15 @@ __global__ __launch_bounds__(THR) void wres_write_read_had_quant_i8g_kernel(R2dA
     if constexpr (CH::on) r2d_chain_done();
 }
 
+extern "C" int r2d_wres_write_read_had_quant_i8g_reg(
+    const uint16_t* u, const uint16_t* u2, const void* wl, const void* rl, uint16_t* st,
+    const void* logit0, const void* w0, uint8_t* q0, float* s0, uint16_t* y0,
+    const void* logit1, const void* w1, uint8_t* q1, float* s1, uint16_t* y1,
+    long rows, long n, int ns, long sld, long uld, long u2ld,
+    long q0ld, long s0ld, long y0ld, long q1ld, long s1ld, long y1ld,
+    int wbf16, long wst, int rbf16, long rst, int l0bf16, long l0st, int l1bf16, long l1st,
+    int wf32, int ports, float mf, float eps, float wadd, long stream);
+
 extern "C" int r2d_wres_write_read_had_quant_i8g(
     const R2dArWresI8gArgs* args, int ports, int group, int chain, long stream) {
     if (!args || !args->u || !args->s_buf) return -1;
@@ -2829,6 +2838,26 @@ extern "C" int r2d_wres_write_read_had_quant_i8g(
     if (group != (int)kGroup && group != 2 * (int)kGroup) return -2;
     if (args->M <= 0 || args->n <= 0 || (args->n % group) != 0) return -2;
     if (args->ns < 1 || args->ns > R2D_ARWRES_MAX) return -2;
+    if (!chain && group == 128 && args->n == 3072 &&
+        (((uintptr_t)args->u & 7u) == 0) && (((uintptr_t)args->s_buf & 7u) == 0) &&
+        (!args->u2 || ((uintptr_t)args->u2 & 7u) == 0) && ((args->sld & 3) == 0)) {
+        const int f_rc = r2d_wres_write_read_had_quant_i8g_reg(
+            (const uint16_t*)args->u, (const uint16_t*)args->u2, args->wl, args->rl, args->s_buf,
+            args->r[0], args->w[0], args->q[0], args->sc[0], args->y[0],
+            ports == 2 ? args->r[1] : nullptr, ports == 2 ? args->w[1] : nullptr,
+            ports == 2 ? args->q[1] : nullptr, ports == 2 ? args->sc[1] : nullptr,
+            ports == 2 ? args->y[1] : nullptr,
+            (long)args->M, (long)args->n, args->ns, (long)args->sld, (long)args->n, (long)args->n,
+            (long)args->qld[0], (long)args->scld[0], (long)args->yld[0],
+            ports == 2 ? (long)args->qld[1] : 0L, ports == 2 ? (long)args->scld[1] : 0L,
+            ports == 2 ? (long)args->yld[1] : 0L,
+            args->wbf16, args->wst, args->rbf16, args->rst,
+            args->pbf16[0], args->rst_p[0], ports == 2 ? args->pbf16[1] : 0,
+            ports == 2 ? args->rst_p[1] : 1L, args->wf32, ports, args->mf, args->eps, args->wadd,
+            stream);
+        if (f_rc == 0) return 0;
+        if (f_rc < 0) return f_rc;
+    }
     const size_t sh_bytes = (size_t)ports * (size_t)args->n * sizeof(uint16_t);
     if (sh_bytes > 32768u) return -2;
     const int thr = (args->n > 2048) ? 512 : 256;
@@ -3504,7 +3533,7 @@ __global__ __launch_bounds__(1024) void swiglu_clamped_had_quant_i8g_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
     float* __restrict__ s, uint32_t n, uint32_t nkb, float limit,
     uint32_t gu_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;

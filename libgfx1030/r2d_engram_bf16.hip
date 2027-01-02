@@ -126,7 +126,7 @@ __device__ __forceinline__ void engram_ids_body(EngramIds p, void* __restrict__ 
 template <bool I64, class CH>
 __global__ __launch_bounds__(256) void engram_ids_kernel(EngramIds p, void* __restrict__ ids_,
                                                          int32_t* __restrict__ mask) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     engram_ids_body<I64>(p, ids_, mask);
     if (CH::on) r2d_chain_done();
 }
@@ -167,7 +167,7 @@ __device__ __forceinline__ void engram_state_body(EngramIds p) {
 
 template <class CH>
 __global__ __launch_bounds__(64) void engram_state_kernel(EngramIds p) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     engram_state_body(p);
     if (CH::on) r2d_chain_done();
 }
@@ -251,7 +251,7 @@ template <bool I64, class CH>
 __global__ __launch_bounds__(256) void engram_ids_multi_kernel(EngramIdsMulti p,
                                                                void* __restrict__ ids_,
                                                                int32_t* __restrict__ mask) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     engram_ids_multi_body<I64>(p, ids_, mask);
     if (CH::on) r2d_chain_done();
 }
@@ -321,7 +321,7 @@ template <typename WT, class CH>
 __global__ __launch_bounds__(256) void engram_norm_kernel(
     const uint16_t* __restrict__ e, const WT* __restrict__ gain, uint16_t* __restrict__ y,
     uint32_t M, uint32_t heads, uint32_t n, float eps, uint64_t ep, uint64_t yp) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     engram_norm_body<WT>(e, gain, y, M, heads, n, eps, ep, yp);
     if (CH::on) r2d_chain_done();
 }
@@ -459,7 +459,7 @@ __global__ __launch_bounds__(kEgThreads) void engram_gate_kernel(
     const WT* __restrict__ wq, const WT* __restrict__ wv,
     const WT* __restrict__ wb, uint16_t* __restrict__ h, uint32_t n, float eps,
     float inv_sqrt_n, uint64_t kp, uint64_t vp, uint64_t hp, uint32_t vec) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     engram_gate_body<HC, WT>(key, val, mask, wk, wq, wv, wb, h, n, eps, inv_sqrt_n, kp, vp, hp,
                              vec);
     if (CH::on) r2d_chain_done();
@@ -631,7 +631,7 @@ __device__ __forceinline__ void engram_gate_ihc_attn_body(EngramGateRow<WT> eg,
 template <int HC, bool POST, typename WT, class CH>
 __global__ __launch_bounds__(r2d_ihc::kThreads) void engram_gate_ihc_attn_kernel(
     EngramGateRow<WT> eg, r2d_ihc::JuncRow jr, uint32_t M) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     if (blockIdx.x < M) engram_gate_ihc_attn_body<HC, POST, WT>(eg, jr);
     if (CH::on) r2d_chain_done();
 }

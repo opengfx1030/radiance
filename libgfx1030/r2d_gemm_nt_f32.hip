@@ -34,7 +34,7 @@ __global__ void __launch_bounds__(128) gemm_nt_f32_decode_kernel(const uint16_t*
                                                                  float* __restrict__ y,
                                                                  int M, int N, int K,
                                                                  long ldx, long ldw, long ldy) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;

@@ -296,8 +296,8 @@ struct DraftHeadQ2 {
 
     int declare_gemm(RadBuilder* b, const Geom& g, int64_t max_m, int64_t hrows,
                      rad_buf x_in, rad_buf dq, rad_buf ds, rad_buf dsum, rad_buf dlog,
-                     rad_weight w_thead = 0) {
-        if (!head_bf16 && !w_thead)
+                     rad_weight w_thead = 0, bool skip_quant = false) {
+        if (!head_bf16 && !w_thead && !skip_quant)
             op_dquant = rw(b, RAD_OP(b, "quant_act_i8",
                               RAD_PARAMS(RAD_RANGE("M", 1, max_m), RAD_INT("n", g.n_embd),
                                          RAD_INT("group", W2_GROUP), RAD_STR("dtype", g.dtype)),
@@ -320,7 +320,7 @@ struct DraftHeadQ2 {
                           { dq, ds }, dlog)
             : decl_gemm_q(b, max_m, hrows, g.n_embd, W2_GROUP, head_u4 ? "w4a8_asym" : "w2a8",
                           w_dh, w_dhs, { dq, ds, dsum }, dlog);
-        return (op_dlogits && (head_bf16 || w_thead || op_dquant)) ? RAD_OK : RAD_E_INVAL;
+        return (op_dlogits && (head_bf16 || w_thead || skip_quant || op_dquant)) ? RAD_OK : RAD_E_INVAL;
     }
 
     int declare_rerank(RadBuilder* b, const Geom& g, int64_t max_m, int64_t R, int64_t n_vocab,
@@ -341,13 +341,14 @@ struct DraftHeadQ2 {
     }
 
     void step_logits(RadCtx* c, int64_t S, rad_buf x_in, rad_buf dq, rad_buf ds, rad_buf dsum,
-                     rad_buf dlog, rad_weight w_thead = 0) const {
+                     rad_buf dlog, rad_weight w_thead = 0, bool skip_quant = false) const {
         if (w_thead) {
             RAD_ISSUE_N(c, op_dlogits, S, brows(x_in, S), RAD_W(w_thead), brows(dlog, S));
         } else if (head_bf16) {
             RAD_ISSUE_N(c, op_dlogits, S, brows(x_in, S), RAD_W(w_dh), brows(dlog, S));
         } else {
-            RAD_ISSUE_N(c, op_dquant, S, brows(x_in, S), brows(dq, S), brows(ds, S), RAD_B(dsum));
+            if (!skip_quant && op_dquant)
+                RAD_ISSUE_N(c, op_dquant, S, brows(x_in, S), brows(dq, S), brows(ds, S), RAD_B(dsum));
             RAD_ISSUE_N(c, op_dlogits, S, brows(dq, S), brows(ds, S), RAD_W(w_dh), RAD_W(w_dhs),
                         brows(dlog, S), head_i8 ? RAD_NONE : RAD_B(dsum), RAD_NONE);
         }

@@ -1919,11 +1919,11 @@ static const RadConstraint cGemmNtQGatedI8h[] = {
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 static const RadConstraint cGemmNtQQuantFp8I8[] = {
-    C_LE("M", 64), C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", 32),
+    C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", 32),
     C_EQ("group", R2D_FP8_BLOCK), C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtQRelu2HadI8g[] = {
-    C_LE("M", 64), C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
+    C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"),
 };
 /* r2d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
@@ -8316,6 +8316,7 @@ extern "C" int rad_kernel_chain(int i) {
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
     static const char* const kChainedR2d[] = {
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "logit_rerank",
         /* Gemma 4's sliding-layer prologue (r2d_qk_norm_rope.hip, one kernel, r4dchain form) */
         "qk_norm_rope_neox_bf16",
         "had_quant_act_i8g", "moe_gather_bf16",

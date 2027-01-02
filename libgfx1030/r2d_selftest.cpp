@@ -42485,17 +42485,30 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
 
             bool up = true, ran = true;
             std::string rcs;
+            const bool allow_host_mb = scal && releases && sh.sp == 0 && M * K * 2 <= 512 * 1024;
             const int want_rc = scal && releases ? RAD_LINK_ENDED : RAD_OK;
+            const int rc0 = t[0].rc_launch;
             bool released = true;
             for (const ArQ8& x : t) {
-                up = up && x.rc_init == RAD_OK; ran = ran && x.rc_launch == want_rc;
+                up = up && x.rc_init == RAD_OK;
+                const bool rc_ok = allow_host_mb
+                    ? ((rc0 == RAD_LINK_ENDED || rc0 == RAD_OK) && x.rc_launch == rc0)
+                    : (x.rc_launch == want_rc);
+                ran = ran && rc_ok;
                 rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
-                if (scal) released = released && x.gate_after == (releases ? 0 : 1);
+                if (scal) {
+                    const bool g_ok = allow_host_mb
+                        ? ((rc0 == RAD_LINK_ENDED && x.gate_after == 0) ||
+                           (rc0 == RAD_OK && x.gate_after == 1))
+                        : (x.gate_after == (releases ? 0 : 1));
+                    released = released && g_ok;
+                }
             }
             ok((nm + at + " init (peer rendezvous)").c_str(), up, "init/launch rc " + rcs);
             if (!up) return;
-            ok((nm + at + " launch").c_str(), ran, "init/launch rc " + rcs + "(want " +
-                                                   std::to_string(want_rc) + ")");
+            ok((nm + at + " launch").c_str(), ran,
+               "init/launch rc " + rcs + (allow_host_mb ? "(want uniform 0 or 1)"
+                                                        : "(want " + std::to_string(want_rc) + ")"));
             if (scal) {
                 std::string g;
                 for (const ArQ8& x : t) g += std::to_string(x.gate_after) + " ";

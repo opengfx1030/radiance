@@ -478,9 +478,12 @@ struct Model {
     rad_buf sp_sdsa_iqq = 0, sp_sdsa_iqs = 0, sp_sdsa_kw = 0;
     rad_buf sdsa_iqq = 0, sdsa_iqs = 0, sdsa_kw = 0;
     ActQ    sp_act{}, sp_route{}, sp_lat{};
-    rad_op  op_rs_fast = 0, op_rs_ov = 0;
+    rad_op  op_rs_fast = 0, op_rs_ov = 0, op_embed_rs = 0, op_enter_sp = 0;
+    rad_op  op_rs_p0_fast = 0, op_rs_p1_ov = 0;
+    rad_op  op_embed_rs_p0_fast = 0, op_embed_rs_p1_ov = 0;
     rad_op  op_ag_q8_fast = 0, op_ag_q8_ov = 0;
-    rad_op  op_ag_gdp = 0, op_ag_sdsa = 0, op_ag_moe_sp = 0, op_ag_moe_sp_ov = 0, op_ag_final = 0;
+    rad_op  op_ag_gdp = 0, op_ag_gdp_ov = 0, op_ag_sdsa = 0, op_ag_sdsa_ov = 0;
+    rad_op  op_ag_moe_sp = 0, op_ag_moe_sp_ov = 0, op_ag_final = 0;
     rad_op  op_ar_sout = 0;
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
@@ -1382,6 +1385,51 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
+    const bool lane1_win = !m.cvec_on && g.world > 1 && s.n_moe > 0;
+    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
+    if (m.sp_wres_ok) {
+        m.op_embed_rs = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                         RAD_PARAMS(RAD_INT("world_size", 4),
+                                                    RAD_RANGE("numel", 256, g.max_tok * g.n_embd),
+                                                    RAD_STR("dtype", "bf16"),
+                                                    RAD_INT("exact", 1),
+                                                    RAD_INT("overlap", 0)),
+                                         RAD_NOWEIGHTS),
+                           { m.embd }, { m.sp_y });
+        m.op_embed_rs_p0_fast = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                                 RAD_PARAMS(RAD_INT("world_size", 4),
+                                                            RAD_RANGE("numel", 512, g.max_tok * g.n_embd),
+                                                            RAD_STR("dtype", "bf16"),
+                                                            RAD_INT("exact", 1),
+                                                            RAD_INT("overlap", 0),
+                                                            RAD_INT("part", 0),
+                                                            RAD_INT("n_parts", 2)),
+                                                 RAD_NOWEIGHTS),
+                                   { m.embd }, { m.sp_y });
+        m.op_embed_rs_p1_ov = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                               RAD_PARAMS(RAD_INT("world_size", 4),
+                                                          RAD_RANGE("numel", 512, g.max_tok * g.n_embd),
+                                                          RAD_STR("dtype", "bf16"),
+                                                          RAD_INT("exact", 1),
+                                                          RAD_INT("overlap", 1),
+                                                          RAD_INT("part", 1),
+                                                          RAD_INT("n_parts", 2)),
+                                               RAD_NOWEIGHTS),
+                                 { m.embd }, { m.sp_y });
+        if (m.op_embed_rs) {
+            if (s.wr.streams == 1) {
+                m.op_enter_sp = cast_op(b, g.max_tok, g.n_embd, "bf16", "bf16", m.sp_y, m.S);
+            } else {
+                m.op_enter_sp = rw(b, RAD_OP(b, "hc_enter",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                        RAD_INT("n", g.n_embd),
+                                                        RAD_INT("hc", s.wr.streams),
+                                                        RAD_STR("dtype", "bf16")),
+                                             RAD_NOWEIGHTS),
+                                   { m.sp_y }, { m.S });
+            }
+        }
+    }
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2_taps(b, meta, m));
 
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
@@ -1392,7 +1440,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool fuse_ar_wres = !m.cvec_on && WideWrite::can_fuse_ar(b, g, s.wr);
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
-    const bool lane1_win = !m.cvec_on && g.world > 1 && s.n_moe > 0;
+    trunk_sdsa_cfg.overlap_lane = lane1_win;
     /* At one rank a shortcut block's routed arm, through MoeQ, is declared between its reads and
      * its mixer, as step() issues its first half there; the mixer, its write and the ffn read are
      * declared inside the MoE's declare (`between`), before the latent norm. MoeQ declares its ops
@@ -1439,7 +1487,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, nm, g, hs_shape, hs_cfg, hs_eff_w,
                                                        nullptr, &m.headstart_exp_wire));
     }
-    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
     bool lane1_gather_sorted = false;
@@ -1655,6 +1702,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         s.n_moe ? std::initializer_list<rad_buf>{ m.y, m.moe_wire.sout }
                                 : std::initializer_list<rad_buf>{ m.y },
                         { m.sp_y });
+        m.op_rs_p0_fast = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                           RAD_PARAMS(RAD_INT("world_size", 4),
+                                                      RAD_RANGE("numel", 512, g.max_tok * E),
+                                                      RAD_STR("dtype", "bf16"),
+                                                      RAD_INT("exact", 1),
+                                                      RAD_INT("overlap", 0),
+                                                      RAD_INT("part", 0),
+                                                      RAD_INT("n_parts", 2)),
+                                           RAD_NOWEIGHTS),
+                             s.n_moe ? std::initializer_list<rad_buf>{ m.y, m.moe_wire.sout }
+                                     : std::initializer_list<rad_buf>{ m.y },
+                             { m.sp_y });
+        m.op_rs_p1_ov = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                         RAD_PARAMS(RAD_INT("world_size", 4),
+                                                    RAD_RANGE("numel", 512, g.max_tok * E),
+                                                    RAD_STR("dtype", "bf16"),
+                                                    RAD_INT("exact", 1),
+                                                    RAD_INT("overlap", 1),
+                                                    RAD_INT("part", 1),
+                                                    RAD_INT("n_parts", 2)),
+                                         RAD_NOWEIGHTS),
+                           s.n_moe ? std::initializer_list<rad_buf>{ m.y, m.moe_wire.sout }
+                                   : std::initializer_list<rad_buf>{ m.y },
+                           { m.sp_y });
         m.op_ag_q8_fast = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                            RAD_PARAMS(RAD_INT("world_size", 4),
                                                       RAD_RANGE("numel", 16, ag_hi),
@@ -1690,6 +1761,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            RAD_NOWEIGHTS),
                              { m.sp_act.q8, m.sp_act.s8, m.sp_ab },
                              { m.act.q8, m.act.s8, m.ab_all });
+            if (m.dual_lane) {
+                m.op_ag_gdp_ov = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                                  RAD_PARAMS(RAD_INT("world_size", 4),
+                                                             RAD_RANGE("numel", 16, ag_hi),
+                                                             RAD_STR("dtype", "bf16"),
+                                                             RAD_INT("n_seg", 3),
+                                                             RAD_INT("overlap", 1),
+                                                             RAD_INT("n0", E), RAD_STR("d0", "i8"),
+                                                             RAD_INT("n1", ng), RAD_STR("d1", "f32"),
+                                                             RAD_INT("n2", m.sp_ab_dim), RAD_STR("d2", "bf16")),
+                                                  RAD_NOWEIGHTS),
+                                    { m.sp_act.q8, m.sp_act.s8, m.sp_ab },
+                                    { m.act.q8, m.act.s8, m.ab_all });
+            }
         }
         if (s.n_sdsa) {
             const int64_t ih = s.idx_heads, ikw = Sdsa::kIdxDim + ih;
@@ -1707,6 +1792,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                             RAD_NOWEIGHTS),
                               { m.sp_act.q8, m.sp_act.s8, m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw },
                               { m.act.q8, m.act.s8, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw });
+            if (m.dual_lane) {
+                m.op_ag_sdsa_ov = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                                   RAD_PARAMS(RAD_INT("world_size", 4),
+                                                              RAD_RANGE("numel", 16, ag_hi),
+                                                              RAD_STR("dtype", "bf16"),
+                                                              RAD_INT("n_seg", 5),
+                                                              RAD_INT("overlap", 1),
+                                                              RAD_INT("n0", E), RAD_STR("d0", "i8"),
+                                                              RAD_INT("n1", ng), RAD_STR("d1", "f32"),
+                                                              RAD_INT("n2", ih * Sdsa::kIdxDim), RAD_STR("d2", "i8"),
+                                                              RAD_INT("n3", ih), RAD_STR("d3", "f32"),
+                                                              RAD_INT("n4", ikw), RAD_STR("d4", "bf16")),
+                                                   RAD_NOWEIGHTS),
+                                     { m.sp_act.q8, m.sp_act.s8, m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw },
+                                     { m.act.q8, m.act.s8, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw });
+            }
         }
         if (s.n_moe) {
             const int64_t lat = s.moe.latent;
@@ -1773,8 +1874,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (!lay.moe.moe.glm_router.op_project || !lay.moe.moe.glm_router.op_select ||
                      lay.moe.op_shared_ar || lay.moe.op_add || lay.moe.op_trunk_ar))
                     sp_ops_ok = false;
-                if (!lay.mix_junc.op_sp_read && !lay.mix_junc.op_sp_dual) sp_ops_ok = false;
-                if (lay.bl.ffn && !lay.ffn_junc.op_sp_read) sp_ops_ok = false;
+                if (!lay.mix_junc.op_sp_read && !lay.mix_junc.op_sp_dual && !lay.mix_junc.op_sp_wr)
+                    sp_ops_ok = false;
+                if (lay.bl.ffn && !lay.ffn_junc.op_sp_read && !lay.ffn_junc.op_sp_wr)
+                    sp_ops_ok = false;
             }
         }
         m.sp_wres_ok = sp_ops_ok;
@@ -1829,7 +1932,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
     if (m.dual_lane) {
         const rad_buf cbufs[] = {
-            m.S, m.y, m.act.x, m.act.cq(), m.act.cs(),
+            m.S, m.y, m.embd, m.act.x, m.act.cq(), m.act.cs(),
             m.moe_wire.moe.logits, m.moe_wire.moe.edn, m.moe_wire.moe.ew,
             lane1_gather_inv ? m.moe_wire.moe.inv : (rad_buf)0,
             lane1_gather_sorted ? m.moe_wire.moe.sorted : (rad_buf)0,
@@ -1946,11 +2049,15 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         m.mtp_moe.step_routed_compute(c, nullptr, L);
         rad_lane(c, 1);
         m.mtp.step_join_ar_ffn_only(c, batch, use_pruned);
+        /* step_routed_ar_norm reads only w.moe.* and writes w.ln.* (separate ArInst from
+         * step_join_ar_ffn_only: n=768 vs n=3072), so overlap it on L0 ahead of the join;
+         * step_routed_finish (writes w.branch) and step_head_combine (reads r1/x0) stay after. */
+        rad_lane(c, 0);
+        m.mtp_moe.step_routed_ar_norm(c, L);
         rad_lane_join(c, 1, 0);
         rad_lane(c, 1);
         m.mtp_moe.step_shared(c, L);
         rad_lane(c, 0);
-        m.mtp_moe.step_routed_ar_norm(c, L);
         m.mtp_moe.step_routed_finish(c, L);
         const bool combine_on_l0 = m.mtp.u2_replicated && m.mtp.op_moe_combine != 0;
         if (combine_on_l0) m.mtp.step_head_combine(c, batch);
@@ -2000,28 +2107,114 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));
     m.inject.step(c, batch, T, E);
-    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
     const int64_t sp = ((T + 31) / 32) * 8;
     const int64_t T4 = 4 * sp;
     const bool sp_on = m.sp_wres_ok && (D == 0 || m.sp_mixed_ok) && T >= 256 && T4 <= m.g.max_tok;
     const int64_t ng = E / m.trunk_g8;
-    if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
-    else       m.enter.step(c, m.embd, m.S, T);
+    bool sp_embed_half0_rs = false;
+    if (sp_on && m.op_embed_rs && m.op_enter_sp) {
+        const int64_t h0 = sp / 2;
+        if (m.dual_lane && m.op_embed_rs_p0_fast && m.op_embed_rs_p1_ov &&
+            (sp % 2) == 0 && h0 >= 64 && !m.layers.empty() &&
+            m.layers[0].bl.mixer == 'M' && m.layers[0].bl.ffn != 'E') {
+            RAD_ISSUE_N(c, m.op_embed_rs_p0_fast, T4 * E,
+                        brows(m.embd, T4), brow_slice(m.sp_y, 0, h0, E));
+            RAD_ISSUE_N(c, m.op_enter_sp, h0,
+                        brow_slice(m.sp_y, 0, h0, E),
+                        brow_slice(m.S, 0, h0, m.s.wr.streams * E));
+            sp_embed_half0_rs = true;
+        } else {
+            RAD_ISSUE_N(c, m.op_embed_rs, T4 * E, brows(m.embd, T4), brows(m.sp_y, sp));
+            RAD_ISSUE_N(c, m.op_enter_sp, sp, brows(m.sp_y, sp), brows(m.S, sp));
+        }
+    } else {
+        if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
+        if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
+        else       m.enter.step(c, m.embd, m.S, T);
+    }
     bool sout_pre_ar = false;
+    bool sp_sout_pre_rs = false;
+    bool sp_dense_half0_rs = false;
+    int64_t sp_dense_h0 = 0, sp_dense_h1 = 0;
     for (size_t bi = 0; bi < m.layers.size(); ++bi) {
         const Layer& l = m.layers[bi];
         if (sp_on) {
-            if (l.mix_junc.w) {
-                RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(l.mix_junc.w->u, T4),
-                            brows(m.sp_y, sp));
-            }
-            l.mix_junc.step_sp_local(c, m.sp_y, m.g.rank, sp, m.sp_act, m.sp_route);
             const bool sp_moe_ov = l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw &&
                                    l.moe.can_overlap() && m.op_ag_moe_sp_ov != 0;
-            auto issue_sp_moe_route_ag = [&](rad_op op_ag) {
+            const int64_t h0_sp = sp / 2;
+            const int64_t h1_sp = sp - h0_sp;
+            bool mix_h0_done = false;
+            int64_t gdp_ab_done_rows = 0;
+            int64_t gdp_own_h0_done = 0;
+
+            if (bi == 0 && sp_embed_half0_rs) {
+                /* Half 0 of m.S is already populated by op_enter_sp; overlap Half 1 embed RS
+                 * with layer 0's Half 0 mix_junc + gdp_ab + local gdp_in! */
+                const int64_t own_r0 = (int64_t)m.g.rank * sp;
+                const int64_t own_h0 = std::min<int64_t>(h0_sp, std::max<int64_t>(0, T - own_r0));
+                rad_lane_join(c, 0, 1);
+                rad_lane(c, 1);
+                RAD_ISSUE_N(c, m.op_embed_rs_p1_ov, T4 * E,
+                            brows(m.embd, T4), brow_slice(m.sp_y, h0_sp, h1_sp, E));
+                rad_lane(c, 0);
+                l.mix_junc.step_sp_local_slice(c, m.sp_y, 0, h0_sp, E, m.s.wr.streams, m.sp_act);
+                l.gdp.step_ab_sp_slice(c, m.sp_act.x, m.sp_ab, 0, h0_sp);
+                if (own_h0 > 0 && l.gdp.in.i8 && !l.gdp.in.op_q) {
+                    l.gdp.step_in_slice(c, m.sp_act, sp, 0, own_h0, own_r0);
+                    gdp_own_h0_done = own_h0;
+                }
+                rad_lane_join(c, 1, 0);
+                RAD_ISSUE_N(c, m.op_enter_sp, h1_sp,
+                            brow_slice(m.sp_y, h0_sp, h1_sp, E),
+                            brow_slice(m.S, h0_sp, h1_sp, m.s.wr.streams * E));
+                l.mix_junc.step_sp_local_slice(c, m.sp_y, h0_sp, h1_sp, E, m.s.wr.streams, m.sp_act);
+                mix_h0_done = true;
+                gdp_ab_done_rows = h0_sp;
+                sp_embed_half0_rs = false;
+            } else if (l.mix_junc.w && !sp_sout_pre_rs && sp_dense_half0_rs &&
+                       m.dual_lane && sp_dense_h0 > 0 && sp_dense_h1 > 0 &&
+                       l.bl.mixer == 'M' && l.bl.ffn != 'E' &&
+                       !l.mix_junc.w->u2 && !l.mix_junc.r[1]) {
+                /* AD -> G./M-: Half 0 of sp_y is already reduced; overlap Half 1 RS with Half 0
+                 * mix_junc + gdp_ab + local gdp_in! */
+                const int64_t own_r0 = (int64_t)m.g.rank * sp;
+                const int64_t own_h0 = std::min<int64_t>(sp_dense_h0, std::max<int64_t>(0, T - own_r0));
+                rad_lane_join(c, 0, 1);
+                rad_lane(c, 1);
+                RAD_ISSUE_N(c, m.op_rs_ov, 4 * sp_dense_h1 * E,
+                            brow_slice(l.mix_junc.w->u, 4 * sp_dense_h0, 4 * sp_dense_h1, E),
+                            brow_slice(m.sp_y, sp_dense_h0, sp_dense_h1, E));
+                rad_lane(c, 0);
+                l.mix_junc.step_sp_local_slice(c, m.sp_y, 0, sp_dense_h0, E, m.s.wr.streams, m.sp_act);
+                l.gdp.step_ab_sp_slice(c, m.sp_act.x, m.sp_ab, 0, sp_dense_h0);
+                if (own_h0 > 0 && l.gdp.in.i8 && !l.gdp.in.op_q) {
+                    l.gdp.step_in_slice(c, m.sp_act, sp, 0, own_h0, own_r0);
+                    gdp_own_h0_done = own_h0;
+                }
+                rad_lane_join(c, 1, 0);
+                l.mix_junc.step_sp_local_slice(c, m.sp_y, sp_dense_h0, sp_dense_h1, E, m.s.wr.streams, m.sp_act);
+                mix_h0_done = true;
+                gdp_ab_done_rows = sp_dense_h0;
+            } else if (l.mix_junc.w && !sp_sout_pre_rs) {
+                if (sp_dense_half0_rs) {
+                    RAD_ISSUE_N(c, m.op_rs_fast, 4 * sp_dense_h1 * E,
+                                brow_slice(l.mix_junc.w->u, 4 * sp_dense_h0, 4 * sp_dense_h1, E),
+                                brow_slice(m.sp_y, sp_dense_h0, sp_dense_h1, E));
+                } else {
+                    RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(l.mix_junc.w->u, T4),
+                                brows(m.sp_y, sp));
+                }
+            }
+            sp_sout_pre_rs = false;
+            sp_dense_half0_rs = false;
+            if (!mix_h0_done)
+                l.mix_junc.step_sp_local(c, m.sp_y, m.g.rank, sp, m.sp_act, m.sp_route);
+            auto issue_sp_moe_route = [&]() {
                 l.moe.step_sp_route_and_latent(c, m.sp_route, m.sp_lat, m.sp_ids, m.sp_ew, sp);
+            };
+            auto issue_sp_moe_ag = [&](rad_op op_ag) {
                 const int64_t lat = m.s.moe.latent;
                 const int64_t ng_lat = lat / RAD_MX_GROUP;
                 const int64_t tk = m.s.moe.top_k;
@@ -2032,43 +2225,116 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             brows(m.sp_ids, sp), brows(m.moe_wire.moe.ids, T4),
                             brows(m.sp_ew, sp), brows(m.moe_wire.moe.ew, T4));
             };
+            auto issue_sp_moe_route_ag = [&](rad_op op_ag) {
+                issue_sp_moe_route();
+                issue_sp_moe_ag(op_ag);
+            };
             if (l.bl.mixer == 'M') {
-                l.gdp.step_ab_sp(c, m.sp_act.x, m.sp_ab, sp);
                 const int64_t tot_bf16 = (sp * (E + ng * 4 + m.sp_ab_dim * 2) + 1) / 2;
-                RAD_ISSUE_N(c, m.op_ag_gdp, tot_bf16,
-                            brows(m.sp_act.q8, sp), brows(m.act.q8, T4),
-                            brows(m.sp_act.s8, sp), brows(m.act.s8, T4),
-                            brows(m.sp_ab, sp), brows(m.ab_all, T4));
-                if (sp_moe_ov) {
+                auto issue_gdp_ag = [&](rad_op op_ag) {
+                    if (gdp_ab_done_rows > 0)
+                        l.gdp.step_ab_sp_slice(c, m.sp_act.x, m.sp_ab, gdp_ab_done_rows,
+                                               sp - gdp_ab_done_rows);
+                    else
+                        l.gdp.step_ab_sp(c, m.sp_act.x, m.sp_ab, sp);
+                    RAD_ISSUE_N(c, op_ag, tot_bf16,
+                                brows(m.sp_act.q8, sp), brows(m.act.q8, T4),
+                                brows(m.sp_act.s8, sp), brows(m.act.s8, T4),
+                                brows(m.sp_ab, sp), brows(m.ab_all, T4));
+                };
+                if (sp_moe_ov && m.op_ag_gdp_ov) {
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    issue_gdp_ag(m.op_ag_gdp_ov);
+                    rad_lane(c, 0);
+                    issue_sp_moe_route();
+                    rad_lane_join(c, 1, 0);
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    issue_sp_moe_ag(m.op_ag_moe_sp_ov);
+                    rad_lane(c, 0);
+                    if (gdp_own_h0_done > 0) {
+                        const int64_t own_r0 = (int64_t)m.g.rank * sp;
+                        if (own_r0 > 0) l.gdp.step_in_slice(c, m.act, T, 0, std::min(own_r0, T), 0);
+                        const int64_t rem_r0 = own_r0 + gdp_own_h0_done;
+                        if (rem_r0 < T) l.gdp.step_in_slice(c, m.act, T, rem_r0, T - rem_r0, rem_r0);
+                        l.gdp.step(c, batch, /*ab_done=*/true, /*in_done=*/true);
+                    } else {
+                        l.gdp.step(c, batch, /*ab_done=*/true);
+                    }
+                    rad_lane_join(c, 1, 0);
+                } else if (sp_moe_ov) {
+                    issue_gdp_ag(m.op_ag_gdp);
                     rad_lane_join(c, 0, 1);
                     rad_lane(c, 1);
                     issue_sp_moe_route_ag(m.op_ag_moe_sp_ov);
                     rad_lane(c, 0);
                     l.gdp.step(c, batch, /*ab_done=*/true);
                     rad_lane_join(c, 1, 0);
+                } else if (m.dual_lane && m.op_ag_gdp_ov && l.gdp.in.i8 && !l.gdp.in.op_q) {
+                    const int64_t own_r0 = (int64_t)m.g.rank * sp;
+                    const int64_t own_n = std::min<int64_t>(sp, std::max<int64_t>(0, T - own_r0));
+                    const int64_t rem_loc = own_n - gdp_own_h0_done;
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    issue_gdp_ag(m.op_ag_gdp_ov);
+                    rad_lane(c, 0);
+                    if (rem_loc > 0)
+                        l.gdp.step_in_slice(c, m.sp_act, sp, gdp_own_h0_done, rem_loc,
+                                            own_r0 + gdp_own_h0_done);
+                    rad_lane_join(c, 1, 0);
+                    if (own_r0 > 0) l.gdp.step_in_slice(c, m.act, T, 0, std::min(own_r0, T), 0);
+                    if (own_r0 + own_n < T)
+                        l.gdp.step_in_slice(c, m.act, T, own_r0 + own_n, T - (own_r0 + own_n),
+                                            own_r0 + own_n);
+                    l.gdp.step(c, batch, /*ab_done=*/true, /*in_done=*/true);
                 } else {
+                    issue_gdp_ag(m.op_ag_gdp);
                     l.gdp.step(c, batch, /*ab_done=*/true);
                 }
             } else {
-                l.sdsa.step_idx_sp(c, m.sp_act, m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, sp);
                 const int64_t ih = m.s.idx_heads, ikw = Sdsa::kIdxDim + ih;
                 const int64_t tot_bf16 =
                     (sp * (E + ng * 4 + ih * Sdsa::kIdxDim + ih * 4 + ikw * 2) + 1) / 2;
-                RAD_ISSUE_N(c, m.op_ag_sdsa, tot_bf16,
-                            brows(m.sp_act.q8, sp), brows(m.act.q8, T4),
-                            brows(m.sp_act.s8, sp), brows(m.act.s8, T4),
-                            brows(m.sp_sdsa_iqq, sp * ih), brows(m.sdsa_iqq, T4 * ih),
-                            brows(m.sp_sdsa_iqs, sp * ih), brows(m.sdsa_iqs, T4 * ih),
-                            brows(m.sp_sdsa_kw, sp), brows(m.sdsa_kw, T4));
-                if (sp_moe_ov) {
+                auto issue_sdsa_ag = [&](rad_op op_ag) {
+                    l.sdsa.step_idx_sp(c, m.sp_act, m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, sp);
+                    RAD_ISSUE_N(c, op_ag, tot_bf16,
+                                brows(m.sp_act.q8, sp), brows(m.act.q8, T4),
+                                brows(m.sp_act.s8, sp), brows(m.act.s8, T4),
+                                brows(m.sp_sdsa_iqq, sp * ih), brows(m.sdsa_iqq, T4 * ih),
+                                brows(m.sp_sdsa_iqs, sp * ih), brows(m.sdsa_iqs, T4 * ih),
+                                brows(m.sp_sdsa_kw, sp), brows(m.sdsa_kw, T4));
+                };
+                if (sp_moe_ov && m.op_ag_sdsa_ov) {
                     rad_lane_join(c, 0, 1);
                     rad_lane(c, 1);
-                    issue_sp_moe_route_ag(m.op_ag_moe_sp_ov);
+                    issue_sdsa_ag(m.op_ag_sdsa_ov);
                     rad_lane(c, 0);
-                    l.sdsa.step(c, batch, /*idx_done=*/true);
+                    issue_sp_moe_route();
                     rad_lane_join(c, 1, 0);
+                    if (l.sdsa.step_pre_attn(c, batch, /*idx_done=*/true, /*lane1_ag=*/true)) {
+                        rad_lane_join(c, 0, 1);
+                        rad_lane(c, 1);
+                        issue_sp_moe_ag(m.op_ag_moe_sp_ov);
+                        rad_lane(c, 0);
+                        l.sdsa.step_attn_wo(c, batch);
+                        rad_lane_join(c, 1, 0);
+                    }
+                } else if (sp_moe_ov) {
+                    issue_sdsa_ag(m.op_ag_sdsa);
+                    if (l.sdsa.step_pre_attn(c, batch, /*idx_done=*/true, /*lane1_ag=*/true)) {
+                        rad_lane_join(c, 0, 1);
+                        rad_lane(c, 1);
+                        issue_sp_moe_route_ag(m.op_ag_moe_sp_ov);
+                        rad_lane(c, 0);
+                        l.sdsa.step_attn_wo(c, batch);
+                        rad_lane_join(c, 1, 0);
+                    }
                 } else {
-                    l.sdsa.step(c, batch, /*idx_done=*/true);
+                    issue_sdsa_ag(m.op_ag_sdsa);
+                    if (l.sdsa.step_pre_attn(c, batch, /*idx_done=*/true, /*lane1_ag=*/m.dual_lane)) {
+                        l.sdsa.step_attn_wo(c, batch);
+                    }
                 }
             }
             if (!l.bl.ffn) continue;
@@ -2084,6 +2350,64 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             brows(m.sp_act.s8, sp), brows(m.act.s8, T4));
             };
             if (l.bl.ffn == '-') {
+                const int64_t h0 = ((sp % 2) == 0) ? (sp / 2) : ((sp / 2) & ~7LL);
+                const int64_t h1 = sp - h0;
+                const bool rs_exact_half = (h0 == h1) && (sp % 2) == 0 &&
+                                           m.op_rs_p0_fast && m.op_rs_p1_ov;
+                if (m.dual_lane && !l.dense.op_ar && h0 >= 64 && h1 >= 64 &&
+                    l.ffn_junc.w && !l.ffn_junc.w->u2 && !l.ffn_junc.r[1]) {
+                    const int64_t tot0 = (h0 * (E + ng * 4) + 1) / 2;
+                    const int64_t tot1 = (h1 * (E + ng * 4) + 1) / 2;
+                    ActQ sp_ffn_act = m.sp_act;
+                    sp_ffn_act.x = 0;
+                    if (rs_exact_half) {
+                        RAD_ISSUE_N(c, m.op_rs_p0_fast, T4 * E,
+                                    brows(l.ffn_junc.w->u, T4), brow_slice(m.sp_y, 0, h0, E));
+                    } else {
+                        RAD_ISSUE_N(c, m.op_rs_fast, T4 * E,
+                                    brows(l.ffn_junc.w->u, T4), brows(m.sp_y, sp));
+                    }
+                    l.ffn_junc.step_sp_local_slice(c, m.sp_y, 0, h0, E, m.s.wr.streams, sp_ffn_act);
+                    RAD_ISSUE_N(c, m.op_ag_q8_fast, tot0,
+                                brow_slice(m.sp_act.q8, 0, h0, E),
+                                brow_slice(m.act.q8, 0, 4 * h0, E),
+                                brow_slice(m.sp_act.s8, 0, h0, ng),
+                                brow_slice(m.act.s8, 0, 4 * h0, ng));
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    if (rs_exact_half) {
+                        RAD_ISSUE_N(c, m.op_rs_p1_ov, T4 * E,
+                                    brows(l.ffn_junc.w->u, T4), brow_slice(m.sp_y, h0, h1, E));
+                    }
+                    l.ffn_junc.step_sp_local_slice(c, m.sp_y, h0, h1, E, m.s.wr.streams, sp_ffn_act);
+                    RAD_ISSUE_N(c, m.op_ag_q8_ov, tot1,
+                                brow_slice(m.sp_act.q8, h0, h1, E),
+                                brow_slice(m.act.q8, 4 * h0, 4 * h1, E),
+                                brow_slice(m.sp_act.s8, h0, h1, ng),
+                                brow_slice(m.act.s8, 4 * h0, 4 * h1, ng));
+                    rad_lane(c, 0);
+                    l.dense.step_slice(c, T4, 0, 4 * h0);
+                    rad_lane_join(c, 1, 0);
+                    const WideWrite* nxt_w = (bi + 1 < m.layers.size())
+                                                 ? m.layers[bi + 1].mix_junc.w
+                                                 : m.tail_write;
+                    if (nxt_w && nxt_w->u == l.dense.w.out && !nxt_w->u2) {
+                        rad_lane_join(c, 0, 1);
+                        rad_lane(c, 1);
+                        RAD_ISSUE_N(c, m.op_rs_ov, 4 * h0 * E,
+                                    brow_slice(l.dense.w.out, 0, 4 * h0, E),
+                                    brow_slice(m.sp_y, 0, h0, E));
+                        rad_lane(c, 0);
+                        l.dense.step_slice(c, T4, 4 * h0, 4 * h1);
+                        rad_lane_join(c, 1, 0);
+                        sp_dense_half0_rs = true;
+                        sp_dense_h0 = h0;
+                        sp_dense_h1 = h1;
+                    } else {
+                        l.dense.step_slice(c, T4, 4 * h0, 4 * h1);
+                    }
+                    continue;
+                }
                 issue_sp_ffn_junc(false);
                 l.dense.step(c, batch);
                 continue;
@@ -2102,7 +2426,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 rad_lane(c, 0);
                 l.moe.step_shared(c, T);
                 rad_lane_join(c, 1, 0);
-                l.moe.step_routed_finish(c, T);
+                const WideWrite* nxt_w = (bi + 1 < m.layers.size())
+                                             ? m.layers[bi + 1].mix_junc.w
+                                             : m.tail_write;
+                const bool can_pre_rs =
+                    nxt_w && nxt_w->u2_replicated && nxt_w->u == m.moe_wire.sout;
+                if (can_pre_rs) {
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    RAD_ISSUE_N(c, m.op_rs_ov, T4 * E, brows(m.moe_wire.sout, T4),
+                                brows(m.sp_y, sp));
+                    rad_lane(c, 0);
+                    l.moe.step_routed_finish(c, T);
+                    rad_lane_join(c, 1, 0);
+                    sp_sout_pre_rs = true;
+                } else {
+                    l.moe.step_routed_finish(c, T);
+                }
             } else {
                 issue_sp_ffn_junc(false);
                 l.moe.step_routed_sp_experts(c, T);
@@ -2194,7 +2534,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     if (sp_on) {
         if (m.tail_write) {
-            RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(m.tail_write->u, T4), brows(m.sp_y, sp));
+            if (!sp_sout_pre_rs) {
+                if (sp_dense_half0_rs) {
+                    RAD_ISSUE_N(c, m.op_rs_fast, 4 * sp_dense_h1 * E,
+                                brow_slice(m.tail_write->u, 4 * sp_dense_h0, 4 * sp_dense_h1, E),
+                                brow_slice(m.sp_y, sp_dense_h0, sp_dense_h1, E));
+                } else {
+                    RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(m.tail_write->u, T4), brows(m.sp_y, sp));
+                }
+            }
             m.tail_write->step_sp(c, m.sp_y, m.g.rank, sp);
         }
         m.readout.step_to(c, sp, m.sp_act.x);

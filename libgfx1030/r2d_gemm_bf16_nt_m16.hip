@@ -105,7 +105,7 @@ __global__ __launch_bounds__(1024)
 void r2d_gemm_bf16_nt_m16_kernel(
         const __hip_bfloat16* __restrict__ A, const __hip_bfloat16* __restrict__ W,
         __hip_bfloat16* __restrict__ C, int K, int N, int WV, int SK, int LDA, int LDC) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     r2d_gemm_bf16_nt_m16_kernel_body<MT, TEMPORAL>(A, W, C, K, N, WV, SK, LDA, LDC);
     if (CH::on) r2d_chain_done();
 }

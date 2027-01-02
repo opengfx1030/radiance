@@ -245,8 +245,9 @@ int64_t ref_ar_reduce_scatter_scratch(const RadArgs* a) {
     const int64_t ws = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
     if (ws <= 1) return 0;
     const int64_t nel = p_int(a, "numel", a->n_t > 0 ? numel(&a->t[0]) : 0);
-    if (nel <= 0) return 0;
-    return (nel / ws) * (int64_t)sizeof(float);
+    const int64_t n_parts = p_int(a, "n_parts", 1);
+    if (nel <= 0 || n_parts < 1) return 0;
+    return (nel / (ws * n_parts)) * (int64_t)sizeof(float);
 }
 
 int ref_ar_reduce_scatter(const RadArgs* a, RadStream) {
@@ -259,7 +260,11 @@ int ref_ar_reduce_scatter(const RadArgs* a, RadStream) {
     const int64_t col_off   = p_int(a, "col_off", 0);
     const int64_t col_n     = p_int(a, "col_n", 0);
     const int64_t row_pitch = p_int(a, "row_pitch", 0);
+    const int64_t part      = p_int(a, "part", 0);
+    const int64_t n_parts   = p_int(a, "n_parts", 1);
     const bool stripped = (col_off != 0 || col_n != 0 || row_pitch != 0);
+    if (n_parts < 1 || part < 0 || part >= n_parts) return RAD_E_SHAPE;
+    if (stripped && n_parts > 1) return RAD_E_SHAPE;
     int64_t srows = 0;
     if (stripped) {
         if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
@@ -269,7 +274,10 @@ int ref_ar_reduce_scatter(const RadArgs* a, RadStream) {
         srows = (nel / row_pitch) / world;
     }
     const int64_t shard = nel / world;
-    if (numel(y) < shard) return RAD_E_SHAPE;
+    if ((shard % n_parts) != 0) return RAD_E_SHAPE;
+    const int64_t out_n = shard / n_parts;
+    const int64_t part_off = part * out_n;
+    if (numel(y) < out_n) return RAD_E_SHAPE;
     if (y->dtype != x->dtype) return RAD_E_DTYPE;
 
     if (world <= 1) {
@@ -280,13 +288,13 @@ int ref_ar_reduce_scatter(const RadArgs* a, RadStream) {
                     stt(y, offlin(y, idx), ldt(x, offlin(x, idx)));
                 }
         } else {
-            for (int64_t i = 0; i < shard; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
+            for (int64_t i = 0; i < out_n; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, part_off + i)));
         }
         return RAD_OK;
     }
     RAD_REF_TRY(publish(a->rank, world, x, nel));
     Group& g = group(world);
-    float* acc = staging(a, shard);
+    float* acc = staging(a, out_n);
     if (stripped) {
         for (int64_t r_loc = 0; r_loc < srows; ++r_loc) {
             for (int64_t c = col_off; c < col_off + col_n; ++c) {
@@ -304,14 +312,14 @@ int ref_ar_reduce_scatter(const RadArgs* a, RadStream) {
                 stt(y, offlin(y, dst), acc[dst]);
             }
     } else {
-        const int64_t base = (int64_t)a->rank * shard;
-        for (int64_t i = 0; i < shard; ++i) {
+        const int64_t base = (int64_t)a->rank * shard + part_off;
+        for (int64_t i = 0; i < out_n; ++i) {
             float s = 0.0f;
             for (int r = 0; r < world; ++r) s += ld_dt(g.dt[r], g.slot[r], base + i);
             acc[i] = s;
         }
         if (!barrier(g)) return RAD_E_DEVICE;
-        for (int64_t i = 0; i < shard; ++i) stt(y, offlin(y, i), acc[i]);
+        for (int64_t i = 0; i < out_n; ++i) stt(y, offlin(y, i), acc[i]);
     }
     return RAD_OK;
 }

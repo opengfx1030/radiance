@@ -1128,17 +1128,23 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
                                          long slot_stride16, long inp, long out, long n_elem,
                                          long rank, long stream, long nblocks,
                                          long gate, long gate_ctr,
-                                         long col_off, long col_n, long row_pitch) {
+                                         long col_off, long col_n, long row_pitch,
+                                         long part, long n_parts) {
   (void)gate_ctr;
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("coded_u4 coarse rs: rank out of range");
-  if (n_elem % (r2d_coded4::kGroup * WS) != 0)
-    throw std::runtime_error("coded_u4 coarse rs: n_elem must be multiple of 256");
+  if (n_parts < 1 || part < 0 || part >= n_parts)
+    throw std::runtime_error("coded_u4 coarse rs: bad part/n_parts");
+  if (n_elem % (r2d_coded4::kGroup * WS * n_parts) != 0)
+    throw std::runtime_error("coded_u4 coarse rs: n_elem must be multiple of 256*n_parts");
   const bool stripped = (col_off != 0 || col_n != 0 || row_pitch != 0);
+  if (stripped && n_parts > 1)
+    throw std::runtime_error("coded_u4 coarse rs: part/n_parts incompatible with col strip");
   int row_g = 0, pitch_g = 0, off_g = 0;
   long active_elem = n_elem;
+  long full_shard_i4 = 0, part_off_i4 = 0;
   if (stripped) {
     if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
         col_n > row_pitch || col_off > row_pitch - col_n ||
@@ -1151,6 +1157,12 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
     row_g   = (int)(col_n / r2d_coded4::kGroup);
     pitch_g = (int)(row_pitch / r2d_coded4::kGroup);
     off_g   = (int)(col_off / r2d_coded4::kGroup);
+  } else if (n_parts > 1) {
+    const long shard = n_elem / WS;
+    const long sub_shard = shard / n_parts;
+    active_elem = sub_shard * WS;
+    full_shard_i4 = shard / r2d_coded4::kEpl;
+    part_off_i4   = (part * sub_shard) / r2d_coded4::kEpl;
   }
   const long n_groups = active_elem / r2d_coded4::kGroup;
   if (n_groups < WS) throw std::runtime_error("coded_u4 coarse rs: empty message");
@@ -1225,7 +1237,8 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
   }
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
-      base_off, shad_off, (int)rank, row_g, pitch_g, off_g, row_mul, row_sh);
+      base_off, shad_off, (int)rank, row_g, pitch_g, off_g, row_mul, row_sh, nullptr,
+      full_shard_i4, part_off_i4);
   chk_launch("push1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
@@ -1239,7 +1252,7 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
   r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb_local, 512, 0, st>>>(
       (const int4*)inp, (const char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank,
-      row_g, pitch_g, off_g, row_mul, row_sh);
+      row_g, pitch_g, off_g, row_mul, row_sh, full_shard_i4, part_off_i4);
   chk_launch("reduce_local");
 }
 

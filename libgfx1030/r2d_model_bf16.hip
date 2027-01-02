@@ -77,13 +77,47 @@ __device__ __forceinline__ void embed_lookup_body(
     const uint32_t m = blockIdx.x;
     const int32_t id = tok[m] - vocab_off;
     uint16_t* __restrict__ dst = x + (size_t)m * x_ld;
+    const bool dst_vec = ((n_embd | x_ld) & 7u) == 0u && (((uintptr_t)x & 15u) == 0u);
     if (id < 0 || id >= n_vocab) {
-        for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = 0;
+        if (dst_vec) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            uint4* __restrict__ dst4 = (uint4*)dst;
+            const uint32_t n8 = n_embd >> 3;
+            for (uint32_t i = threadIdx.x; i < n8; i += kThreads) dst4[i] = z;
+        } else {
+            for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = 0;
+        }
         return;
     }
     const uint16_t* __restrict__ src = wte + (size_t)id * n_embd;
+    const bool vec = dst_vec && (((uintptr_t)wte & 15u) == 0u);
     if (mult == 1.0f) {
-        for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = src[i];
+        if (vec) {
+            const uint4* __restrict__ src4 = (const uint4*)src;
+            uint4* __restrict__ dst4 = (uint4*)dst;
+            const uint32_t n8 = n_embd >> 3;
+            for (uint32_t i = threadIdx.x; i < n8; i += kThreads) dst4[i] = src4[i];
+        } else {
+            for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = src[i];
+        }
+        return;
+    }
+    if (vec) {
+        const uint4* __restrict__ src4 = (const uint4*)src;
+        uint4* __restrict__ dst4 = (uint4*)dst;
+        const uint32_t n8 = n_embd >> 3;
+        for (uint32_t i = threadIdx.x; i < n8; i += kThreads) {
+            const uint4 s = src4[i];
+            const uint32_t sw[4] = { s.x, s.y, s.z, s.w };
+            uint32_t dw[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint16_t r0 = f32_to_bf16(bf16_to_f32((uint16_t)sw[e]) * mult);
+                const uint16_t r1 = f32_to_bf16(bf16_to_f32((uint16_t)(sw[e] >> 16)) * mult);
+                dw[e] = (uint32_t)r0 | ((uint32_t)r1 << 16);
+            }
+            dst4[i] = make_uint4(dw[0], dw[1], dw[2], dw[3]);
+        }
         return;
     }
     for (uint32_t i = threadIdx.x; i < n_embd; i += kThreads) dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * mult);
@@ -96,7 +130,7 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_kernel(R2D_EL_PARAMS) {
     embed_lookup_body(tok, wte, x, n_embd, n_vocab, vocab_off, x_ld, mult);
 }
 __global__ __launch_bounds__(kThreads) void r2d_r4dchain_embed_lookup(R2D_EL_PARAMS) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     embed_lookup_body(tok, wte, x, n_embd, n_vocab, vocab_off, x_ld, mult);
     r2d_chain_done();
 }
@@ -169,11 +203,26 @@ __device__ __forceinline__ void gather_rows_body(
     const uint32_t m = blockIdx.x;
     const int32_t r = idx[m];
     uint16_t* __restrict__ dst = y + (size_t)m * y_ld;
+    const bool dst_vec = ((n | y_ld) & 7u) == 0u && (((uintptr_t)y & 15u) == 0u);
     if (r < 0 || r >= src_rows) {
-        for (uint32_t i = threadIdx.x; i < n; i += kThreads) dst[i] = 0;
+        if (dst_vec) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            uint4* __restrict__ dst4 = (uint4*)dst;
+            const uint32_t n8 = n >> 3;
+            for (uint32_t i = threadIdx.x; i < n8; i += kThreads) dst4[i] = z;
+        } else {
+            for (uint32_t i = threadIdx.x; i < n; i += kThreads) dst[i] = 0;
+        }
         return;
     }
     const uint16_t* __restrict__ src = x + (size_t)r * x_ld;
+    if (dst_vec && (x_ld & 7u) == 0u && (((uintptr_t)x & 15u) == 0u)) {
+        const uint4* __restrict__ src4 = (const uint4*)src;
+        uint4* __restrict__ dst4 = (uint4*)dst;
+        const uint32_t n8 = n >> 3;
+        for (uint32_t i = threadIdx.x; i < n8; i += kThreads) dst4[i] = src4[i];
+        return;
+    }
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) dst[i] = src[i];
 }
 #define R2D_GR_PARAMS const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,           \
@@ -182,7 +231,7 @@ __global__ __launch_bounds__(kThreads) void gather_rows_kernel(R2D_GR_PARAMS) {
     gather_rows_body(x, idx, y, n, src_rows, x_ld, y_ld);
 }
 __global__ __launch_bounds__(kThreads) void r2d_r4dchain_gather_rows(R2D_GR_PARAMS) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     gather_rows_body(x, idx, y, n, src_rows, x_ld, y_ld);
     r2d_chain_done();
 }
@@ -399,6 +448,36 @@ __device__ __forceinline__ void binary_kernel_body(
     const uint16_t* __restrict__ ar = a + (size_t)m * a_ld;
     const uint16_t* __restrict__ br = b + (size_t)m * b_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    if (b_step == 1u && ((n | a_ld | b_ld | y_ld) & 7u) == 0u &&
+        (((uintptr_t)a | (uintptr_t)b | (uintptr_t)y) & 15u) == 0u) {
+        const uint4* __restrict__ a4 = (const uint4*)ar;
+        const uint4* __restrict__ b4 = (const uint4*)br;
+        uint4* __restrict__ y4 = (uint4*)yr;
+        const uint32_t n8 = n >> 3;
+        for (uint32_t i = threadIdx.x; i < n8; i += kThreads) {
+            const uint4 av = a4[i];
+            const uint4 bv = b4[i];
+            const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+            const uint32_t bw[4] = { bv.x, bv.y, bv.z, bv.w };
+            uint32_t yw[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float u0 = bf16_to_f32((uint16_t)aw[e]);
+                const float v0 = bf16_to_f32((uint16_t)bw[e]);
+                const float u1 = bf16_to_f32((uint16_t)(aw[e] >> 16));
+                const float v1 = bf16_to_f32((uint16_t)(bw[e] >> 16));
+                float r0 = mul ? u0 * v0 : u0 + v0;
+                float r1 = mul ? u1 * v1 : u1 + v1;
+                if (div != 1.0f) {
+                    r0 = bf16_to_f32(f32_to_bf16(r0)) / div;
+                    r1 = bf16_to_f32(f32_to_bf16(r1)) / div;
+                }
+                yw[e] = (uint32_t)f32_to_bf16(r0) | ((uint32_t)f32_to_bf16(r1) << 16);
+            }
+            y4[i] = make_uint4(yw[0], yw[1], yw[2], yw[3]);
+        }
+        return;
+    }
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
         const float u = bf16_to_f32(ar[i]), v = bf16_to_f32(br[i * b_step]);
         float r = mul ? u * v : u + v;
@@ -414,7 +493,7 @@ void binary_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, uint16_t* __restrict__ y,
     uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step,
     float div) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     binary_kernel_body(a, b, y, n, a_ld, b_ld, y_ld, mul, b_step, div);
     if (CH::on) r2d_chain_done();
 }

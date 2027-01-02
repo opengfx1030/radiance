@@ -113,6 +113,8 @@ struct Sdsa {
          * BF16 MTP sibling on 16-token pages while a compressed trunk group streams at 1-token
          * pages. */
         bool stream_ok = true;
+        /* Declare overlap=1 packed all-gather for row-sharded select staging on dual-lane TP4. */
+        bool overlap_lane = false;
     };
 
     /* Scratch shared by the eight layers (declare_wire once, then each layer's declare). */
@@ -160,7 +162,7 @@ struct Sdsa {
     rad_weight w_qn_w = 0, w_qn_b = 0, w_kn_w = 0, w_kn_b = 0;
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
-    rad_op op_ag_slots = 0, op_ag_len = 0, op_ag_pack = 0;
+    rad_op op_ag_slots = 0, op_ag_len = 0, op_ag_pack = 0, op_ag_pack_ov = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
     rad_op op_cu_fill_step[3] = { 0, 0, 0 }; /* -64, -128, -256 */
     rad_op op_cu_fill_base[kMaxBaseShift] = {}; /* -(k+1)*256 */
@@ -542,7 +544,7 @@ struct Sdsa {
         }
         row_shard = g.world == 4 && T >= 256 &&
                     w.slots_part && w.length_part && rad_op_declared(b, "all_gather") != 0;
-        op_ag_slots = op_ag_len = op_ag_pack = 0;
+        op_ag_slots = op_ag_len = op_ag_pack = op_ag_pack_ov = 0;
         if (row_shard) {
             /* Copy opaque i32 slot/length words over the exact f32 all_gather transport. */
             op_ag_slots = rw(b, RAD_OP(b, "all_gather",
@@ -569,6 +571,19 @@ struct Sdsa {
                                               RAD_INT("n1", 1), RAD_STR("d1", "i32")),
                                    nullptr, 0),
                                 { w.slots_part, w.length_part }, { w.slots, w.length });
+                if (cfg.overlap_lane) {
+                    op_ag_pack_ov = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                       RAD_PARAMS(RAD_INT("world_size", 4),
+                                                  RAD_RANGE("numel", 4 * (kTopk + 1) * 2,
+                                                            kAgQ * (kTopk + 1) * 2),
+                                                  RAD_STR("dtype", "bf16"),
+                                                  RAD_INT("n_seg", 2),
+                                                  RAD_INT("overlap", 1),
+                                                  RAD_INT("n0", kTopk), RAD_STR("d0", "i32"),
+                                                  RAD_INT("n1", 1), RAD_STR("d1", "i32")),
+                                       nullptr, 0),
+                                    { w.slots_part, w.length_part }, { w.slots, w.length });
+                }
             }
             RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.length_part)));
             if (multi_chunk) {
@@ -704,8 +719,9 @@ struct Sdsa {
         idx_wkw.step(ctx, sp_in, sp_kw, sp);
     }
 
-    void step(RadCtx* ctx, const RadBatch* batch, bool idx_done = false) const {
-        if (!ctx || !batch || batch->n_tok < 1) return;
+    bool step_pre_attn(RadCtx* ctx, const RadBatch* batch, bool idx_done = false,
+                       bool lane1_ag = false) const {
+        if (!ctx || !batch || batch->n_tok < 1) return false;
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
         const RadKVGroupBatch* ib = kv_batch(batch, caches.index);
@@ -713,16 +729,16 @@ struct Sdsa {
             !ib->block_table || cb->block_table_pitch < 1 || ib->block_table_pitch < 1 ||
             !batch->positions || !batch->cu_seqlens) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: missing core/index KV batch or sequence bounds");
-            return;
+            return false;
         }
         /* The indexer group is dense_read and stays resident; only the core group streams. */
         if (ib->stream) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
-            return;
+            return false;
         }
         if (T > score_rows && S > 1 && (!op_cu_fill || !op_cu_add0 || !op_cu_add || S > g.max_seqs)) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: multi-sequence chunking exceeds declared max_seqs");
-            return;
+            return false;
         }
 
         /* Both block tables span the same token range in their own page units: the indexer at
@@ -730,7 +746,7 @@ struct Sdsa {
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
         if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
-            return;
+            return false;
         }
         const bool take_all = (live_cols <= kTopk);
         const int64_t dense_rows =
@@ -739,10 +755,37 @@ struct Sdsa {
              batch->max_ctx_len >= 0 && batch->max_ctx_len < kTopk)
                 ? std::min<int64_t>(T, kTopk - (int64_t)batch->max_ctx_len)
                 : 0;
+        const int64_t sparse_n = T - dense_rows;
+        const int64_t score_floats = score_rows * score_cols;
+        const int64_t cap_rows = std::max<int64_t>(score_rows, score_floats / live_cols);
+        const int64_t l3_floats = kScoreL3Bytes / (int64_t)sizeof(float);
+        const int64_t l3_rows = std::max<int64_t>(
+            kScoreSliceAlign, (l3_floats / live_cols) & ~(kScoreSliceAlign - 1));
+        const int64_t pack_rows = std::min<int64_t>(T, std::min<int64_t>(cap_rows, l3_rows));
+        const int64_t single_lim = S > 1 ? std::max<int64_t>(score_rows, pack_rows) : pack_rows;
+        const bool can_rs_single = (batch->phase == RAD_PHASE_PREFILL && S == 1 && T >= 256);
+        /* The multi path rounds its slice up to 64 rows; use the old loop if the plane is smaller. */
+        const bool can_rs_multi =
+            multi_chunk && op_cu_fill_step[2] &&
+            pack_rows >= kScoreSliceAlign &&
+            (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED) &&
+            S > 1 && T >= 4 * kShardBaseAlign;
+        const bool use_cu_shift = (S > 1);
+        const int64_t q_align = use_cu_shift ? kShardBaseAlign : 4;
+        const bool use_lane1_ag =
+            lane1_ag && op_ag_pack_ov != 0 && !cb->stream && row_shard && !take_all &&
+            !batch->n_bidi && !batch->n_mm_rows && (can_rs_single || can_rs_multi) &&
+            sparse_n >= 4 * q_align;
 
-        /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
-        qkv.step(ctx, w.in, w.qkv, T);
-        if (!store_core(ctx, cb, T, false)) return;
+        /* 1-2. q | k | v, and K, V into the core cache before anything reads it. On the dual-lane
+         * row-sharded path, defer qkv + store_core so they overlap op_ag_pack_ov on lane 1. */
+        bool qkv_done = false;
+        bool ag_in_flight = false;
+        if (!use_lane1_ag) {
+            qkv.step(ctx, w.in, w.qkv, T);
+            if (!store_core(ctx, cb, T, false)) return false;
+            qkv_done = true;
+        }
 
         /* 3. Indexer query (skipped when live_cols <= kTopk or on dense prefix [0, dense_rows)). */
         if (!idx_done && !take_all && dense_rows < T) {
@@ -782,25 +825,8 @@ struct Sdsa {
                             brow_slice(w.slots, 0, dense_rows, kTopk),
                             brow_slice(w.length, 0, dense_rows, 1));
             }
-            const int64_t sparse_n = T - dense_rows;
             const int64_t q_base = idx_done ? 0 : dense_rows;
-            const int64_t score_floats = score_rows * score_cols;
-            const int64_t cap_rows = std::max<int64_t>(score_rows, score_floats / live_cols);
-            const int64_t l3_floats = kScoreL3Bytes / (int64_t)sizeof(float);
-            const int64_t l3_rows = std::max<int64_t>(
-                kScoreSliceAlign, (l3_floats / live_cols) & ~(kScoreSliceAlign - 1));
-            const int64_t pack_rows = std::min<int64_t>(T, std::min<int64_t>(cap_rows, l3_rows));
-            const int64_t single_lim = S > 1 ? std::max<int64_t>(score_rows, pack_rows) : pack_rows;
-            const bool can_rs_single = (batch->phase == RAD_PHASE_PREFILL && S == 1 && T >= 256);
-            /* The multi path rounds its slice up to 64 rows; use the old loop if the plane is smaller. */
-            const bool can_rs_multi =
-                multi_chunk && op_cu_fill_step[2] &&
-                pack_rows >= kScoreSliceAlign &&
-                (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED) &&
-                S > 1 && T >= 4 * kShardBaseAlign;
             if (row_shard && !batch->n_bidi && !batch->n_mm_rows && (can_rs_single || can_rs_multi)) {
-                const bool use_cu_shift = (S > 1);
-                const int64_t q_align = use_cu_shift ? kShardBaseAlign : 4;
                 int64_t step_rows = pack_rows;
                 if (use_cu_shift) {
                     /* Snap to 64/128/256 so each slice shift matches op_cu_fill_step exactly
@@ -885,6 +911,10 @@ struct Sdsa {
                                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                                         praw(batch->positions + r0, RAD_I32, rn),
                                         cu_opd, sc, RAD_NONE);
+                            if (ag_in_flight) {
+                                rad_lane_join(ctx, 1, 0);
+                                ag_in_flight = false;
+                            }
                             RAD_ISSUE_N(ctx, op_select, rn, sc,
                                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                                         praw(batch->positions + r0, RAD_I32, rn),
@@ -892,7 +922,17 @@ struct Sdsa {
                                         brow_slice(w.slots_part, lo, rn, kTopk),
                                         brow_slice(w.length_part, lo, rn, 1));
                         }
-                        if (op_ag_pack && (q_n % 4) == 0) {
+                        if (use_lane1_ag && (q_n % 4) == 0) {
+                            rad_lane_join(ctx, 0, 1);
+                            rad_lane(ctx, 1);
+                            RAD_ISSUE_N(ctx, op_ag_pack_ov, q_n * (kTopk + 1) * 2,
+                                        brow_slice(w.slots_part, 0, q_n, kTopk),
+                                        brow_slice(w.slots, c0, c_n, kTopk),
+                                        brow_slice(w.length_part, 0, q_n, 1),
+                                        brow_slice(w.length, c0, c_n, 1));
+                            rad_lane(ctx, 0);
+                            ag_in_flight = true;
+                        } else if (op_ag_pack && (q_n % 4) == 0) {
                             RAD_ISSUE_N(ctx, op_ag_pack, q_n * (kTopk + 1) * 2,
                                         brow_slice(w.slots_part, 0, q_n, kTopk),
                                         brow_slice(w.slots, c0, c_n, kTopk),
@@ -908,6 +948,18 @@ struct Sdsa {
                         }
                         c0 += c_n;
                     } else {
+                        if (!qkv_done) {
+                            qkv.step(ctx, w.in, w.qkv, T);
+                            if (!store_core(ctx, cb, T, false)) {
+                                if (ag_in_flight) rad_lane_join(ctx, 1, 0);
+                                return false;
+                            }
+                            qkv_done = true;
+                        }
+                        if (ag_in_flight) {
+                            rad_lane_join(ctx, 1, 0);
+                            ag_in_flight = false;
+                        }
                         for (int64_t r0 = c0; r0 < T; r0 += step_rows) {
                             const int64_t rn = std::min(step_rows, T - r0);
                             const RadOperand cu_opd = cu_for(r0);
@@ -980,7 +1032,25 @@ struct Sdsa {
                 }
             }
         }
+        if (!qkv_done) {
+            qkv.step(ctx, w.in, w.qkv, T);
+            if (!store_core(ctx, cb, T, false)) {
+                if (ag_in_flight) rad_lane_join(ctx, 1, 0);
+                return false;
+            }
+        }
+        if (ag_in_flight) rad_lane_join(ctx, 1, 0);
+        return true;
+    }
 
+    void step_attn_wo(RadCtx* ctx, const RadBatch* batch) const {
+        if (!ctx || !batch || batch->n_tok < 1) return;
+        const int64_t T = batch->n_tok;
+        const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
+        if (!cb) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: missing core KV batch");
+            return;
+        }
         /* 5b. Ring passes resolve the selection's block ids to ring slots between select and
          * attention; a staged pass reads block ids directly and a covered pass's ids are slots. */
         if (!resolve_core(ctx, cb, T)) return;
@@ -998,6 +1068,10 @@ struct Sdsa {
         if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, T);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+    }
+
+    void step(RadCtx* ctx, const RadBatch* batch, bool idx_done = false) const {
+        if (step_pre_attn(ctx, batch, idx_done, false)) step_attn_wo(ctx, batch);
     }
 
     /* Cache-only pass for MTP history chunks with no proposal rows (n_draft_out == 0): populates

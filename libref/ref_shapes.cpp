@@ -2883,9 +2883,13 @@ SHAPE_FN(all_gather) {
 
 SHAPE_FN(ar_reduce_scatter) {
     const int64_t numel = G("numel"), W = GD("world_size", 1);
-    if (numel <= 0 || W <= 0 || (numel % W) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t part = GD("part", 0), n_parts = GD("n_parts", 1);
+    if (numel <= 0 || W <= 0 || (numel % W) != 0 || n_parts < 1 || part < 0 || part >= n_parts)
+        return RAD_E_UNSUPPORTED;
+    const int64_t shard = numel / W;
+    if ((shard % n_parts) != 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
-    return Opd().t(D, { numel }).t(D, { numel / W }).finish("ar_reduce_scatter", operand, out);
+    return Opd().t(D, { numel }).t(D, { shard / n_parts }).finish("ar_reduce_scatter", operand, out);
 }
 
 SHAPE_FN(all_gather_pack) {

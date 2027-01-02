@@ -356,6 +356,87 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* Single-pass fused router GEMM + scatter for M = 9..16 (when K % 256 == 0):
+ * 8 waves/WG (256 thr, 64 WGs on 72 CUs for ne=512), loads W ONCE and reuses it
+ * across all M <= 16 rows with double-buffered W prefetch and exact BF16->FP32 FMA order. */
+template <int OWN, bool INV, class CH = R2dUnchained>
+__global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemm16_scatter_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+    const float* __restrict__ bias, float* lg, int* __restrict__ ids,
+    float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
+    int32_t* __restrict__ cnt, int32_t* __restrict__ inv, unsigned int* __restrict__ ctr,
+    long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
+    constexpr uint32_t kNW = 8u;
+    constexpr uint32_t kSmallT16 = 512u; /* M <= 16, top_k <= 32 -> T <= 512 */
+    constexpr int BM = 16;
+    __shared__ RsgSmem<kNW, kSmallT16, false> sm;
+    const uint32_t tid = threadIdx.x, lane = tid & 31u;
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const int M = (int)g.M, K = (int)g.K, N = (int)g.n_expert;
+    const uint32_t col = blockIdx.x * kNW + wave;
+    const int iters = K >> 8;
+    constexpr size_t kStepBytes = 256u * sizeof(uint16_t);
+    const uint32_t lane_off = lane * 16u;
+    const uint8_t* pw = (const uint8_t*)(W + (size_t)(col < (uint32_t)N ? col : 0u) * (size_t)K);
+
+    r2d_u32x4 wpf0 = { 0u, 0u, 0u, 0u }, wpf1 = { 0u, 0u, 0u, 0u };
+    if (col < (uint32_t)N && iters > 0) {
+        wpf0 = rsg_ld128(pw, lane_off);
+        if (iters >= 2) wpf1 = rsg_ld128(pw + kStepBytes, lane_off);
+    }
+    if constexpr (CH::on) r2d_chain_wait_vec();
+
+    if (col < (uint32_t)N && iters > 0) {
+        float acc[BM];
+        const uint8_t* pa[BM];
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            acc[m] = 0.0f;
+            const int rm = (m < M) ? m : (M - 1);
+            pa[m] = (const uint8_t*)(A + (size_t)rm * (size_t)K);
+        }
+        r2d_u32x4 wc = wpf0;
+        for (int t = 0; t < iters; ++t) {
+            const uint32_t k_off = (uint32_t)t * (uint32_t)kStepBytes;
+            r2d_u32x4 wn{};
+            if (t + 1 < iters) {
+                wn = (t == 0) ? wpf1 : rsg_ld128(pw, (uint32_t)(t + 1) * (uint32_t)kStepBytes + lane_off);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            float wf[8];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                wf[2 * p]     = rsg_bf16_lo(wc[p]);
+                wf[2 * p + 1] = rsg_bf16_hi(wc[p]);
+            }
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const r2d_u32x4 av = rsg_ld128(pa[m], k_off + lane_off);
+                float a = acc[m];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    a = __builtin_fmaf(rsg_bf16_lo(av[p]), wf[2 * p], a);
+                    a = __builtin_fmaf(rsg_bf16_hi(av[p]), wf[2 * p + 1], a);
+                }
+                acc[m] = a;
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            wc = wn;
+        }
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            const float s = r2d_wave_sum(acc[m]);
+            if (lane == 0u && m < M)
+                lg[(size_t)m * (size_t)lp + (size_t)col] = s;
+        }
+    }
+
+    rsg_arrive_and_scatter<OWN, kNW, INV, kSmallT16>(
+        sm, bias, lg, ids, weights, sorted, off, cnt, inv, ctr, lp, bp, ip, wp, g, prot, tid, wave,
+        lane);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* Medium-M (M = 9..64) and unaligned-K (K % 256 != 0, K % 16 == 0) fused router kernel:
  * 16 waves/WG (512 threads), 1 expert column per wave (gridDim.x = ceil(ne / 16)),
  * 8-row passes over M reusing each 128-bit weight load across 8 activation rows. */
@@ -748,6 +829,29 @@ extern "C" int r2d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
 #undef R2D_RSGV_OWN
 #undef R2D_RSGV
 #undef R2D_RSGV_I
+    }
+
+    if (M > 8 && M <= 16 && K >= 256 && (K % 256) == 0) {
+        const dim3 grid16((uint32_t)((ne + 7) / 8), 1u);
+#define R2D_RSG16_I(OWN, INV)                                                                      \
+    return R2D_EMIT(                                                                               \
+        stream,                                                                                    \
+        (chain ? router_sigmoid_gemm16_scatter_kernel<OWN, INV, r4dchain>                          \
+               : router_sigmoid_gemm16_scatter_kernel<OWN, INV, R2dUnchained>),                    \
+        grid16, dim3(8u * kWave), 0, (const uint16_t*)x->data, (const uint16_t*)w->data,           \
+        bias ? (const float*)bias->data : (const float*)0, (float*)lg->data, (int*)ids->data,      \
+        (float*)ew->data, (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data,        \
+        inv ? (int32_t*)inv->data : (int32_t*)nullptr, ctr, (long)lg->stride[0], bp,               \
+        (long)ids->stride[0], (long)ew->stride[0], g, prot)
+#define R2D_RSG16(OWN)                                                                             \
+    do {                                                                                           \
+        if (inv) R2D_RSG16_I(OWN, true);                                                           \
+        R2D_RSG16_I(OWN, false);                                                                   \
+    } while (0)
+        if (ne <= 9 * 32) R2D_RSG16(9);
+        R2D_RSG16(16);
+#undef R2D_RSG16
+#undef R2D_RSG16_I
     }
 
     const dim3 grid((uint32_t)((ne + 15) / 16));

@@ -531,7 +531,8 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
                                          long slot_stride16, long inp, long out, long n_elem,
                                          long rank, long stream, long nblocks,
                                          long gate, long gate_ctr,
-                                         long col_off = 0, long col_n = 0, long row_pitch = 0);
+                                         long col_off = 0, long col_n = 0, long row_pitch = 0,
+                                         long part = 0, long n_parts = 1);
 extern "C" void r2d_ar_gather_pack_4rank_coarse(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2, long my_scratch,

@@ -1102,7 +1102,7 @@ __device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
 }
 template <int HC, class CH>
 __global__ __launch_bounds__(128) void mix_fused_kernel(DS_MIX_FUSED_PARAMS) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     mix_fused_run<HC>(h, hp, fn, fp, chunks, o, rows);
     if (CH::on) r2d_chain_done();
 }
@@ -2022,7 +2022,7 @@ __device__ __forceinline__ void collapse_norm_run(DS_COLLAPSE_NORM_PARAMS) {
 }
 template <bool WF32, uint32_t THR, int HCM, class CH>
 __global__ __launch_bounds__(THR) void collapse_norm_kernel(DS_COLLAPSE_NORM_PARAMS) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     collapse_norm_run<WF32, THR, HCM>(h, hp, pre, pp, pst, x, x_ld, w, y, y_ld, n, hc, eps, wadd,
         mult, M);
     if (CH::on) r2d_chain_done();
@@ -2130,7 +2130,7 @@ __global__ __launch_bounds__(256) void post_collapse_norm_vec8_kernel(
     uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
     uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
     uint32_t y_ld, uint32_t n, float eps, float wadd, float mult, uint32_t M) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     __shared__ float lds[256 / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m < M) {
@@ -2231,7 +2231,7 @@ __global__ __launch_bounds__(256) void post_collapse_norm_vec8_kernel(
 
 template <bool WF32, uint32_t THR, int HCM, class CH>
 __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(DS_POST_COLLAPSE_NORM_PARAMS) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     post_collapse_norm_run<WF32, THR, HCM>(xin, xp, h, hp, post, ptp, comb, cbp, out, op, pre, pp,
         pst, x, x_ld, w, y, y_ld, n, hc, eps, wadd, mult, M);
     if (CH::on) r2d_chain_done();

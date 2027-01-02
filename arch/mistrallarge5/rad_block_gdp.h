@@ -192,7 +192,11 @@ struct GdpQ {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
     void step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp) const;
-    void step(RadCtx* c, const RadBatch* batch, bool ab_done = false) const;
+    void step_ab_sp_slice(RadCtx* c, rad_buf x_sp, rad_buf ab_sp,
+                          int64_t r0, int64_t rows) const;
+    void step_in_slice(RadCtx* c, const ActQ& src, int64_t src_rows,
+                       int64_t r0, int64_t rows, int64_t y0) const;
+    void step(RadCtx* c, const RadBatch* batch, bool ab_done = false, bool in_done = false) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -410,7 +414,19 @@ inline void GdpQ::step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp)
     RAD_ISSUE_N(c, op_ab, sp, brows(x_sp, sp), RAD_W(w_ab), brows(ab_sp, sp));
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool ab_done) const {
+inline void GdpQ::step_ab_sp_slice(RadCtx* c, rad_buf x_sp, rad_buf ab_sp,
+                                   int64_t r0, int64_t rows) const {
+    if (rows <= 0) return;
+    RAD_ISSUE_N(c, op_ab, rows, brow_slice(x_sp, r0, rows, g.n_embd), RAD_W(w_ab),
+                brow_slice(ab_sp, r0, rows, cfg.n_head_all * (1 + cfg.householder)));
+}
+
+inline void GdpQ::step_in_slice(RadCtx* c, const ActQ& src, int64_t src_rows,
+                                int64_t r0, int64_t rows, int64_t y0) const {
+    if (rows > 0) in.step(c, src, w.in, src_rows, r0, rows, y0);
+}
+
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool ab_done, bool in_done) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -422,7 +438,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool ab_done) const {
     const int64_t qd = cfg.q_dim(), kd = cfg.k_dim(), vd = cfg.v_dim(), zd = cfg.z_dim();
     const int64_t conv_dim = cfg.conv_dim();
 
-    in.step(c, w.h, w.in, T);
+    if (!in_done) in.step(c, w.h, w.in, T);
 
     /* Decode sequences [0, D) over rows [0, DT), then prefill sequences [D, S). Per-sequence
      * arrays are offset; token operands are not, since cu offsets are absolute. */

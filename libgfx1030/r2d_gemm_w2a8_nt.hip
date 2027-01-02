@@ -240,7 +240,7 @@ void r2d_gemm_w2a8_kernel(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     r2d_gemm_w2a8_kernel_body<MT, NPW>(A, Ascale, Wq, Ws, C, M, K, N, WV, SK);
     if (CH::on) r2d_chain_done();
 }

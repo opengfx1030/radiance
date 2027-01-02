@@ -1185,11 +1185,17 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
         return R2D_NO(RAD_E_DTYPE);
     if (!r2d_contig(x) || !r2d_contig(y)) return R2D_NO(RAD_E_STRIDE);
     const long n = (long)r2d_numel(x);
-    if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
+    const long part    = (long)r2d_pgeti_or(a->p, a->n_p, "part", 0);
+    const long n_parts = (long)r2d_pgeti_or(a->p, a->n_p, "n_parts", 1);
+    if (n_parts < 1 || part < 0 || part >= n_parts) return R2D_NO(RAD_E_SHAPE);
+    if (n <= 0 || (n % (256L * n_parts)) != 0 || (long)r2d_numel(y) != n / (4L * n_parts))
+        return R2D_NO(RAD_E_SHAPE);
     if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
     const long col_off   = (long)r2d_pgeti_or(a->p, a->n_p, "col_off", 0);
     const long col_n     = (long)r2d_pgeti_or(a->p, a->n_p, "col_n", 0);
     const long row_pitch = (long)r2d_pgeti_or(a->p, a->n_p, "row_pitch", 0);
+    if ((col_off != 0 || col_n != 0 || row_pitch != 0) && n_parts > 1)
+        return R2D_NO(RAD_E_SHAPE);
     if (col_off != 0 || col_n != 0 || row_pitch != 0) {
         if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
             col_n > row_pitch || col_off > row_pitch - col_n ||
@@ -1200,7 +1206,7 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
     const uintptr_t xp = (uintptr_t)x->data;
     const uintptr_t yp = (uintptr_t)y->data;
-    if (xp < yp + (uintptr_t)(n / 4) * 2 && yp < xp + (uintptr_t)n * 2)
+    if (xp < yp + (uintptr_t)(n / (4L * n_parts)) * 2 && yp < xp + (uintptr_t)n * 2)
         return R2D_NO(RAD_E_INVAL);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
@@ -1214,7 +1220,7 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
             in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
             in->slot16, r2d_addr(x), r2d_addr(y), n, in->rank,
             (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L,
-            col_off, col_n, row_pitch));
+            col_off, col_n, row_pitch, part, n_parts));
     return gate ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -2527,6 +2533,8 @@ extern "C" int r2d_rad_ar_rmsnorm_quant_i8g(const RadArgs* a, RadStream s) {
  * standalone all_reduce band's where the two bounds agree, which is safe on one stream for the
  * reason that init gives. The plugin issues it only at one-shot heights: each rank sends three
  * times the message, which the two-shot the standalone takes above them does not. */
+extern "C" int r2d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
+
 extern "C" int r2d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -2535,6 +2543,34 @@ extern "C" int r2d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs* a, RadStream s) 
     ArQ8Args v;
     const int arc = ar_q8_args(a, in, &v);
     if (arc != RAD_OK) return arc;
+
+    /* `sp` (0 unless asked): the all-reduce split around the junction, P2P only. The host mailbox
+     * runs the whole form, which leaves every byte the split one does. */
+    const long long sp = r2d_geti_or(a, "sp", 0);
+    if (sp < 0 || sp > 2) return RAD_E_INVAL;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const bool use_host_mb = !in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             sp == 0 && v.M * v.K * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
+    const long slot16 = use_host_mb ? in->host_slot16 : in->slot16;
+
+    if ((long)v.M * v.K / 8 > slot16) {
+        RadParam ap[2] = {};
+        ap[0].key = "world_size"; ap[0].kind = RAD_P_INT; ap[0].ival = 4;
+        int np = 1;
+        if (gate != 0) {
+            ap[np].key = "link_gate"; ap[np].kind = RAD_P_INT; ap[np].ival = (long long)gate;
+            ++np;
+        }
+        RadTensor at[2] = { *v.x, *v.x };
+        RadArgs aa{};
+        aa.instance = a->instance; aa.t = at; aa.n_t = 2; aa.p = ap; aa.n_p = np;
+        const int rc = r2d_rad_ar_twoshot_4rank_exact(&aa, s);
+        if (rc != RAD_OK && rc != RAD_LINK_ENDED) return rc;
+        const int q_rc = r2d_rad_rmsnorm_quant_i8(a, s);
+        if (q_rc != RAD_OK) return q_rc;
+        return rc == RAD_LINK_ENDED ? RAD_LINK_ENDED : RAD_OK;
+    }
 
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
@@ -2545,30 +2581,36 @@ extern "C" int r2d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs* a, RadStream s) 
      * this message (nb_for_shard), with the junction as its tail; its two counters are words of the
      * instance's zeroed sequence allocation past the landed counter (r2d_ar_seq.h). P2P only. */
     int tail_nbt = 0;
-    if (r2d_cfg_ar_tail(a) && v.M >= 5 && !in->host) {
+    if (r2d_cfg_ar_tail(a) && v.M >= 5 && !in->host && !use_host_mb) {
         const long words16 = (long)v.M * v.K / 8;
         tail_nbt = nb_for_shard(words16 / in->world, in->nb_cap > 24 ? 24 : in->nb_cap);
         if (tail_nbt > in->max_blocks) tail_nbt = in->max_blocks;
     }
     const long tail_ctr = in->my_seq + (2L * in->max_blocks + 8) * 4;
-    /* `sp` (0 unless asked): the all-reduce split around the junction, P2P only. The host mailbox
-     * runs the whole form, which leaves every byte the split one does. */
-    const long long sp = r2d_geti_or(a, "sp", 0);
-    if (sp < 0 || sp > 2) return RAD_E_INVAL;
+    const int chain = (r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(v.M)) ? 1 : 0;
+
+    const long ps0 = use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0];
+    const long ps1 = use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1];
+    const long ps2 = use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2];
+    const long pf0 = use_host_mb ? in->peer_flags_host[0]   : in->peer_flags[0];
+    const long pf1 = use_host_mb ? in->peer_flags_host[1]   : in->peer_flags[1];
+    const long pf2 = use_host_mb ? in->peer_flags_host[2]   : in->peer_flags[2];
+    const long msc = use_host_mb ? in->my_scratch_host      : in->my_scratch;
+    const long mfl = use_host_mb ? in->my_flags_host        : in->my_flags;
+    const long msq = use_host_mb ? in->my_seq_host          : in->my_seq;
+    const int acq = use_host_mb ? 2 : cfgv.acq;
+
     /* The junction after the last handshake is local, so either form releases there. */
-    const long gate = link_gate(a), early = in->host ? 0L : gate;
     const int e = r2d_ar_rmsnorm_quant_i8_4rank(
-        in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-        in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+        ps0, ps1, ps2, pf0, pf1, pf2, msc, mfl, msq, slot16,
         r2d_addr(v.x), r2d_addr(v.rs), r2d_addr(v.w), r2d_addr(v.wp), r2d_addr(v.sl),
         v.sl ? (v.sl->dtype == RAD_F32) : 0, r2d_addr(v.ob), r2d_addr(v.q), r2d_addr(v.sc),
         (int)v.M, (int)v.K, (float)r2d_getf(a, "eps", 1e-6), (float)r2d_getf(a, "wadd", 0.0),
         v.w->dtype == RAD_F32, (int)v.rp, (int)v.yp, (int)in->rank, (long)(uintptr_t)s, nblocks,
-        cfgv.drain, cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr, tail_nbt,
-        r2d_geti_or(a, "chain", 0) != 0 ? 1 : 0, in->host ? 0 : (int)sp);
+        cfgv.drain, acq, cfgv.pub, early_x, early_x ? in->gate_ctr : 0L, tail_ctr, tail_nbt,
+        chain, (in->host || use_host_mb) ? 0 : (int)sp);
     if (e != 0) return RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* The all-reduce with the gated residual write: `all_reduce` of `y`, then `hc_write` of the reduced

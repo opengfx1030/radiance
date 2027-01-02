@@ -751,7 +751,8 @@ static const RadOperandSpec kRadSo_ag_pack[] = {
 };
 static const RadParamSpec kRadSp_ar_rs[] = {
     RAD_SP_I("world_size"), RAD_SP_I("numel"), RAD_SP_S("dtype"), RAD_SP_I("exact"), RAD_SP_IO("overlap"),
-    RAD_SP_IO("col_off"), RAD_SP_IO("col_n"), RAD_SP_IO("row_pitch")
+    RAD_SP_IO("col_off"), RAD_SP_IO("col_n"), RAD_SP_IO("row_pitch"),
+    RAD_SP_IO("part"), RAD_SP_IO("n_parts")
 };
 static const RadOperandSpec kRadSo_ar_rs[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_341[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_WGT("b"), RAD_SO_IN("cu_seqlens"), RAD_SO_INO("mask"), RAD_SO_OUT("y") };

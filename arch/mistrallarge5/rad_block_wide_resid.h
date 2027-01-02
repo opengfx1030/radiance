@@ -337,6 +337,7 @@ struct WideJunction {
     rad_op           op_dual = 0;
     rad_op           op_sp_read = 0;
     rad_op           op_sp_dual = 0;
+    rad_op           op_sp_wr = 0;
 
     static bool can_fuse_ar_i8g(RadBuilder* b, const Geom& g, const WideResid::Config& c,
                                 const WideWrite* wr, const WideRead* rd0, const WideRead* rd1) {
@@ -523,13 +524,60 @@ struct WideJunction {
 
     int declare_sp_ops(RadBuilder* b, const Geom& g, const WideResid::Config& c, WideWrite* wr,
                        rad_buf sp_u, const ActQ& sp_a0, const ActQ& sp_a1) {
-        op_sp_read = op_sp_dual = 0;
+        op_sp_read = op_sp_dual = op_sp_wr = 0;
         if (!r[0]) return RAD_E_INVAL;
-        if (wr) RAD_ARCH_TRY(wr->declare_sp_write(b, g, sp_u, wr->u2));
         auto sp_i8g_ok = [&](const ActQ& a) {
             return a.q8_fed && a.q8_rot && a.cq() && a.cs() &&
                    (a.cg() == 128 || a.cg() == 256) && (g.n_embd % a.cg()) == 0;
         };
+        if (wr && (!wr->u2 || wr->u2_replicated) && sp_i8g_ok(sp_a0) &&
+            (!r[1] || (sp_i8g_ok(sp_a1) && sp_a1.cg() == sp_a0.cg())) &&
+            rad_op_declared(b, "wres_write_read_had_quant_i8g")) {
+            wr->n_embd = g.n_embd;
+            RadParam ps[8];
+            int np = 0;
+            ps[np++] = RAD_RANGE("M", 1, g.max_tok);
+            ps[np++] = RAD_INT("n", g.n_embd);
+            ps[np++] = RAD_INT("streams", c.streams);
+            ps[np++] = RAD_F64("max_forget", c.max_forget);
+            ps[np++] = RAD_F64("eps", g.eps);
+            ps[np++] = RAD_F64("wadd", g.wadd);
+            ps[np++] = RAD_INT("group", sp_a0.cg());
+            ps[np++] = RAD_STR("dtype", "bf16");
+            rad_weight ws[6];
+            int nw = 0;
+            ws[nw++] = wr->wl;
+            ws[nw++] = wr->rl;
+            ws[nw++] = r[0]->logit;
+            ws[nw++] = r[0]->gain;
+            if (r[1]) {
+                ws[nw++] = r[1]->logit;
+                ws[nw++] = r[1]->gain;
+            }
+            op_sp_wr = rad_decl_op_optional(b, "wres_write_read_had_quant_i8g", ps, np, ws, nw);
+            if (op_sp_wr) {
+                rad_buf ins[3];
+                int nin = 0;
+                ins[nin++] = sp_u;
+                if (wr->u2) ins[nin++] = wr->u2;
+                ins[nin++] = r[0]->S;
+                rad_buf outs[7];
+                int nout = 0;
+                outs[nout++] = r[0]->S;
+                outs[nout++] = sp_a0.cq();
+                outs[nout++] = sp_a0.cs();
+                if (sp_a0.x) outs[nout++] = sp_a0.x;
+                if (r[1]) {
+                    outs[nout++] = sp_a1.cq();
+                    outs[nout++] = sp_a1.cs();
+                    if (sp_a1.x) outs[nout++] = sp_a1.x;
+                }
+                rad_op_reads(b, op_sp_wr, ins, nin);
+                rad_op_writes(b, op_sp_wr, outs, nout);
+                return RAD_OK;
+            }
+        }
+        if (wr) RAD_ARCH_TRY(wr->declare_sp_write(b, g, sp_u, wr->u2));
         if (r[1]) {
             if (!sp_i8g_ok(sp_a0) || !sp_i8g_ok(sp_a1) || sp_a0.cg() != sp_a1.cg())
                 return RAD_E_INVAL;
@@ -565,6 +613,21 @@ struct WideJunction {
 
     void step_sp_local(RadCtx* c, rad_buf sp_u, int64_t rank, int64_t sp,
                        const ActQ& sp_a0, const ActQ& sp_a1) const {
+        if (op_sp_wr) {
+            RAD_ISSUE_N(c, op_sp_wr, sp,
+                        brows(sp_u, sp),
+                        w->u2 ? brow_slice(w->u2, rank * sp, sp, w->n_embd ? w->n_embd : 0) : RAD_NONE,
+                        RAD_W(w->wl), RAD_W(w->rl), brows(r[0]->S, sp),
+                        RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                        brows(sp_a0.cq(), sp), brows(sp_a0.cs(), sp),
+                        sp_a0.x ? brows(sp_a0.x, sp) : RAD_NONE,
+                        r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                        r[1] ? RAD_W(r[1]->gain) : RAD_NONE,
+                        r[1] ? brows(sp_a1.cq(), sp) : RAD_NONE,
+                        r[1] ? brows(sp_a1.cs(), sp) : RAD_NONE,
+                        (r[1] && sp_a1.x) ? brows(sp_a1.x, sp) : RAD_NONE);
+            return;
+        }
         if (w) w->step_sp(c, sp_u, rank, sp);
         if (op_sp_dual) {
             RAD_ISSUE_N(c, op_sp_dual, sp, brows(r[0]->S, sp),
@@ -580,6 +643,37 @@ struct WideJunction {
                     RAD_W(r[0]->logit), RAD_W(r[0]->gain),
                     brows(sp_a0.cq(), sp), brows(sp_a0.cs(), sp),
                     sp_a0.x ? brows(sp_a0.x, sp) : RAD_NONE);
+    }
+
+    void step_sp_local_slice(RadCtx* c, rad_buf sp_u, int64_t r0, int64_t rows,
+                             int64_t E, int64_t streams, const ActQ& sp_a0) const {
+        const int64_t ng = E / sp_a0.cg();
+        if (op_sp_wr) {
+            RAD_ISSUE_N(c, op_sp_wr, rows,
+                        brow_slice(sp_u, r0, rows, E),
+                        RAD_NONE,
+                        RAD_W(w->wl), RAD_W(w->rl),
+                        brow_slice(r[0]->S, r0, rows, streams * E),
+                        RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                        brow_slice(sp_a0.cq(), r0, rows, E),
+                        brow_slice(sp_a0.cs(), r0, rows, ng),
+                        sp_a0.x ? brow_slice(sp_a0.x, r0, rows, E) : RAD_NONE,
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+            return;
+        }
+        if (w) {
+            RAD_ISSUE_N(c, w->op_sp, rows,
+                        brow_slice(sp_u, r0, rows, E),
+                        RAD_NONE,
+                        RAD_W(w->wl), RAD_W(w->rl),
+                        brow_slice(r[0]->S, r0, rows, streams * E));
+        }
+        RAD_ISSUE_N(c, op_sp_read, rows,
+                    brow_slice(r[0]->S, r0, rows, streams * E),
+                    RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                    brow_slice(sp_a0.cq(), r0, rows, E),
+                    brow_slice(sp_a0.cs(), r0, rows, ng),
+                    sp_a0.x ? brow_slice(sp_a0.x, r0, rows, E) : RAD_NONE);
     }
 };
 

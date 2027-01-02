@@ -66,7 +66,7 @@ void mtp_ss_kernel(const uint16_t* __restrict__ h,
                                                      const uint16_t* __restrict__ e,
                                                      float* __restrict__ ss,
                                                      long n, int hc, long hrow, long erow) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     mtp_ss_kernel_body(h, e, ss, n, hc, hrow, erow);
     if (CH::on) r2d_chain_done();
 }
@@ -127,7 +127,7 @@ void mtp_norm_kernel(const uint16_t* __restrict__ h,
                                                        long n, int hc, int flat,
                                                        long hrow, long erow, float eps,
                                                        float wadd) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     mtp_norm_kernel_body(h, e, wh, we, ss, nh, ne, n, hc, flat, hrow, erow, eps, wadd);
     if (CH::on) r2d_chain_done();
 }
@@ -144,7 +144,7 @@ void mtp_ss_norm_kernel(const uint16_t* __restrict__ h,
                         uint16_t* __restrict__ ne,
                         long n, int hc, int flat,
                         long hrow, long erow, float eps, float wadd) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     __shared__ float red_s[8][4];
     __shared__ float sc_sh[8];
     const long r = blockIdx.x;
@@ -344,7 +344,7 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
                            const uint8_t* __restrict__ fch, long ld,
                            float* __restrict__ P, long pslice,
                            int re, int rh, int n) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     __shared__ float red[8][RMAX][16];
     const int ct = blockIdx.x, s = blockIdx.y, mat = blockIdx.z;
     const uint16_t* A = mat ? nh : ne;
@@ -431,7 +431,7 @@ void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
                                  const uint8_t* __restrict__ fch, long ld,
                                  uint16_t* __restrict__ x, long xrow,
                                  int n) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int r = blockIdx.y;
     const int out_i = (int)blockIdx.x * WPB + wave;
@@ -547,7 +547,7 @@ void mtf_gemv_kernel(const uint16_t* __restrict__ ne,
                                                        const uint8_t* __restrict__ fch, long ld,
                                                        float* __restrict__ P, long pslice,
                                                        int re, int rh, int n) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     mtf_gemv_kernel_body<RT>(ne, nh, fce, fch, ld, P, pslice, re, rh, n);
     if (CH::on) r2d_chain_done();
 }
@@ -572,7 +572,7 @@ __global__ __launch_bounds__(256)
 void mtf_finish_vec4_kernel(const float* __restrict__ P, long pslice,
                             int S, uint16_t* __restrict__ x, long xrow,
                             int rows, int n, int hc) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     const long n4 = n >> 2;
     const long idx = (long)blockIdx.x * 256 + threadIdx.x;
     if (idx < (long)rows * hc * n4) {
@@ -601,7 +601,7 @@ __global__ __launch_bounds__(256)
 void mtf_finish_kernel(const float* __restrict__ P, long pslice,
                                                          int S, uint16_t* __restrict__ x, long xrow,
                                                          int rows, int n, int hc) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     mtf_finish_kernel_body(P, pslice, S, x, xrow, rows, n, hc);
     if (CH::on) r2d_chain_done();
 }

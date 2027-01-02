@@ -221,7 +221,7 @@ __global__ void r2d_r4dchain_ar_gather_wide(
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
     int pub, long long* gate, unsigned int* gate_ctr) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     r2d_ar_gather_wide_body<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
                                 rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr);
     r2d_chain_done();

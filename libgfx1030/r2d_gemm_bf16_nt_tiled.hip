@@ -1008,7 +1008,7 @@ void r2d_router_splitk_reduce_topk_kernel(
 
 int r2d_gemm_bf16_nt_tiled_arm(int M, int N) {
   if (N <= 128) {
-    if (M >= 4096 && N >= 96) return 1;
+    if (M >= 3072 && N >= 96) return 1;
     const long long g32 = (long long)((N + 31) / 32) * ((M + 31) / 32);
     return g32 < 96 ? 4 : 3;
   }
@@ -1101,7 +1101,7 @@ extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
     auto Cp = (__hip_bfloat16*)r2d_addr(g.y);
     auto Pp = (float*)a->scratch;
     hipStream_t st = (hipStream_t)s;
-    if (N <= 128) {
+    if (N <= 192) {
       dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32), (unsigned)c.sk);
       hipLaunchKernelGGL(r2d_gemm_bf16_sk_32x32_kernel, grid, 64, 0, st,
                          Ap, Wp, Pp, M, K, N, ks, lda);

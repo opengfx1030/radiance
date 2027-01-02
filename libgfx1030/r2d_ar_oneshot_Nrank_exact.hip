@@ -51,7 +51,7 @@ __global__ void r2d_ar_oneshot_wide_exact_kernel(
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16, int rank,
     int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   constexpr int NPEERS = WS - 1;
   // The reduce holds WS source words live per output word, so the 2x unroll spills at ws=8.
   constexpr int RU = (WS <= 4) ? 2 : 1;
@@ -197,7 +197,7 @@ __global__ void r2d_ar_hc_write_wide_kernel(
     const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n16, int n,
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   constexpr int NPEERS = WS - 1;
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -337,7 +337,7 @@ __global__ void r2d_ar_gather_hc_write_wide_kernel(
     const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n16, int n,
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     R2dArGather G, const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   constexpr int NPEERS = WS - 1;
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -660,7 +660,7 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
     const void* __restrict__ wl, const void* __restrict__ rl, unsigned short* __restrict__ s_buf,
     int n16, int n, int ns, long sld, int wbf16, long wst, int rbf16, long rst, float mf,
     int slot_stride16, int rank, int drain, int acq, int pub, int u2_rep) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
 

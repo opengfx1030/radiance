@@ -215,7 +215,7 @@ template <int MT, int RN, class CH = R2dUnchained>
 __global__ void __launch_bounds__(128) logits_k128_i8_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,
     int M, int N, long stride, long a_ld, long c_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;
@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict_
                                                      float* __restrict__ y,
                                                      int M, int N, long K, long stride,
                                                      long a_ld, long c_ld) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     logits_kernel_body<I8, MT, TB>(x, w, y, M, N, K, stride, a_ld, c_ld);
     if (CH::on) r2d_chain_done();
 }
@@ -474,7 +474,7 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
                                                           float* __restrict__ y,
                                                           int M, int N, long K, long stride,
                                                           long a_ld, long c_ld) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     constexpr int WN = R2D_LG_W;              /* N-waves per block */
     constexpr int W = WN * MH;                /* total waves per block */
     constexpr int KG = (MT >= 4 || MH > 1 || (MT == 1 && TB == 0)) ? 1 : R2D_LG_KG;  /* 128-groups a stage */

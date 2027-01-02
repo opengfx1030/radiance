@@ -1187,11 +1187,17 @@ extern "C" int r2d_shape_all_gather(const RadParam* p, int n_p, int operand,
 
 extern "C" int r2d_shape_ar_reduce_scatter(const RadParam* p, int n_p, int operand,
                                            RadOpdDesc* out) {
-    const int64_t numel = pi(p, n_p, "numel");
-    const int64_t world = pi(p, n_p, "world_size");
-    if (numel <= 0 || world <= 0 || (numel % world) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t numel   = pi(p, n_p, "numel");
+    const int64_t world   = pi(p, n_p, "world_size");
+    const int64_t part    = pi(p, n_p, "part", 0);
+    const int64_t n_parts = pi(p, n_p, "n_parts", 1);
+    if (numel <= 0 || world <= 0 || (numel % world) != 0 ||
+        n_parts < 1 || part < 0 || part >= n_parts)
+        return RAD_E_UNSUPPORTED;
+    const int64_t shard = numel / world;
+    if ((shard % n_parts) != 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = { opd(D, numel), opd(D, numel / world) };
+    const RadOpdDesc l[] = { opd(D, numel), opd(D, shard / n_parts) };
     R2D_PICK(l);
 }
 

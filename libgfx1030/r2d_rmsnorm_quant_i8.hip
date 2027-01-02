@@ -420,18 +420,17 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
 // before it stores it, its block pushed that element to every peer before the handshake, and no peer
 // reads this rank's `x`.
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, int WS>
-__global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_wide_kernel(
+__device__ __forceinline__ void ar_rmsnorm_quant_i8_wide_body(
     uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
     R2dArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int M, uint32_t n,
     float eps, float wadd, uint32_t r_ld, uint32_t y_ld, int slot_stride16, int rank, int drain,
-    int acq, int pub, long long* gate, unsigned int* gate_ctr) {
+    int acq, int pub, long long* gate, unsigned int* gate_ctr,
+    uint16_t* ybuf, float* l1, float* l2, float* lm,
+    unsigned int& s_seq, unsigned int& s_slot) {
     constexpr int NPEERS = WS - 1;
-    extern __shared__ uint16_t ybuf[];
-    __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
-    __shared__ unsigned int s_seq, s_slot;
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
     const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
@@ -441,17 +440,23 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_wide_kernel(
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
-    /* push my rows into every peer's (parity, my rank) slot; `x` is a tight [M][n] of bf16 */
-    int4* ps[NPEERS];
-#pragma unroll
-    for (int p = 0; p < NPEERS; ++p)
-        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+    /* push my rows into the shared host mailbox once, or into every peer's (parity, my rank) slot */
+    const bool shared_mb = (peers.scratch[0] == my_base);
     const int wpr = (int)(n >> 3);
     const int4* const in4 = (const int4*)x;
-    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
-        const int4 v = in4[k];
+    if (shared_mb) {
+        int4* const dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) dst[k] = in4[k];
+    } else {
+        int4* ps[NPEERS];
 #pragma unroll
-        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        for (int p = 0; p < NPEERS; ++p)
+            ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+            const int4 v = in4[k];
+#pragma unroll
+            for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        }
     }
 
     r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
@@ -471,6 +476,78 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_wide_kernel(
     for (int row = r0; row < r1; ++row) {
         const size_t o = (size_t)row * n;
         uint16_t* __restrict__ xr = x + o;
+        if constexpr (!POST && !SCL && THR == 1024) {
+            if (n <= 4096u) {
+                /* Register-resident fast path (e.g. n=3072, EPT=4): stage folded words in LDS once,
+                 * keep residual+normed values in registers across the two reductions, exact same
+                 * fold_word8<WS> and i = tid + e * THR order as junction_row. */
+                for (int k = (int)tid; k < wpr; k += (int)THR) {
+                    const int4 fv = fold_word8<WS>(src4, (size_t)row * wpr + k);
+                    ((int4*)xr)[k] = fv;
+                    ((int4*)ybuf)[k] = fv;
+                }
+                __syncthreads();
+                uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
+                uint16_t* __restrict__ yr = yo ? yo + (size_t)row * y_ld : nullptr;
+                signed char* __restrict__ qr = q + (size_t)row * n;
+                uint16_t xv[4];
+                float gw[4];
+                float ss2 = 0.0f;
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t i = tid + e * THR;
+                    xv[e] = 0;
+                    gw[e] = 0.0f;
+                    if (i < n) {
+                        uint16_t v = ybuf[i];
+                        if constexpr (RES) {
+                            const uint16_t rval = rr[i];
+                            v = f32_to_bf16(bf2f(rval) + bf2f(v));
+                            rr[i] = v;
+                        }
+                        xv[e] = v;
+                        gw[e] = gain(w, i, WF32) + wadd;
+                        const float f = bf2f(v);
+                        ss2 += f * f;
+                    }
+                }
+                /* block_sum runs __syncthreads() before returning, so all reads of old ybuf finish
+                 * before any thread overwrites ybuf below. */
+                const float s2 = rsqrtf(block_sum<THR / kWave>(ss2, l2) / (float)n + eps);
+                float m = 0.0f;
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t i = tid + e * THR;
+                    if (i < n) {
+                        const uint16_t y = f32_to_bf16(bf2f(xv[e]) * s2 * gw[e]);
+                        ybuf[i] = y;
+                        if (yr) yr[i] = y;
+                        m = fmaxf(m, fabsf(bf2f(y)));
+                    }
+                }
+                m = r2d_wave_max(m);
+                if ((tid & 31) == 0) lm[tid >> 5] = m;
+                __syncthreads();
+                m = lm[0];
+#pragma unroll
+                for (uint32_t i = 1; i < THR / kWave; i++) m = fmaxf(m, lm[i]);
+                const float scale = fmaxf(m, 1e-8f) / 127.f;
+                const float inv = 1.f / scale;
+                if (tid == 0) S[row] = scale;
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const uint32_t i = tid + e * THR;
+                    if (i < n) {
+                        const uint32_t sq = i >> 4, j = i & 15;
+                        const uint32_t src = (sq << 4) + 8 * ((j & 7) >> 2) + 4 * (j >> 3) + (j & 3);
+                        const int t = __float2int_rn(bf2f(ybuf[src]) * inv);
+                        qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
+                    }
+                }
+                if (row + 1 < r1) __syncthreads();
+                continue;
+            }
+        }
         /* The fold a 16-byte word a thread, every source's word in flight at once (the peers' are
          * in fine-grained memory, a round trip each), stored back into `x`; then the post-norm's
          * sum of squares over the stored row in the norm's partition. Per element it is the fold
@@ -489,9 +566,38 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_wide_kernel(
         junction_row<WF32, RES, POST, SCL, THR>(
             xr, RES ? res + (size_t)row * r_ld : nullptr, w, wp, sv, q + (size_t)row * n, S + row,
             yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, s1, ybuf, l2, lm);
-        __syncthreads();   /* the planes and ybuf are re-used by the next row this block owns */
+        if (row + 1 < r1) __syncthreads();   /* the planes and ybuf are re-used by the next row */
     }
 }
+
+#define R2D_ARQ8W_PARAMS uint16_t* __restrict__ x, uint16_t* __restrict__ res,                     \
+    const void* __restrict__ w, const void* __restrict__ wp, const void* __restrict__ sc,          \
+    uint32_t sc_f32, signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,\
+    R2dArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,                          \
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int M, uint32_t n,   \
+    float eps, float wadd, uint32_t r_ld, uint32_t y_ld, int slot_stride16, int rank, int drain,   \
+    int acq, int pub, long long* gate, unsigned int* gate_ctr
+#define R2D_ARQ8W_ARGS x, res, w, wp, sc, sc_f32, q, S, yo, peers, my_base, my_flags, seq_ctrs,    \
+    M, n, eps, wadd, r_ld, y_ld, slot_stride16, rank, drain, acq, pub, gate, gate_ctr,             \
+    ybuf, l1, l2, lm, s_seq, s_slot
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, int WS>
+__global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_wide_kernel(R2D_ARQ8W_PARAMS) {
+    extern __shared__ uint16_t ybuf[];
+    __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    ar_rmsnorm_quant_i8_wide_body<WF32, RES, POST, SCL, THR, WS>(R2D_ARQ8W_ARGS);
+}
+template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, int WS>
+__global__ __launch_bounds__(THR) void r2d_r4dchain_ar_rmsnorm_quant_i8_wide(R2D_ARQ8W_PARAMS) {
+    extern __shared__ uint16_t ybuf[];
+    __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    r2d_chain_wait_vec();
+    ar_rmsnorm_quant_i8_wide_body<WF32, RES, POST, SCL, THR, WS>(R2D_ARQ8W_ARGS);
+    r2d_chain_done();
+}
+#undef R2D_ARQ8W_ARGS
+#undef R2D_ARQ8W_PARAMS
 
 // ---------------------------------------------------------------------------------------------
 // ---------------------------------------------------------------------------------------------
@@ -647,7 +753,7 @@ __global__ __launch_bounds__(1024) void ar_rmsnorm_quant_i8_tail_kernel(R2D_ARQ8
 }
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t EPT, int WS>
 __global__ __launch_bounds__(1024) void r2d_r4dchain_ar_rmsnorm_quant_i8_tail(R2D_ARQ8T_PARAMS) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     ar_rmsnorm_quant_i8_tail_body<WF32, RES, POST, SCL, EPT, WS>(R2D_ARQ8T_ARGS);
     r2d_chain_done();
 }
@@ -853,7 +959,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_sp_kernel(R2D_ARQ8S_P
 }
 template <uint32_t EPT, uint32_t THR, int WS>
 __global__ __launch_bounds__(THR) void r2d_r4dchain_ar_rmsnorm_quant_i8_sp(R2D_ARQ8S_PARAMS) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     ar_rmsnorm_quant_i8_sp_body<EPT, THR, WS>(R2D_ARQ8S_ARGS);
     r2d_chain_done();
 }
@@ -1184,14 +1290,30 @@ extern "C" int r2d_ar_rmsnorm_quant_i8_4rank(long peer_scratch0, long peer_scrat
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
 
+    RadStream rs_st = (RadStream)(uintptr_t)stream;
+    int emit_rc = RAD_OK;
+    if (chain) r2d_ar_aql_next_fence((hipStream_t)stream, kR2dArFenceAgent);
 #define R2D_ARQ8W_T(WF, RS, PO, SC, T)                                                            \
-    hipLaunchKernelGGL((ar_rmsnorm_quant_i8_wide_kernel<WF, RS, PO, SC, T, WS>), dim3((uint32_t)nb), \
-                       dim3(T), lds, (hipStream_t)stream, (uint16_t*)x, (uint16_t*)res,          \
-                       (const void*)w, (const void*)wp, (const void*)sc, (uint32_t)sc_f32,       \
-                       (signed char*)q, (float*)s, (uint16_t*)y, peers, (const int4*)my_scratch, \
-                       (unsigned int*)my_flags, (unsigned int*)seq_ctrs, M, (uint32_t)n, eps,    \
-                       wadd, (uint32_t)r_ld, (uint32_t)y_ld, (int)slot_stride16, rank, drain, acq, \
-                       pub, (long long*)gate, (unsigned int*)gate_ctr)
+    do {                                                                                          \
+        if (chain)                                                                                \
+            emit_rc = R2D_EMIT(rs_st, (r2d_r4dchain_ar_rmsnorm_quant_i8_wide<WF, RS, PO, SC, T, WS>), \
+                               dim3((uint32_t)nb), dim3(T), lds, (uint16_t*)x, (uint16_t*)res,    \
+                               (const void*)w, (const void*)wp, (const void*)sc, (uint32_t)sc_f32,\
+                               (signed char*)q, (float*)s, (uint16_t*)y, peers,                   \
+                               (const int4*)my_scratch, (unsigned int*)my_flags,                  \
+                               (unsigned int*)seq_ctrs, M, (uint32_t)n, eps, wadd,                \
+                               (uint32_t)r_ld, (uint32_t)y_ld, (int)slot_stride16, rank,          \
+                               drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr);       \
+        else                                                                                      \
+            emit_rc = R2D_EMIT(rs_st, (ar_rmsnorm_quant_i8_wide_kernel<WF, RS, PO, SC, T, WS>),   \
+                               dim3((uint32_t)nb), dim3(T), lds, (uint16_t*)x, (uint16_t*)res,    \
+                               (const void*)w, (const void*)wp, (const void*)sc, (uint32_t)sc_f32,\
+                               (signed char*)q, (float*)s, (uint16_t*)y, peers,                   \
+                               (const int4*)my_scratch, (unsigned int*)my_flags,                  \
+                               (unsigned int*)seq_ctrs, M, (uint32_t)n, eps, wadd,                \
+                               (uint32_t)r_ld, (uint32_t)y_ld, (int)slot_stride16, rank,          \
+                               drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr);       \
+    } while (0)
 #define R2D_ARQ8W(WF, RS, PO, SC)                                                                 \
     do { if (thr == 1024)     R2D_ARQ8W_T(WF, RS, PO, SC, 1024);                                  \
          else if (thr == 512) R2D_ARQ8W_T(WF, RS, PO, SC, 512);                                   \
@@ -1207,5 +1329,5 @@ extern "C" int r2d_ar_rmsnorm_quant_i8_4rank(long peer_scratch0, long peer_scrat
 #undef R2D_ARQ8W_W
 #undef R2D_ARQ8W
 #undef R2D_ARQ8W_T
-    return hipGetLastError() == hipSuccess ? 0 : -4;
+    return emit_rc == RAD_OK ? 0 : -4;
 }
