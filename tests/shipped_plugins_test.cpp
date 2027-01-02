@@ -566,6 +566,32 @@ TEST(hip_kernel_plugins_reject_unsupported_params_and_misaligned_inputs) {
         ++checked;
     }
 
+    /* libv10: v10_rad_gated_had_quant_i8g & v10_rad_gate_had_quant_i8g */
+    if (auto [h, fn] = find_launch(kdir + "/libv10.so", "v10_gated_had_quant_i8g"); h) {
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 256, 256), mk2d(p1, RAD_I8, 1, 128, 128),
+                                 mk2d(p2, RAD_F32, 1, 1, 1) };
+        const RadParam p_cap[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                   RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", 7.0) };
+        RadArgs a{}; a.t = ts; a.n_t = 3; a.p = p_cap; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        const RadParam p_ucap[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                    RAD_STR("dtype", "bf16"), RAD_F64("up_cap", 7.0) };
+        a.p = p_ucap;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+    if (auto [h, fn] = find_launch(kdir + "/libv10.so", "v10_gate_had_quant_i8g"); h) {
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 128, 128), mk2d(p1, RAD_BF16, 1, 128, 128),
+                                 mk2d(p2, RAD_I8, 1, 128, 128), mk2d(p3, RAD_F32, 1, 1, 1) };
+        const RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                RAD_STR("dtype", "bf16"), RAD_INT("x_groups", 2) };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = ps; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+
     /* libgeneric: mhc_pre_rmsnorm_had_quant_i8g alignment/aliasing & rmsnorm_kv_store stride */
     if (auto [h, fn] = find_launch(kdir + "/libgeneric.so", "mhc_pre_rmsnorm_had_quant_i8g"); h) {
         const RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", 4096), RAD_INT("hc", 4),

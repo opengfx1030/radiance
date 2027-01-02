@@ -95,6 +95,22 @@ __device__ __forceinline__ uint32_t mad_hash(uint32_t st, uint32_t A, uint32_t B
 __device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
 #if defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sudot4(false, (int)h, true, (int)xr, c, false);
+#elif defined(__gfx900__)
+    /* Vega 10 (gfx900) lacks v_dot4_i32_i8; use 1-cycle VOP2 SDWA 24-bit multiply
+     * (zero-extended u8 hash byte [0..255] x sign-extended i8 activation [-128..127])
+     * plus 3-input v_add3_u32 (6 cycles total, exact int32, 2 temp VGPRs). */
+    int32_t p0, p1;
+    asm(
+        "v_mul_i32_i24_sdwa %0, %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n\t"
+        "v_mul_i32_i24_sdwa %1, %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n\t"
+        "v_add3_u32 %2, %2, %0, %1\n\t"
+        "v_mul_i32_i24_sdwa %0, %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2\n\t"
+        "v_mul_i32_i24_sdwa %1, %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3\n\t"
+        "v_add3_u32 %2, %2, %0, %1"
+        : "=&v"(p0), "=&v"(p1), "+v"(c)
+        : "v"(h), "v"(xr)
+    );
+    return c;
 #elif defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_sdot4((int)h, (int)xr, c, false);
 #else
@@ -107,6 +123,19 @@ __device__ __forceinline__ int dot4_acc(uint32_t h, uint32_t xr, int c) {
 __device__ __forceinline__ int dot4_ss(uint32_t w, uint32_t x, int c) {
 #if defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sudot4(true, (int)w, true, (int)x, c, false);
+#elif defined(__gfx900__)
+    int32_t p0, p1;
+    asm(
+        "v_mul_i32_i24_sdwa %0, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n\t"
+        "v_mul_i32_i24_sdwa %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n\t"
+        "v_add3_u32 %2, %2, %0, %1\n\t"
+        "v_mul_i32_i24_sdwa %0, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2\n\t"
+        "v_mul_i32_i24_sdwa %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3\n\t"
+        "v_add3_u32 %2, %2, %0, %1"
+        : "=&v"(p0), "=&v"(p1), "+v"(c)
+        : "v"(w), "v"(x)
+    );
+    return c;
 #elif defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_sdot4((int)w, (int)x, c, false);
 #else

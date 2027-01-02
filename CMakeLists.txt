@@ -476,6 +476,10 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr2d/CMakeLists.txt)
   add_subdirectory(libr2d)
 endif()
+# libv10: Vega 10 / MI25 (gfx900, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx900.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv10/CMakeLists.txt)
+  add_subdirectory(libv10)
+endif()
 # libv20: Vega 20 / MI60 (gfx906, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx906.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
   add_subdirectory(libv20)

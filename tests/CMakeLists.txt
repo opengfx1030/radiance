@@ -28,7 +28,7 @@ set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
-    expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test calib_rows_test
+    expert_restore_test r4d_ar_links_test v20_signed_iqr_test v10_signed_iqr_test rank_cards_test calib_rows_test
     philox_dist_test gfx1030_moe_complete_run_test r4d_gemm_w4asym_split_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
@@ -421,6 +421,10 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/libv20/v20_iqr.h")
   list(APPEND _standalone_srcs ${CMAKE_SOURCE_DIR}/libv20/v20_iqr_layout.cpp)
   list(APPEND _standalone_incs ${CMAKE_SOURCE_DIR}/libv20)
 endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/libv10/v10_iqr.h")
+  list(APPEND _standalone_srcs ${CMAKE_SOURCE_DIR}/libv10/v10_iqr_layout.cpp)
+  list(APPEND _standalone_incs ${CMAKE_SOURCE_DIR}/libv10)
+endif()
 rad_add_test_suite(rad_suite_standalone
   NO_CORE
   TESTS ${RAD_SUITE_STANDALONE_TESTS}
@@ -446,7 +450,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|join_deep|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small|had_rotate)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|join_deep|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|v10_attn_dense|v10_iqr_prefill|v10_gemm_bias_bf16|v10_group256|v10_moe|v10_fp8|v10_mxfp4|r4d_ds41_pf_small|had_rotate)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -904,6 +908,22 @@ if(RAD_HIP_FOUND AND TARGET libv20 AND TARGET libref)
   add_test(NAME v20_attn_dense_device_test_card
            COMMAND v20_attn_dense_device_test ${RAD_PLUGIN_OUT}/kernels/libv20.so ${RAD_PLUGIN_OUT}/kernels/libref.so)
   set_tests_properties(v20_attn_dense_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# v10_attn_dense_device_test: live gfx900 (MI25) parity & guard check against libref.
+if(RAD_HIP_FOUND AND TARGET libv10 AND TARGET libref)
+  add_executable(v10_attn_dense_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v10_attn_dense_device_test.cpp)
+  set_target_properties(v10_attn_dense_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(v10_attn_dense_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v10_attn_dense_device_test libv10 libref)
+  add_test(NAME v10_attn_dense_device_test_card
+           COMMAND v10_attn_dense_device_test ${RAD_PLUGIN_OUT}/kernels/libv10.so ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(v10_attn_dense_device_test_card PROPERTIES
     LABELS gpu
     RUN_SERIAL TRUE
     SKIP_RETURN_CODE 77
@@ -1415,7 +1435,7 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libgfx1030 libcdna libv20 glm spechub)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libgfx1030 libcdna libv20 libv10 glm spechub)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
@@ -1434,7 +1454,7 @@ set_tests_properties(kernel_schema_sync PROPERTIES
 add_executable(kernel_table_selftest kernel_table_selftest.cpp)
 target_link_libraries(kernel_table_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS})
 set_target_properties(kernel_table_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libgfx1030 libcdna libv20 glm spechub)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libgfx1030 libcdna libv20 libv10 glm spechub)
   if(TARGET ${p})
     add_dependencies(kernel_table_selftest ${p})
   endif()
@@ -1519,7 +1539,7 @@ if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
   set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}"
                   "PATH=${RAD_OOT_ROCM}/bin:${RAD_OOT_ROCM}/lib/llvm/bin:$ENV{PATH}")
 endif()
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libr2d OR TARGET libgfx1030 OR TARGET libhalo OR TARGET libv20 OR TARGET libcdna))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libr2d OR TARGET libgfx1030 OR TARGET libhalo OR TARGET libv20 OR TARGET libv10 OR TARGET libcdna))
   string(REPLACE ";" "\\;" RAD_OOT_ALL_ARCH "${RAD_GPU_TARGETS}")
   set(RAD_OOT_COMPILER "${CMAKE_HIP_COMPILER}")
   set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")
@@ -1548,7 +1568,7 @@ set_tests_properties(oot_plugins PROPERTIES
 # depth sweep's cases differ in their operand shapes and all run. OpenMP waits passively: the host
 # libraries' teams would otherwise spin between launches and starve what ctest -j runs beside them.
 set(RAD_KBENCH_LABELS "kbench")
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libr2d OR TARGET libgfx1030 OR TARGET libv20 OR TARGET libcdna))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libr2d OR TARGET libgfx1030 OR TARGET libv20 OR TARGET libv10 OR TARGET libcdna))
   set(RAD_KBENCH_LABELS "kbench;gpu")
 endif()
 set(RAD_KBENCH_ROWS ${CMAKE_SOURCE_DIR}/data/kbench_rows)
@@ -1785,6 +1805,116 @@ if(RAD_HIP_FOUND AND TARGET libv20)
   add_test(NAME v20_mxfp4_device_test
            COMMAND v20_mxfp4_device_test $<TARGET_FILE:libv20>)
   set_tests_properties(v20_mxfp4_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# v10_iqr_prefill_device_test: live gfx900 (MI25) parity & guard test for MAD-trellis and s4/t4 prefill GEMMs.
+if(RAD_HIP_FOUND AND TARGET libv10)
+  add_executable(v10_iqr_prefill_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v10_iqr_prefill_device_test.cpp)
+  set_target_properties(v10_iqr_prefill_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(v10_iqr_prefill_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/libv10)
+  target_compile_options(v10_iqr_prefill_device_test PRIVATE -ffp-contract=off)
+  target_link_libraries(v10_iqr_prefill_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v10_iqr_prefill_device_test libv10)
+  add_test(NAME v10_iqr_prefill_device_test
+           COMMAND v10_iqr_prefill_device_test $<TARGET_FILE:libv10>)
+  set_tests_properties(v10_iqr_prefill_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# v10_gemm_bias_bf16_device_test: live gfx900 (MI25) parity & guard test for bf16 gemm_nt_bias.
+if(RAD_HIP_FOUND AND TARGET libv10)
+  add_executable(v10_gemm_bias_bf16_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v10_gemm_bias_bf16_device_test.cpp)
+  set_target_properties(v10_gemm_bias_bf16_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(v10_gemm_bias_bf16_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/libv10)
+  target_compile_options(v10_gemm_bias_bf16_device_test PRIVATE -ffp-contract=off)
+  target_link_libraries(v10_gemm_bias_bf16_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v10_gemm_bias_bf16_device_test libv10)
+  add_test(NAME v10_gemm_bias_bf16_device_test
+           COMMAND v10_gemm_bias_bf16_device_test $<TARGET_FILE:libv10>)
+  set_tests_properties(v10_gemm_bias_bf16_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+if(RAD_HIP_FOUND AND TARGET libv10 AND TARGET libref)
+  add_executable(v10_group256_device_test v10_group256_device_test.cpp)
+  target_link_libraries(v10_group256_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+  target_include_directories(v10_group256_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/tests)
+  target_compile_options(v10_group256_device_test PRIVATE -ffp-contract=off)
+  set_target_properties(v10_group256_device_test PROPERTIES
+    ENABLE_EXPORTS ON
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_dependencies(v10_group256_device_test libv10 libref)
+  add_test(NAME v10_group256_device_test
+           COMMAND v10_group256_device_test $<TARGET_FILE:libv10> $<TARGET_FILE:libref>)
+  set_tests_properties(v10_group256_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+if(RAD_HIP_FOUND AND TARGET libv10 AND TARGET libref)
+  add_executable(v10_moe_device_test v10_moe_device_test.cpp)
+  target_link_libraries(v10_moe_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+  target_include_directories(v10_moe_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/tests)
+  target_compile_options(v10_moe_device_test PRIVATE -ffp-contract=off)
+  set_target_properties(v10_moe_device_test PROPERTIES
+    ENABLE_EXPORTS ON
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_dependencies(v10_moe_device_test libv10 libref)
+  add_test(NAME v10_moe_device_test
+           COMMAND v10_moe_device_test $<TARGET_FILE:libv10> $<TARGET_FILE:libref>)
+  set_tests_properties(v10_moe_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# v10_fp8_device_test: live gfx900 (MI25) parity & guard test for FP8 quantisers and fp8a8/fp8a8f32 GEMM.
+if(RAD_HIP_FOUND AND TARGET libv10)
+  add_executable(v10_fp8_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v10_fp8_device_test.cpp)
+  set_target_properties(v10_fp8_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(v10_fp8_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/libv10)
+  target_compile_options(v10_fp8_device_test PRIVATE -ffp-contract=off)
+  target_link_libraries(v10_fp8_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v10_fp8_device_test libv10)
+  add_test(NAME v10_fp8_device_test
+           COMMAND v10_fp8_device_test $<TARGET_FILE:libv10>)
+  set_tests_properties(v10_fp8_device_test PROPERTIES
+    LABELS "gpu"
+    RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# v10_mxfp4_device_test: live gfx900 (MI25) parity & guard test for OCP-MXFP4 (mxfp4a8) GEMM.
+if(RAD_HIP_FOUND AND TARGET libv10)
+  add_executable(v10_mxfp4_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v10_mxfp4_device_test.cpp)
+  set_target_properties(v10_mxfp4_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(v10_mxfp4_device_test PRIVATE ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/libv10)
+  target_compile_options(v10_mxfp4_device_test PRIVATE -ffp-contract=off)
+  target_link_libraries(v10_mxfp4_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(v10_mxfp4_device_test libv10)
+  add_test(NAME v10_mxfp4_device_test
+           COMMAND v10_mxfp4_device_test $<TARGET_FILE:libv10>)
+  set_tests_properties(v10_mxfp4_device_test PROPERTIES
     LABELS "gpu"
     RESOURCE_LOCK card
     SKIP_RETURN_CODE 77
