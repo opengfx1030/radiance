@@ -3230,7 +3230,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* A rank that holds whole experts of its own (n_expert < n_expert_all) has the slots of the
      * other ranks' experts missing from its sort, and the post kernel takes a pass only when every
      * routed slot is there, so such a layer would post for nothing and lose its fused gate_up op. */
-    const bool ct_whole = c.n_expert < c.n_expert_all;
+    const char* ct_whole_env = std::getenv("RADIANCE_CPU_TAIL_WHOLE");
+    const bool ct_whole = (c.n_expert < c.n_expert_all) &&
+                          !(ct_whole_env && *ct_whole_env && *ct_whole_env != '0');
     /* Variable-width pruned cohorts carry per-cohort widths that differ from the parity class
      * widths ct_wq[0..1], so keep pruned layers on the card. */
     bool ct_var_width = false;

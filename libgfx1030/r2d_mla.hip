@@ -74,13 +74,68 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
     if (lane < R && r0 + lane < m.rows)
         y[(long)(r0 + lane) * m.yr + head * m.yh + col] = f32_to_bf16(mine);
 }
+template <int R, int HD>
+__global__ void project_absorb_v33_rows(const uint16_t* x, const uint16_t* w, uint16_t* y,
+                                        ProjectMeta m) {
+    const int col = blockIdx.x * 128 + threadIdx.x, head = blockIdx.y, r0 = blockIdx.z * R;
+    if (col >= 512) return;
+    const uint16_t* xr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
+    float sum[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) sum[r] = 0;
+    const uint16_t* wh = w + (long)head * HD * m.wp;
+    for (int j = 0; j < HD; ++j) {
+        const float wv = bf16_to_f32(wh[(long)j * m.wp + col]);
+#pragma unroll
+        for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        if (r0 + r < m.rows) y[(long)(r0 + r) * m.yr + head * m.yh + col] = f32_to_bf16(sum[r]);
+}
+template <int R, int HD>
+__global__ void project_expand_v33_rows(const uint16_t* x, const uint16_t* w, uint16_t* y,
+                                        ProjectMeta m) {
+    const int col = blockIdx.x * 128 + threadIdx.x, head = blockIdx.y, r0 = blockIdx.z * R;
+    if (col >= HD) return;
+    const uint16_t* xr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
+    float sum[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) sum[r] = 0;
+    const uint16_t* wh = w + (long)head * 512 * m.wp;
+    for (int j = 0; j < 512; ++j) {
+        const float wv = bf16_to_f32(wh[(long)j * m.wp + col]);
+#pragma unroll
+        for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        if (r0 + r < m.rows) y[(long)(r0 + r) * m.yr + head * m.yh + col] = f32_to_bf16(sum[r]);
+}
+__global__ void mla_q_split_kernel(const uint16_t* src, uint16_t* dst_nope, uint16_t* dst_rope,
+                                   long src_r, long nope_r, long rope_r,
+                                   int rows, int heads, int nope, int rope) {
+    const int head = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    if (row >= rows || head >= heads) return;
+    const int tot = nope + rope;
+    const uint16_t* sp = src + (long)row * src_r + (long)head * tot;
+    if (tid < nope) dst_nope[(long)row * nope_r + (long)head * nope + tid] = sp[tid];
+    else if (tid < tot) dst_rope[(long)row * rope_r + (long)head * rope + (tid - nope)] = sp[tid];
+}
 int project_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     RadTensor x = a->t[0], y = a->t[2];
     const auto& w = a->t[1];
     const char* mode = r2d_gets(a, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
-               expand = mode && !std::strcmp(mode, "expand");
+               expand = mode && !std::strcmp(mode, "expand"),
+               absorb_v33 = mode && !std::strcmp(mode, "absorb_v33"),
+               expand_v33 = mode && !std::strcmp(mode, "expand_v33");
+    const bool is_abs = absorb || absorb_v33, is_exp = expand || expand_v33;
     const long h = r2d_geti_or(a, "heads", 0), hd = r2d_geti_or(a, "head_dim", 0);
     auto heads_view = [&](RadTensor& t, long width) {
         if (h > 0 && t.rank == 2 && t.shape[1] == h * width) {
@@ -91,23 +146,46 @@ int project_body(const RadArgs* a, RadStream stream) {
             t.stride[1] *= width;
         }
     };
-    heads_view(x, absorb ? hd : 512);
-    heads_view(y, absorb ? 512 : hd);
+    heads_view(x, is_abs ? hd : 512);
+    heads_view(y, is_abs ? 512 : hd);
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
-    if ((!absorb && !expand) || h < 1 || h > 64 || (hd != 128 && hd != 256) ||
-        r2d_geti_or(a, "latent_dim", 0) != 512 || x.rank != 3 || w.rank != 2 || y.rank != 3 ||
+    if ((!is_abs && !is_exp) || h < 1 || h > 64 || (hd != 128 && hd != 256) ||
+        r2d_geti_or(a, "latent_dim", 0) != 512 || x.rank != 3 || y.rank != 3 ||
         x.shape[0] < 1 || x.shape[0] > 65535 || x.shape[1] != h ||
-        x.shape[2] != (absorb ? hd : 512) || w.shape[0] != h * 2 * hd || w.shape[1] != 512 ||
-        y.shape[0] != x.shape[0] || y.shape[1] != h || y.shape[2] != (absorb ? 512 : hd) ||
-        x.stride[2] != 1 || w.stride[1] != 1 || y.stride[2] != 1 || x.stride[1] < x.shape[2] ||
-        x.stride[0] < h * x.stride[1] || w.stride[0] < 512 || y.stride[1] < y.shape[2] ||
+        x.shape[2] != (is_abs ? hd : 512) ||
+        y.shape[0] != x.shape[0] || y.shape[1] != h || y.shape[2] != (is_abs ? 512 : hd) ||
+        x.stride[2] != 1 || y.stride[2] != 1 || x.stride[1] < x.shape[2] ||
+        x.stride[0] < h * x.stride[1] || y.stride[1] < y.shape[2] ||
         y.stride[0] < h * y.stride[1])
         return RAD_E_SHAPE;
-    const ProjectMeta m{ x.stride[0], x.stride[1],     w.stride[0], y.stride[0],
+    const long w_off = r2d_geti_or(a, "w_offset", 0);
+    long wp_stride = 0, wp_elem_off = 0;
+    if (absorb_v33) {
+        if (w.rank == 3 && w_off >= 0 && w.shape[0] >= w_off + h && w.shape[1] == hd && w.shape[2] == 512 && w.stride[2] == 1) {
+            wp_stride = w.stride[1];
+            wp_elem_off = w_off * w.stride[0];
+        } else if (w.rank == 2 && w_off >= 0 && w.shape[0] >= (w_off + h) * hd && w.shape[1] == 512 && w.stride[1] == 1) {
+            wp_stride = w.stride[0];
+            wp_elem_off = w_off * hd * w.stride[0];
+        } else return RAD_E_SHAPE;
+    } else if (expand_v33) {
+        if (w.rank == 3 && w_off >= 0 && w.shape[0] >= w_off + h && w.shape[1] == 512 && w.shape[2] == hd && w.stride[2] == 1) {
+            wp_stride = w.stride[1];
+            wp_elem_off = w_off * w.stride[0];
+        } else if (w.rank == 2 && w_off >= 0 && w.shape[0] >= (w_off + h) * 512 && w.shape[1] == hd && w.stride[1] == 1) {
+            wp_stride = w.stride[0];
+            wp_elem_off = w_off * 512 * w.stride[0];
+        } else return RAD_E_SHAPE;
+    } else {
+        if (w.rank != 2 || w.shape[0] != h * 2 * hd || w.shape[1] != 512 || w.stride[1] != 1 || w.stride[0] < 512)
+            return RAD_E_SHAPE;
+        wp_stride = w.stride[0];
+    }
+    const ProjectMeta m{ x.stride[0], x.stride[1], wp_stride, y.stride[0],
                          y.stride[1], (int)x.shape[0], (int)h };
     const auto* xp = (const uint16_t*)x.data;
-    const auto* wp = (const uint16_t*)w.data;
+    const auto* wp = (const uint16_t*)w.data + wp_elem_off;
     auto* yp = (uint16_t*)y.data;
     /* The largest of 8, 4, 2 and 1 rows a group that the batch fills. */
     const int R = m.rows >= 8 ? 8 : m.rows >= 4 ? 4 : m.rows >= 2 ? 2 : 1;
@@ -116,6 +194,12 @@ int project_body(const RadArgs* a, RadStream stream) {
         const unsigned groups = (unsigned)((m.rows + RR - 1) / RR);                                \
         if (absorb)                                                                                \
             return R2D_EMIT(stream, (project_absorb_rows<RR, HD>), dim3(4, h, groups), dim3(128),  \
+                            0, xp, wp, yp, m);                                                     \
+        if (absorb_v33)                                                                            \
+            return R2D_EMIT(stream, (project_absorb_v33_rows<RR, HD>), dim3(4, h, groups), dim3(128), \
+                            0, xp, wp, yp, m);                                                     \
+        if (expand_v33)                                                                            \
+            return R2D_EMIT(stream, (project_expand_v33_rows<RR, HD>), dim3(HD / 128, h, groups), dim3(128), \
                             0, xp, wp, yp, m);                                                     \
         return R2D_EMIT(stream, (project_expand_rows<RR, HD>), dim3(HD / 4, h, groups), dim3(128), \
                         0, xp, wp, yp, m);                                                         \
@@ -281,7 +365,7 @@ __global__ __launch_bounds__(128) void merge(const float* scratch, uint16_t* out
 constexpr int RD = 64;
 struct PagedMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, orr, oh, gr;
-    int rows, heads, seqs, blocks, bs, pages, splits;
+    int rows, heads, seqs, blocks, bs, pages, splits, causal, window;
     float scale;
 };
 __device__ __forceinline__ int paged_seq(const int* cu, int seqs, int r) {
@@ -311,9 +395,12 @@ __global__ __launch_bounds__(128) void attend_paged(const uint16_t* q, const uin
     if (head >= m.heads) return;
     const int s = paged_seq(cu, m.seqs, r);
     const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
-    const int live = min(max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    const int live_end = m.causal ? (used[s] - qlen + i + 1) : used[s];
+    const int live = min(max(live_end, 0), m.blocks * m.bs);
+    const int win_start = (m.window > 0 && live > m.window) ? (live - m.window) : 0;
+    const int span = live - win_start;
+    const int begin = win_start + (int)((long)span * split / m.splits),
+              end = win_start + (int)((long)span * (split + 1) / m.splits);
     float query[16], value[16] = {};
     load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
     const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
@@ -353,6 +440,94 @@ __global__ __launch_bounds__(128) void attend_paged(const uint16_t* q, const uin
             dst[D + 1] = den;
         }
     }
+}
+typedef _Float16 mla_f16x2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ mla_f16x2 mla_bf2_to_f16x2(uint32_t u) {
+    mla_f16x2 v;
+    v[0] = (_Float16)bf16_to_f32((uint16_t)(u & 0xFFFFu));
+    v[1] = (_Float16)bf16_to_f32((uint16_t)(u >> 16));
+    return v;
+}
+__global__ __launch_bounds__(256) void attend_paged_pf8(const uint16_t* q, const uint16_t* qrot,
+                                                        const uint16_t* kv, const int* bt,
+                                                        const int* used, const int* cu,
+                                                        const uint16_t* gate, uint16_t* out,
+                                                        PagedMeta m) {
+    /* Low-VGPR 8-row prefill tile (1 row/wave = full occupancy):
+     * - padded LDS s_kv[16][584] eliminates 32-bank conflicts
+     * - 64-bit global->LDS loads (9 loads/thread)
+     * - v_dot2_f32_f16 (__builtin_amdgcn_fdot2) halves Q VGPRs (8 vs 16) and doubles QK math rate
+     * - hardware exp2f (v_exp_f32) replaces 15-insn software expf */
+    __shared__ uint16_t s_kv[16][D + RD + 8];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int r0 = blockIdx.x * 8, r = r0 + wave, head = blockIdx.y;
+    if (head >= m.heads) return;
+    const int qlen = cu[1] - cu[0];
+    const int r_last = min(r0 + 7, m.rows - 1);
+    const int live_max = min(max(used[0] - qlen + (r_last - cu[0]) + 1, 0), m.blocks * 16);
+    const int live = (r < m.rows) ? min(max(used[0] - qlen + (r - cu[0]) + 1, 0), m.blocks * 16) : 0;
+    const float scale2 = m.scale * 1.4426950408889634f;
+    mla_f16x2 qh[8];
+    mla_f16x2 rqh;
+    float value[16] = {};
+    if (r < m.rows) {
+        const uint32_t* const qp_u = (const uint32_t*)(q + (long)r * m.qr + (long)head * m.qh + lane * 16);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) qh[j] = mla_bf2_to_f16x2(qp_u[j]);
+        const uint32_t* const rp_u = (const uint32_t*)(qrot + (long)r * m.rr + (long)head * m.rh + lane * 2);
+        rqh = mla_bf2_to_f16x2(rp_u[0]);
+    }
+    float max_score = -INFINITY, den = 0.0f;
+    const int nblk = (live_max + 15) >> 4;
+    for (int blk = 0; blk < nblk; ++blk) {
+        const int page = bt[(long)blk * m.bc];
+        const bool valid_page = (page >= 0 && page < m.pages);
+        if (valid_page) {
+            const uint16_t* const base = kv + (long)page * m.kp;
+            for (int idx = tid; idx < 16 * ((D + RD) / 4); idx += 256) {
+                const int tr = idx / ((D + RD) / 4);
+                const int tc = idx - tr * ((D + RD) / 4);
+                ((uint64_t*)s_kv[tr])[tc] = ((const uint64_t*)(base + (long)tr * m.kt))[tc];
+            }
+        }
+        __syncthreads();
+        if (valid_page && r < m.rows) {
+            const int tok0 = blk << 4;
+            const int tend = min(16, live - tok0);
+            for (int t = 0; t < tend; ++t) {
+                const uint32_t* const row_u = (const uint32_t*)(s_kv[t] + lane * 16);
+                const uint32_t* const rot_u = (const uint32_t*)(s_kv[t] + D + lane * 2);
+                uint32_t ku[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) ku[j] = row_u[j];
+                float score = __builtin_amdgcn_fdot2(rqh, mla_bf2_to_f16x2(rot_u[0]), 0.0f, false);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    score = __builtin_amdgcn_fdot2(qh[j], mla_bf2_to_f16x2(ku[j]), score, false);
+                score = r2d_wave_sum(score) * scale2;
+                const bool higher = score > max_score;
+                const float weight = exp2f(higher ? max_score - score : score - max_score);
+                if (higher) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        value[2 * j]     = value[2 * j]     * weight + bf16_to_f32((uint16_t)(ku[j] & 0xFFFFu));
+                        value[2 * j + 1] = value[2 * j + 1] * weight + bf16_to_f32((uint16_t)(ku[j] >> 16));
+                    }
+                    den = den * weight + 1.0f;
+                    max_score = score;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        value[2 * j]     += bf16_to_f32((uint16_t)(ku[j] & 0xFFFFu)) * weight;
+                        value[2 * j + 1] += bf16_to_f32((uint16_t)(ku[j] >> 16))     * weight;
+                    }
+                    den += weight;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (r < m.rows) paged_store(out, gate, m, r, head, lane, value, den);
 }
 __global__ __launch_bounds__(128) void merge_paged(const float* scratch, const uint16_t* gate,
                                                    uint16_t* out, PagedMeta m) {
@@ -435,16 +610,26 @@ int paged_body(const RadArgs* a, RadStream stream) {
     const long rows = q.shape[0], slots = a->scratch ? a->scratch_bytes / (PART * 4) : 0;
     int splits = paged_splits(heads);
     if (rows * heads * splits > slots) splits = (int)std::max(1l, slots / (rows * heads));
+    const int causal = (int)r2d_geti_or(a, "causal", 1);
+    const int window = (int)r2d_geti_or(a, "window", 0);
     const PagedMeta m{ q.stride[0],  q.stride[1],     qr.stride[0],       qr.stride[1],
                        kv.stride[0], kv.stride[2],    bt.stride[0],       bt.stride[1],
                        o.stride[0],  o.stride[1],     gate ? (long)gate->stride[0] : 0L,
                        (int)q.shape[0], (int)heads,  (int)su.shape[0],   (int)bt.shape[1],
-                       (int)bs,      (int)kv.shape[0], splits,           scale };
+                       (int)bs,      (int)kv.shape[0], splits, causal, window, scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
-    int rc = R2D_EMIT(stream, attend_paged, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128), 0,
+    int rc;
+    if (m.causal && m.window == 0 && splits == 1 && m.seqs == 1 && m.bs == 16 && m.rows >= 64) {
+        rc = R2D_EMIT(stream, attend_paged_pf8, dim3((m.rows + 7) / 8, m.heads), dim3(256), 0,
+                      (const uint16_t*)q.data, (const uint16_t*)qr.data, (const uint16_t*)kv.data,
+                      (const int*)bt.data, (const int*)su.data, (const int*)cu.data, gp,
+                      (uint16_t*)o.data, m);
+    } else {
+        rc = R2D_EMIT(stream, attend_paged, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128), 0,
                       (const uint16_t*)q.data, (const uint16_t*)qr.data, (const uint16_t*)kv.data,
                       (const int*)bt.data, (const int*)su.data, (const int*)cu.data, gp,
                       (uint16_t*)o.data, (float*)a->scratch, m);
+    }
     if (rc == RAD_OK && splits > 1)
         rc = R2D_EMIT(stream, merge_paged, dim3(m.rows, (m.heads + 3) / 4), dim3(128), 0,
                       (const float*)a->scratch, gp, (uint16_t*)o.data, m);
@@ -1140,14 +1325,30 @@ extern "C" int r2d_rad_mla_attn_rows_fp8kv(const RadArgs* a, RadStream stream) {
     return rows_body<uint8_t>(a, stream);
 }
 extern "C" int r2d_rad_mla_project(const RadArgs* a, RadStream stream) {
-    // `w_stride`/`w_offset` (libr4d's asymmetric K|V rows): only the symmetric defaults are here,
-    // 2 * head_dim and 0 to absorb, head_dim to expand.
     const long long d = r2d_geti_or(a, "head_dim", 0);
     const char* mode = r2d_gets(a, "mode");
-    const long long off = mode && std::strcmp(mode, "expand") == 0 ? d : 0;
-    if (r2d_geti_or(a, "w_stride", 2 * d) != 2 * d || r2d_geti_or(a, "w_offset", off) != off)
-        return R2D_NO(RAD_E_UNSUPPORTED);
+    const bool is_v33 = mode && (!std::strcmp(mode, "absorb_v33") || !std::strcmp(mode, "expand_v33"));
+    if (!is_v33) {
+        const long long off = mode && std::strcmp(mode, "expand") == 0 ? d : 0;
+        if (r2d_geti_or(a, "w_stride", 2 * d) != 2 * d || r2d_geti_or(a, "w_offset", off) != off)
+            return R2D_NO(RAD_E_UNSUPPORTED);
+    }
     return project_body(a, stream);
+}
+extern "C" int r2d_rad_mla_kv_split_v33(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4) return RAD_E_INVAL;
+    const auto &src = a->t[0], &dn = a->t[2], &dr = a->t[3];
+    if (src.dtype != RAD_BF16 || dn.dtype != RAD_BF16 || dr.dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (!src.data || !dn.data || !dr.data) return RAD_E_INVAL;
+    const long h = r2d_geti_or(a, "heads", 0), kdim = r2d_geti_or(a, "k_dim", 0),
+               vdim = r2d_geti_or(a, "v_dim", 0), rdim = r2d_geti_or(a, "rope_dim", 0);
+    if (rdim != 0 || h < 1 || h > 64 || kdim < 1 || vdim < 1 || kdim + vdim > 256) return RAD_E_SHAPE;
+    const long rows = src.shape[0];
+    if (rows < 1 || rows > 65535) return RAD_E_SHAPE;
+    return R2D_EMIT(stream, mla_q_split_kernel, dim3((unsigned)h, (unsigned)rows), dim3(256), 0,
+                    (const uint16_t*)src.data, (uint16_t*)dn.data, (uint16_t*)dr.data,
+                    src.stride[0], dn.stride[0], dr.stride[0],
+                    (int)rows, (int)h, (int)kdim, (int)vdim);
 }
 extern "C" int r2d_rad_mla_attn_paged(const RadArgs* a, RadStream stream) {
     return paged_body(a, stream);

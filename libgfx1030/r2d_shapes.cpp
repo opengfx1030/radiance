@@ -744,11 +744,29 @@ extern "C" int r2d_shape_mla_project(const RadParam* p, int n_p, int operand, Ra
                   l = pi(p, n_p, "latent_dim");
     const char* mode = r2d_pgets(p, n_p, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
-               expand = mode && !std::strcmp(mode, "expand");
-    if (!absorb && !expand) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, absorb ? d : l),
-                                opd((uint32_t)RAD_BF16, h * 2 * d, l),
-                                opd((uint32_t)RAD_BF16, M, h, absorb ? l : d) };
+               expand = mode && !std::strcmp(mode, "expand"),
+               absorb_v33 = mode && !std::strcmp(mode, "absorb_v33"),
+               expand_v33 = mode && !std::strcmp(mode, "expand_v33");
+    if (!absorb && !expand && !absorb_v33 && !expand_v33) return RAD_E_UNSUPPORTED;
+    const bool is_abs = absorb || absorb_v33;
+    const int64_t w_off = pi(p, n_p, "w_offset", 0);
+    const RadOpdDesc w_desc = absorb_v33 ? opd((uint32_t)RAD_BF16, h + w_off, d, l)
+                            : expand_v33 ? opd((uint32_t)RAD_BF16, h + w_off, l, d)
+                                         : opd((uint32_t)RAD_BF16, h * 2 * d, l);
+    const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, is_abs ? d : l),
+                                w_desc,
+                                opd((uint32_t)RAD_BF16, M, h, is_abs ? l : d) };
+    R2D_PICK(list);
+}
+extern "C" int r2d_shape_mla_kv_split_v33(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"),
+                  kdim = pi(p, n_p, "k_dim"), vdim = pi(p, n_p, "v_dim"),
+                  rdim = pi(p, n_p, "rope_dim");
+    if (M <= 0 || h <= 0 || kdim <= 0 || vdim <= 0 || rdim != 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h * (kdim + vdim)),
+                                opd((uint32_t)RAD_BF16, M, h * (kdim + vdim)),
+                                opd((uint32_t)RAD_BF16, M, h * kdim),
+                                opd((uint32_t)RAD_BF16, M, h * vdim) };
     R2D_PICK(list);
 }
 /* One sequence whose context is its query, as libref describes the op; a harness passes `ctx`. */
