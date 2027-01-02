@@ -60,7 +60,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     __syncthreads();
     if (s_skip) return;
     for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
-    if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
+    if (tid == 0) s_ok = map != nullptr && eoff[ne] > 0 && eoff[ne] <= T;
     int c0 = 0, cnt = 0, host = 0;
     uint64_t p[4] = { 0, 0, 0, 0 };
     if (tid < ne) {

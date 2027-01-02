@@ -534,7 +534,7 @@ int rad_replace_draft(const std::string& base_path, const std::string& draft_dir
     ctx.max_seqs = 1;
     ctx.max_ctx = meta.m.n_ctx_train > 0 ? meta.m.n_ctx_train : 32768;
     ctx.max_spec = probe.draft_depth > 0 ? probe.draft_depth : 8;
-    ctx.kv_dtype = RAD_I8;
+    ctx.kv_dtype = (meta.arch == "bailinghybrid") ? RAD_BF16 : RAD_I8;
     if (probe.enc_merge > 0 &&
         (rad_meta_geti(&meta.m, "vision_config.patch_size", 0) > 0 ||
          rad_meta_geti(&meta.m, "vision_config.image_size", 0) > 0)) {
@@ -549,8 +549,9 @@ int rad_replace_draft(const std::string& base_path, const std::string& draft_dir
         bool declared = false;
         int32_t layer = -1, expert = -1, slot = 0;
     };
-    auto is_new_draft = [](const std::string& n) {
-        return n.starts_with("dflash.") && n != "dflash.draft_head.weight";
+    auto is_new_draft = [&](const std::string& n) {
+        return (n.starts_with("dflash.") && n != "dflash.draft_head.weight") ||
+               n.starts_with("dspark.") || !base.find(n.c_str());
     };
     const auto stored = rad_container_sources(base);
     std::map<std::string, DraftLogical> dplan;

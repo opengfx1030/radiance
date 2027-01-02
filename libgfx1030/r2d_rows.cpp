@@ -1400,7 +1400,15 @@ static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("heads", 64),
                                              C_IN("head_dim", "128 256"),
                                              C_EQ("latent_dim", 512),
-                                             C_IN("mode", "absorb expand"),
+                                             C_IN("mode", "absorb expand absorb_v33 expand_v33"),
+                                             C_IN("dtype", "bf16") };
+static const RadConstraint cMlaKvSplitV33[] = { C_GE("M", 1),
+                                             C_LE("M", 65535),
+                                             C_GE("heads", 1),
+                                             C_LE("heads", 64),
+                                             C_GE("k_dim", 1),
+                                             C_GE("v_dim", 1),
+                                             C_EQ("rope_dim", 0),
                                              C_IN("dtype", "bf16") };
 /* The matrix row outranks the wave row (mla_attn_bf16) at every M, the pairing walking the union
  * of both rows' pages: measured cold on gfx1201 (r2d_selftest --perfmla), a 2048-row chunk
@@ -1708,7 +1716,7 @@ static const RadConstraint cGemmNtIq8rM16[] = {
     C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtIq8rTiled[] = {
-    C_DIV("K", 256), C_DIV("N", R2D_FP8_BLOCK), C_EQ("group", R2D_I8_GROUP_WIDE),
+    C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", R2D_I8_GROUP_WIDE),
     C_IN("dtype", "i8a8h"),
 };
 /* The rb8 and rb32 tiles': a weight scale per whole 8- or 32-row blocks (`w_rb` a multiple). */
@@ -2875,6 +2883,11 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMlaProject), NOTUNE,
   nullptr, nullptr, r2d_rad_mla_project, nullptr, nullptr, nullptr,
   r2d_shape_mla_project },
+{ "mla_kv_split_v33_bf16", "mla_kv_split", "attn", "split per-head [k|v] tensor (rope_dim=0)",
+  "heads<=64, k_dim+v_dim<=256, rope_dim=0", "bf16 input and outputs",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMlaKvSplitV33), NOTUNE,
+  nullptr, nullptr, r2d_rad_mla_kv_split_v33, nullptr, nullptr, nullptr,
+  r2d_shape_mla_kv_split_v33 },
 { "gemm_nt_f32_bf16", "gemm_nt_f32", "gemm", "F32 routing and index gate projection",
   "N<=65536, K<=16384; pitched rows", "bf16 input, f32 or bf16 weights, f32 output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cGemmNtF32), NOTUNE,

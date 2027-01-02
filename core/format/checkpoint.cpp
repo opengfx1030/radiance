@@ -628,7 +628,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
      * pass through in the free-form list. */
     const std::string a = out->arch;
     if (a == "hy_v3") out->arch = "hyv3";
-    if (a == "bailingmoe3") out->arch = "bailinghybrid";
+    if (a == "bailingmoe3" || a == "bailingmoev3vl") out->arch = "bailinghybrid";
     if (a == "muse-glimmer") out->arch = "museglimmer";
     if (a == "nemotron_h_moe") out->arch = "nemotronh";
     auto gi = [&](const char* suffix, int64_t dflt) -> int64_t {

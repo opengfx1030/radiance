@@ -2061,7 +2061,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             return R2D_NO(RAD_E_SHAPE);
         /* A part of a class is whole 16-row tiles and whole trellis runs; K whole 128s and whole
          * activation scale groups. */
-        if (Kc[q] % a_group || Nc[q] % (16 * parts) || (Nc[q] / parts) % run)
+        if (Kc[q] % a_group || Nc[q] % (16 * parts) || Nc[q] % run)
             return R2D_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;
@@ -2426,7 +2426,7 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (!Wc[q] || !Wsc[q] || Nc[q] <= 0 || Kc[q] <= 0) return R2D_NO(RAD_E_INVAL);
         if (Wc[q]->dtype != wdt || Wsc[q]->dtype != (R2D_DT_IQR_S | word_))
             return R2D_NO(RAD_E_DTYPE);
-        if (Kc[q] % a_group || Nc[q] % (2 * 128) || (Nc[q] / 2) % run)
+        if (Kc[q] % a_group || Nc[q] % (2 * 128) || Nc[q] % run)
             return R2D_NO(RAD_E_SHAPE);
         cls[q].w = (const void* const*)Wc[q]->data;
         cls[q].s = (const void* const*)Wsc[q]->data;

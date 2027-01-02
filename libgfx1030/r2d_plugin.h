@@ -974,6 +974,8 @@ int r2d_rad_gemm_nt_f32(const RadArgs*, RadStream);
 int r2d_shape_gemm_nt_f32(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_mla_project(const RadArgs*, RadStream);
 int r2d_shape_mla_project(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_mla_kv_split_v33(const RadArgs*, RadStream);
+int r2d_shape_mla_kv_split_v33(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_dsa_score(const RadArgs*, RadStream);
 int r2d_shape_dsa_score(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_mla_attn(const RadArgs*, RadStream);
